@@ -4,10 +4,12 @@ import type { IndexedPartSelect, Signal } from "./shared/protocol";
 import {
   traceFeedback,
   type AssignmentValue,
+  type GuardExpression,
   type TraceDirection,
   type VideTrace,
 } from "./rtl-trace";
 import { tracePackedSelection } from "./rtl-trace-observations";
+import { constantOperand, staticLoopWrites, type SignalMap } from "./rtl-trace-loops";
 import { packedCoordinateSelectionWidth } from "./wave-compare-project";
 import {
   caseEntryOperandIds,
@@ -32,6 +34,23 @@ type Relation = { assignment: number; source: number; target: number };
 
 function contains([left, right]: Range, bit: number) {
   return Math.min(left, right) <= bit && bit <= Math.max(left, right);
+}
+
+// Separate gates on disjoint fixed bits do not compete for the same net
+// value. An overlapping pin, variable target or unresolved device prevents
+// treating the vector as a collection of independent scalar outputs.
+export function gateDriversByBit(drivers: readonly Assignment[]) {
+  if (!drivers.length || drivers[0].kind !== "primitive") return;
+  const pins = new Map<number, Assignment>();
+  for (const driver of drivers) {
+    const range = driver.targetRange;
+    if (driver.kind !== "primitive" || !driver.delayFreeContinuous || !driver.value ||
+        driver.hasUnresolvedOperands || driver.targets.length !== 1 || driver.targetIndex ||
+        driver.targetElementIndex || driver.targetCoordinates?.length || driver.targetField ||
+        !range || range[0] !== range[1] || pins.has(range[0])) return;
+    pins.set(range[0], driver);
+  }
+  return pins;
 }
 
 function indexFromRight([left, right]: Range, slot: number) {
@@ -150,15 +169,24 @@ export function hasPackedSelection(
 ): boolean {
   switch (value?.op) {
     case "select":
+    case "boundSelect":
+    case "scopedSelect":
     case "slice":
     case "bitSelect":
     case "indexedPartSelect":
       return !multidimensionalOnly;
+    case "packedCoordinateSelect":
     case "packedIndexedSelect":
+    case "packedBoundSelect":
     case "packedPartSelect":
       return true;
     case "concat":
+    case "boundRepeat":
       return value.args.some(part => hasPackedSelection(part, multidimensionalOnly));
+    case "caseMatch":
+    case "membership":
+      return hasPackedSelection(value.args[0], multidimensionalOnly) ||
+        value.args[1].some(pair => pair.some(part => hasPackedSelection(part, multidimensionalOnly)));
     case "repeat":
     case "unary":
       return hasPackedSelection(value.args[1], multidimensionalOnly);
@@ -306,11 +334,12 @@ export function packedIndexAnalysis(
     if (constantValue(node)) return true;
     switch (node.op) {
       case "signal":
+      case "unsignedLookup":
       case "select": {
         const id = node.op === "signal" ? node.args : node.args[0];
         const range = rangeOf(id);
         if (!range) return false;
-        const bounds: Range = node.op === "signal" ? range : [node.args[1], node.args[2]];
+        const bounds: Range = node.op === "select" ? [node.args[1], node.args[2]] : range;
         const spans = reads.get(id) ?? [];
         spans.push(bounds);
         reads.set(id, spans);
@@ -394,6 +423,37 @@ export function packedIndexAnalysis(
   return { shape, constantValue, selectorRanges, coordinateRanges };
 }
 
+// Negation preserves the bits read by a guard. A logical operation on the
+// value requests its truth dependencies even when the value is a packed bus.
+export function guardReadExpression(guard: GuardExpression): AssignmentValue {
+  switch (guard.op) {
+    case "not":
+      return guardReadExpression(guard.args);
+    case "and":
+    case "or":
+      return {
+        op: "binary",
+        args: [
+          guard.op,
+          guardReadExpression(guard.args[0]),
+          guardReadExpression(guard.args[1]),
+        ],
+      };
+    case "value":
+    case "signal":
+      return {
+        op: "binary",
+        args: [
+          "or",
+          guard.op === "signal"
+            ? { op: "signal", args: guard.args }
+            : guard.args,
+          { op: "literal", args: ["0", false] },
+        ],
+      };
+  }
+}
+
 export function packedDependencies(
   rangeOf: (id: number) => Range | undefined,
   signedness: (id: number) => boolean | undefined,
@@ -431,6 +491,7 @@ export function packedDependencies(
       return;
     const reads = new Map<number, Set<number>>();
     const spend = (count: number) => spendStructuralWork?.(count) ?? true;
+    let arithmeticBits = 4096;
     function record(signal: number, index: number, selection?: Range | "declaration") {
       const indices = reads.get(signal) ?? new Set<number>();
       indices.add(index);
@@ -444,6 +505,10 @@ export function packedDependencies(
       return true;
     }
     function visitTruth(operand: AssignmentValue): boolean {
+      if (operand.op === "binary" && ["equal", "notEqual", "caseEqual", "caseNotEqual",
+        "less", "lessEqual", "greater", "greaterEqual"].includes(operand.args[0])) {
+        return visitTruth(operand.args[1]) && visitTruth(operand.args[2]);
+      }
       const type = shape(operand);
       return !!type && visitLanes(operand, type.width, type.signed);
     }
@@ -564,6 +629,14 @@ export function packedDependencies(
           record(node.args, indexFromRight(range, slot), wholeShiftOperand ? "declaration" : undefined);
           return true;
         }
+        case "unsignedLookup": {
+          const id = node.args[0];
+          const range = rangeOf(id);
+          if (!range || Math.abs(range[0] - range[1]) >= 4096) return false;
+          for (let bit = 0; bit <= Math.abs(range[0] - range[1]); bit++)
+            record(id, indexFromRight(range, bit), "declaration");
+          return true;
+        }
         case "select": {
           const [id, left, right] = node.args;
           record(id, indexFromRight([left, right], slot), [left, right]);
@@ -657,6 +730,9 @@ export function packedDependencies(
           );
         }
         case "unary":
+          if (node.args[0] === "clog2") return visitTruth(node.args[1]);
+          if (node.args[0] === "reduceOr" || node.args[0] === "reduceAnd" || node.args[0] === "reduceXor")
+            return slot > 0 || visitTruth(node.args[1]);
           return (
             node.args[0] === "bitNot" &&
             visit(node.args[1], slot, signed, width)
@@ -672,6 +748,14 @@ export function packedDependencies(
               observedBits.zeroDivisor?.(op);
               return true;
             }
+            return visitLanes(left, width, signed) && visitLanes(right, width, signed);
+          }
+          // An X/Z anywhere in an arithmetic operand can affect even its
+          // low result bit. Keep all bits of the selected word, without
+          // pulling in sibling counters through a feedback path.
+          if (!structural && isTraceArithmetic(op) && hasPackedSelection(node, true)) {
+            arithmeticBits -= 2 * width;
+            if (arithmeticBits < 0) return false;
             return visitLanes(left, width, signed) && visitLanes(right, width, signed);
           }
           if (structural && (op === "add" || op === "subtract")) {
@@ -728,9 +812,12 @@ export function packedDependencies(
             constantValue(condition) ??
             resolveSelector?.(condition, "condition")
           )?.bits;
+          // An unordered select still fixes the lane within each mux arm.
+          // Falling back to the entire operand can pull every unrelated
+          // lane of the same packed array into a feedback trace.
           if (test === undefined)
             return (
-              structural &&
+              (structural || (assignment.kind === "continuous" && !!resolveSelector && !observedBits)) &&
               visitTruth(condition) &&
               visit(yes, slot, signed, width) &&
               visit(no, slot, signed, width)
@@ -742,7 +829,8 @@ export function packedDependencies(
             // An unknown condition can change this bit if at least one arm
             // supplies a known value and the arm values differ.
             if (yesBit === undefined || noBit === undefined) return false;
-            if (yesBit !== noBit && /[01]/.test(yesBit + noBit) && !visitTruth(condition))
+            if (yesBit !== noBit && (assignment.kind === "primitive" || /[01]/.test(yesBit + noBit)) &&
+                !visitTruth(condition))
               return false;
           }
           return (
@@ -834,7 +922,7 @@ export function packedDependencies(
     const dataInputs = new Set(
       assignment.inputs
         .filter(({ kind }) =>
-          kind === "data" || (structural && kind === "control"),
+          kind === "data" || ((structural || assignment.kind === "primitive") && kind === "control"),
         )
         .map(({ signal }) => signal),
     );
@@ -843,11 +931,73 @@ export function packedDependencies(
   };
 }
 
+function loopReads(
+  dependencies: ReturnType<typeof packedDependencies>,
+  assignment: Assignment,
+  writes: NonNullable<ReturnType<typeof staticLoopWrites>>,
+  bit: number,
+) {
+  const combined: Reads = new Map();
+  for (const { range, read } of writes.iterations) {
+    if (!contains(range, bit)) continue;
+    const reads = dependencies(
+      { ...assignment, targetIndex: undefined },
+      Math.abs(bit - range[1]),
+      selector => evaluateTraceValue(selector, undefined, read),
+      Math.abs(range[0] - range[1]) + 1,
+    );
+    if (!reads || !writes.reduction) return reads;
+    for (const [signal, bits] of reads) {
+      const selected = combined.get(signal);
+      if (!selected) combined.set(signal, bits);
+      else for (const index of bits) selected.add(index);
+    }
+  }
+  return writes.reduction ? combined : null;
+}
+
+function bitDependency(targetBit: number, reads: Reads) {
+  return {
+    targetBit,
+    reads: [...reads].map(([signal, bits]) => ({
+      signal,
+      bits: [...bits].sort((a, b) => a - b),
+    })),
+  };
+}
+
+// Unfocused snapshots also accept bit path selectors. Materialize the lane
+// table before merging segments, while counters and guards still use local ids.
+export function loopBitDependencies(assignment: Assignment, signals: SignalMap, budget: number) {
+  const range = signals.get(assignment.targets[0])?.packedRange;
+  if (!range) return;
+  const width = Math.abs(range[0] - range[1]) + 1;
+  let work = width * Math.max(1, assignment.inputs.length);
+  if (!Number.isSafeInteger(work) || work > budget) return;
+  const writes = staticLoopWrites(assignment, signals);
+  if (!writes) return;
+  if (writes.reduction) work *= writes.iterations.length;
+  if (work > budget) return;
+  const dependencies = packedDependencies(
+    id => signals.get(id)?.packedRange,
+    id => signals.get(id)?.signed,
+  );
+  const mappings = [];
+  for (let offset = 0; offset < width; offset++) {
+    const bit = Math.min(...range) + offset;
+    const reads = loopReads(dependencies, assignment, writes, bit);
+    if (reads === undefined) return { work };
+    if (reads) mappings.push(bitDependency(bit, reads));
+  }
+  return { work, mappings, reduction: writes.reduction };
+}
+
 export function focusPackedTrace(
   trace: VideTrace,
   selection: number | [number, number] | undefined,
   direction: TraceDirection,
   bindings: ReadonlyMap<number, Signal>,
+  mode: "static" | "temporal" = "static",
 ): VideTrace {
   const limit = 16384;
   const descriptors = new Map(
@@ -942,20 +1092,44 @@ export function focusPackedTrace(
   if (end - start + 1 > limit) return budgetFallback();
   for (let bit = start; bit <= end; bit++) enqueue(trace.root, bit);
 
-  const lookup = new Map<number, Map<number, Reads | undefined>>();
+  // Temporal analysis needs both accepted and rejected writer candidates.
+  // It evaluates the counter and selector using the samples at the chosen tick.
+  const writesByAssignment = new Map<number, ReturnType<typeof staticLoopWrites>>();
+  function loopWrites(id: number) {
+    if (mode === "temporal") return;
+    if (!writesByAssignment.has(id))
+      writesByAssignment.set(id, staticLoopWrites(trace.assignments[id], descriptors));
+    return writesByAssignment.get(id);
+  }
+  const constants = new Map<number, TraceOperand>();
+  if (mode === "static") {
+    for (const [id, signal] of descriptors) {
+      const operand = constantOperand(signal);
+      if (operand) constants.set(id, operand);
+    }
+  }
+  const resolveConstant = (selector: AssignmentValue) =>
+    evaluateTraceValue(selector, undefined, id => constants.get(id));
+  function selectorInput(input: Assignment["inputs"][number]) {
+    return mode === "static" && (!!input.loopIndex || constants.has(input.signal));
+  }
+  const lookup = new Map<number, Map<number, Reads | null | undefined>>();
   function readsAt(id: number, range: Range, bit: number) {
-    const values = lookup.get(id) ?? new Map<number, Reads | undefined>();
+    const values = lookup.get(id) ?? new Map<number, Reads | null | undefined>();
     if (!lookup.has(id)) lookup.set(id, values);
-    if (!values.has(bit))
-      values.set(
-        bit,
-        dependencies(
-          trace.assignments[id],
-          Math.abs(bit - range[1]),
-          undefined,
-          Math.abs(range[0] - range[1]) + 1,
-        ),
-      );
+    if (!values.has(bit)) {
+      const assignment = trace.assignments[id];
+      const writes = loopWrites(id);
+      if (writes?.reduction) examined += writes.iterations.length;
+      values.set(bit, writes
+        ? loopReads(dependencies, assignment, writes, bit)
+        : dependencies(
+            assignment,
+            Math.abs(bit - range[1]),
+            constants.size && assignment.inputs.some(selectorInput) ? resolveConstant : undefined,
+            Math.abs(range[0] - range[1]) + 1,
+          ));
+    }
     return values.get(bit);
   }
 
@@ -963,9 +1137,10 @@ export function focusPackedTrace(
     id: number,
     targetSignal: number | undefined,
     output: number | undefined,
-    reads: Reads | undefined,
+    reads: Reads | null | undefined,
     state: number,
   ) {
+    if (reads === null) return;
     const assignment = trace.assignments[id];
     const relation = used.get(id) ?? {
       inputs: new Map<number, Set<number> | null>(),
@@ -984,9 +1159,14 @@ export function focusPackedTrace(
         : targetSignal === undefined
           ? undefined
           : enqueue(targetSignal, output);
-    for (const { signal, kind } of assignment.inputs) {
-      const selected = kind === "data" ? reads?.get(signal) : undefined;
-      if (kind === "data" && reads && !selected) continue;
+    for (const input of assignment.inputs) {
+      const { signal, kind, readBits } = input;
+      // A gate can have a known pin selection even when its electrical
+      // resolution (and therefore its expression dependencies) is unknown.
+      const selected = assignment.primitive && readBits?.length
+        ? readBits
+        : kind === "data" ? reads?.get(signal) : undefined;
+      if (kind === "data" && reads && !selected && !selectorInput(input)) continue;
       const known = relation.inputs.get(signal);
       if (!selected) relation.inputs.set(signal, null);
       else if (known !== null) {
@@ -1024,7 +1204,7 @@ export function focusPackedTrace(
           assignment.targets.length === 1
             ? (assignment.targetRange ?? ranges.get(demand.signal))
             : undefined;
-        const bit = assignment.targetIndex || !range ? undefined : demand.bit;
+        const bit = !range || (assignment.targetIndex && !loopWrites(id)) ? undefined : demand.bit;
         if (bit !== undefined && range && !contains(range, bit)) continue;
         include(
           id,
@@ -1035,9 +1215,16 @@ export function focusPackedTrace(
         );
         continue;
       }
+      const demandedBit = demand.bit;
+      if (
+        assignment.primitive &&
+        demandedBit !== undefined &&
+        !assignment.inputs.some(input => input.signal === demand.signal &&
+          (!input.readBits?.length || input.readBits.includes(demandedBit)))
+      ) continue;
       const target = assignment.targets[0];
       const range = assignment.targetRange ?? ranges.get(target);
-      if (!range || assignment.targetIndex || assignment.targets.length !== 1) {
+      if (!range || (assignment.targetIndex && !loopWrites(id)) || assignment.targets.length !== 1) {
         for (const target of new Set(
           assignment.targets.length ? assignment.targets : [undefined],
         ))
@@ -1049,13 +1236,14 @@ export function focusPackedTrace(
       if (!outputs) {
         outputs = { byBit: new Map(), all: [], possible: [] };
         const controls = assignment.inputs.some(
-          ({ signal, kind }) => signal === demand.signal && kind !== "data",
+          input => input.signal === demand.signal && (input.kind !== "data" || selectorInput(input)),
         );
         const first = Math.min(...range);
         const last = Math.max(...range);
         for (let bit = first; bit <= last; bit++) {
           if (overBudget()) return budgetFallback();
           const reads = readsAt(id, range, bit);
+          if (reads === null) continue;
           if (!reads || controls) {
             outputs.possible.push(bit);
             outputs.all.push(bit);
@@ -1103,7 +1291,9 @@ export function focusPackedTrace(
       return [
         {
           ...input,
-          readBits: implicitScalars.has(input.signal)
+          readBits: assignment.primitive
+            ? input.readBits
+            : implicitScalars.has(input.signal)
             ? undefined
             : selected?.sort((a, b) => a - b),
         },
@@ -1120,19 +1310,7 @@ export function focusPackedTrace(
         bitDependencies:
           relation.outputs && assignment.targets.length === 1
             ? [...relation.dependencies]
-                .flatMap(([targetBit, reads]) =>
-                  reads
-                    ? [
-                        {
-                          targetBit,
-                          reads: [...reads].map(([signal, bits]) => ({
-                            signal,
-                            bits: [...bits].sort((a, b) => a - b),
-                          })),
-                        },
-                      ]
-                    : [],
-                )
+                .flatMap(([targetBit, reads]) => reads ? [bitDependency(targetBit, reads)] : [])
                 .sort((a, b) => a.targetBit - b.targetBit)
             : undefined,
         value:

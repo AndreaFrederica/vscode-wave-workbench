@@ -170,6 +170,32 @@ test('VCS KDB: modport aliases retain the backing packed selection', {
   }
 });
 
+test('VCS KDB: parameter overrides resolve indexed modport ranges on both packed directions', {
+  skip: !process.env.WAVE_TEST_MODPORT_PARAMETER,
+}, async t => {
+  const session = createSession();
+  t.after(() => session.dispose());
+  await session.open(path.join(process.env.WAVE_TEST_MODPORT_PARAMETER, 'simv.daidir'));
+  for (const [channel, suffix, base] of [['low', 'a', 1], ['high', 'b', 5]]) {
+    const owner = 'param_tb.' + channel;
+    for (const [member, write, read, range] of [
+      ['data', 'tx', 'rx', [base + 1, base]],
+      ['ascending', 'up', 'up', [base, base + 1]],
+    ]) {
+      const physical = await session.resolve(owner + '.' + member);
+      const expected = { ...physical, interfaceRange: range };
+      assert.deepEqual(await session.interfaceMember('param_tb.w' + suffix, 'lane.' + write), expected);
+      assert.deepEqual(await session.interfaceMember('param_tb.r' + suffix, 'lane.' + read), expected);
+      assert.deepEqual(await session.interfaceMember(owner, 'receiver.' + read), expected);
+      const users = await session.interfaceUsers(owner, member);
+      assert.deepEqual(users.map(user => user.instance).sort(), ['param_tb.r' + suffix, 'param_tb.w' + suffix]);
+      for (const user of users) assert.deepEqual(user.interfaceRange, range);
+    }
+    const parts = await session.interfaceMembers(owner, 'sender.pair');
+    assert.deepEqual(parts.map(part => part.interfaceRange), [[base, base], [base + 1, base + 1]]);
+  }
+});
+
 test('VCS KDB: wildcard port binding preserves composite modport targets', {
   skip: !process.env.WAVE_TEST_WILDCARD_KDB,
 }, async t => {
@@ -937,6 +963,20 @@ test('VCS KDB module schematic keeps array ports, slices, constants and hierarch
   assert.equal(detail.module.parent, 'arrays_tb');
   assert.deepEqual(detail.nodes.filter((node) => node.kind === 'port')
     .map(({label, direction}) => [label, direction]), [['en', 'input'], ['i', 'input'], ['o', 'output']]);
+});
+
+test("KDB resolves scalar ANSI output registers in single and grouped port declarations", {
+  skip: !process.env.WAVE_TEST_VCS_LIBERTY_BANK,
+}, async (t) => {
+  const session = createSession();
+  t.after(() => session.dispose());
+  await session.open(path.join(process.env.WAVE_TEST_VCS_LIBERTY_BANK, "simv.daidir"));
+  for (const [pin, line] of [["launch0.Q", 2], ["pair.Q1", 8], ["capture.Q0", 16]]) {
+    const signal = await session.resolve(`bank_tb.dut.${pin}`);
+    assert.equal(signal.kind, "npiReg");
+    assert.equal(signal.line, line);
+    assert.equal(path.basename(signal.file), "clock_liberty_bank_tb.sv");
+  }
 });
 
 test("Verdi NPI KDB resolves VHDL field declarations and validates each array coordinate", {

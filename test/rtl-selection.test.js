@@ -5,7 +5,7 @@
 
 const {test}=require('node:test'),assert=require('node:assert/strict'),path=require('node:path');
 const {identifiers,resolveSelection}=require('../dist/rtl-selection'),{Backend}=require('../dist/backend');
-const {findRtlSignals, readSignalsAt} = require('../dist/signal-lookup');
+const {findSignal, findRtlSignals, readSignalsAt} = require('../dist/signal-lookup');
 const {codeOnly, portConnection} = require('../dist/rtl-selection');
 test('large RTL block extracts references and excludes comments, strings, literals, keywords and named port labels',()=>{
  const code=`logic [7:0] data; assign valid = en ? data[0] : fallback;
@@ -52,6 +52,47 @@ test('RTL hover resolves separately dumped array members in the selected instanc
   const bit = await findRtlSignals(backend, scope, 'operands[0][0]');
   assert.equal(bit.signals[0].bitOffset, 0);
   assert.deepEqual(await readSignalsAt(backend, bit.signals, 458002), ['1']);
+});
+
+test('FST logical memory paths require an array scope and keep the recorded word identity', async () => {
+  const word = { id: '1', scope: 'tb.mem', name: 'mem[35][31:0]', width: 32, supported: true };
+  const signals = [
+    word,
+    { ...word, id: '2', scope: 'tb.dut', name: 'dut[35][31:0]' },
+    { ...word, id: '3', scope: 'tb', name: 'mem[36][31:0]' },
+    { ...word, id: '4', name: 'mem[36][31:0]' },
+  ];
+  const pages = [];
+  const backend = {
+    fst: {},
+    async request(action, { query, offset }) {
+      if (action === 'fstScopes') {
+        pages.push(offset);
+        const scopes = [{ path: 'tb.dut', kind: 0 }, { path: 'tb.mem', kind: 22 }];
+        return { scopes: [scopes[offset]], total: scopes.length };
+      }
+      assert.equal(action, 'search');
+      const matches = signals.filter(s =>
+        `${s.scope}.${s.name}`.toLowerCase().startsWith(query.toLowerCase()));
+      return { signals: matches, total: matches.length };
+    },
+  };
+  assert.equal((await findSignal(backend, 'tb.mem[36]')).id, '3');
+  assert.deepEqual(pages, []);
+  const [logical, bit] = await Promise.all([
+    findSignal(backend, 'tb/mem[35]'),
+    findSignal(backend, 'TB.MEM[35][9]', '.', true),
+  ]);
+  assert.deepEqual(logical, word);
+  assert.deepEqual(bit, { ...word, width: 1, sourceWidth: 32, bitOffset: 9 });
+  assert.deepEqual(await findSignal(backend, 'tb.mem.mem[35][9]'), bit);
+  await assert.rejects(findSignal(backend, 'tb.mem[35][32]'), /not found/);
+  await assert.rejects(findSignal(backend, 'tb.dut[35]'), /not found/);
+  assert.deepEqual((await findRtlSignals(backend, 'tb', 'dut')).signals, []);
+  assert.deepEqual((await findRtlSignals(backend, 'tb', 'dut[35]')).signals, []);
+  assert.deepEqual(pages, [0, 1]);
+  delete backend.fst;
+  await assert.rejects(findSignal(backend, 'tb.mem[35]'), /not found/);
 });
 
 test('RTL hover recognizes both endpoints of a named port connection', () => {

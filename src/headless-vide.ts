@@ -87,6 +87,12 @@ export function headlessTraceHost(
       cwd: typeof cwd === "string" ? path.resolve(workspace, cwd) : root,
       windowsHide: true,
     });
+    // Windows keeps the working directory locked until the process exits.
+    if (temporary) child.once("close", () => {
+      void rm(root, { recursive: true, force: true, maxRetries: 5 }).catch((error) =>
+        log(String(error)),
+      );
+    });
     const connection = createMessageConnection(
       new StreamMessageReader(child.stdout),
       new StreamMessageWriter(child.stdin),
@@ -98,10 +104,6 @@ export function headlessTraceHost(
       children.delete(dispose);
       connection.dispose();
       child.kill();
-      if (temporary)
-        void rm(root, { recursive: true, force: true }).catch((error) =>
-          log(String(error)),
-        );
     };
     children.add(dispose);
     child.stderr.on("data", (data) => log(String(data)));
@@ -168,6 +170,11 @@ export function headlessTraceHost(
           rootUri: uri,
           workspaceFolders: [{ name: path.basename(root), uri }],
           capabilities: { general: { positionEncodings: ["utf-16"] } },
+          // Skip the background diagnostic pass in this dedicated query server.
+          // Trace compilation still checks the selected files and includes.
+          initializationOptions: {
+            diagnostics: { semantic: { enable: false } },
+          },
         },
         startup.token,
       );
@@ -234,7 +241,7 @@ export function headlessTraceHost(
         await writeFile(path.join(root, "vide.toml"), manifest, { flag: "wx" });
         return await start(root, true);
       } catch (error) {
-        await rm(root, { recursive: true, force: true });
+        await rm(root, { recursive: true, force: true, maxRetries: 5 });
         throw error;
       }
     },

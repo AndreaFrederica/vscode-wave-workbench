@@ -116,6 +116,45 @@ export function simpleAssignmentMacro(
   };
 }
 
+// Keep source order even for repeated names and nested concatenations. The
+// semantic index supplies widths and RHS offsets for the selected members.
+export function fixedPackedWriteMembers(lhs: string) {
+  const input = codeOnly(lhs).replace(/\s+/g, "");
+  if (!input.startsWith("{") || !input.endsWith("}")) return;
+  const members: { name: string; range?: [number, number] }[] = [];
+  const identifier = /([A-Za-z_][\w$]*)(?:\[(-?\d+)(?::(-?\d+))?\])?/y;
+  let depth = 0;
+  let expectMember = true;
+  for (let offset = 0; offset < input.length; offset++) {
+    const token = input[offset];
+    if (token === "{" && expectMember) {
+      if (++depth > 32) return;
+    } else if (token === "}" && !expectMember) {
+      if (--depth === 0 && offset !== input.length - 1) return;
+    } else if (token === "," && !expectMember) {
+      expectMember = true;
+    } else if (expectMember) {
+      identifier.lastIndex = offset;
+      const match = identifier.exec(input);
+      if (!match || KEYWORDS.has(match[1]) || members.length >= 64) return;
+      const [, name, left, right] = match;
+      const range: [number, number] | undefined = left === undefined
+        ? undefined : [Number(left), Number(right ?? left)];
+      if (range?.some(index => !Number.isSafeInteger(index))) return;
+      for (const previous of members) {
+        if (name !== previous.name) continue;
+        if (!range || !previous.range ||
+            (Math.min(...range) <= Math.max(...previous.range) &&
+             Math.min(...previous.range) <= Math.max(...range))) return;
+      }
+      members.push(range ? { name, range } : { name });
+      offset = identifier.lastIndex - 1;
+      expectMember = false;
+    } else return;
+  }
+  return depth === 0 && !expectMember ? members : undefined;
+}
+
 export function vscOperandExpression(text: string, packedIndex = false): { code: string; names: string[] } | undefined {
   const code = text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (comment) =>
     comment.replace(/[^\r\n]/g, " "),

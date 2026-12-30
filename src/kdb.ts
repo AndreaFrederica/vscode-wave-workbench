@@ -364,7 +364,7 @@ class KdbSession implements DesignSession {
 export function isMissingKdbDeclaration(error: unknown) {
   return (
     error instanceof Error &&
-    /^KDB (?:object|declaration) not found:/.test(error.message)
+    /^KDB (?:object|declaration|scope) not found:/.test(error.message)
   );
 }
 

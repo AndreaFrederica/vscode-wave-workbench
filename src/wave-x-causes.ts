@@ -3,15 +3,18 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { declaredSignalName, traceSignalScope, type AssignmentValue, type VideTrace } from "./rtl-trace";
-import { packedDependencies } from "./rtl-trace-bits";
+import { declaredSignalName, traceSignalPath, traceSignalScope, type AssignmentValue, type VideTrace } from "./rtl-trace";
+import { gateDriversByBit, packedDependencies } from "./rtl-trace-bits";
 import { evaluateTraceValue, isTraceArithmetic, partSelectWindow, resolvePackedPartSelection,
   resolvePackedSelection, sliceTraceBits, traceInteger } from "./rtl-trace-values";
 import type { AnalysisView } from "./wave-analysis-types";
 import type { ObservedContext } from "./wave-analysis-observations";
-import { firstUnknown, packedUnknownOnsets, unknownOnsets, unknownTraceCandidates, type UnknownOnsetPosition } from "./wave-trace-unknown";
+import type { LiveContext } from "./wave-analysis-context";
+import { firstUnknown, packedUnknownOnsets, unknownOnsets, unknownOnsetsFromEvents,
+  unknownTraceCandidates, type UnknownOnsetPosition } from "./wave-trace-unknown";
+import type { liveContentionWindow } from "./wave-live-x";
 import { findExactSignal, findSignal } from "./signal-lookup";
-import { tracePackedSelection } from "./rtl-trace-observations";
+import { tracePackedSelection, tracePartSelection } from "./rtl-trace-observations";
 import { label } from "./shared/signals";
 import { parseWaveTick } from "./shared/wave-tick";
 import { digitalValue, readSignalEvents } from "./wave-compare";
@@ -19,8 +22,14 @@ import { coordinateEndpoint, packedCoordinatesAtOffset, packedCoordinateRange } 
 import { recordedSwitchStrengths, binarySwitchPathConflicts, type ExecutionEvent, type RecordedContinuousDriver, type RecordedDefiniteContention, type RecordedSwitchHop,
   type readExecutionEvidence } from "./rtl-execution";
 import { codeOnly } from "./rtl-selection";
+import { compareDriverSamples, linkDriverInputs, type DriverDelta, type DriverInput, type SwitchInput } from "./trace-driver-changes";
+import { firstSampleAtOrAfter } from "./rtl-trace-candidates";
 
-type Trace = VideTrace & { context?: ObservedContext["context"]; execution?: ObservedContext["execution"] };
+type Trace = VideTrace & {
+  context?: ObservedContext["context"] | LiveContext["context"];
+  execution?: ObservedContext["execution"];
+};
+type Assignment = VideTrace["assignments"][number];
 type WaveformObservation = NonNullable<Trace["context"]>["observations"][number];
 type CursorObservation = Pick<WaveformObservation, "signal" | "value" | "recordedSignal" | "cursorSamples"> &
   Partial<Pick<WaveformObservation, "waveformSignal">>;
@@ -52,7 +61,7 @@ const causeLabels = {
   mixedContention: "Bus contention with indeterminate switch drive",
   uninitializedMemory: "X from uninitialized array (memory) element",
   constantX: "X from constant X",
-  forcedX: "Signal is forced to X",
+  forcedX: "X from force",
 };
 type CauseReason = keyof typeof causeLabels;
 export function xCauseReasonLabel(reason: CauseReason | undefined) {
@@ -65,13 +74,26 @@ type Cause = {
   tick: string;
   value: string;
   changeOrder?: number;
+  // Older force records use declaration order, while bit contention uses
+  // projected order. Preserve changeOrder and expose both coordinates.
+  rootChangeOrder?: number;
+  waveformChangeOrder?: number;
   afterChangeOrder?: number;
   driverSampleOrder?: number;
+  callbackOrdinal?: number;
+  candidateKind?: ReturnType<typeof unknownTraceCandidates>[number]["kind"];
+  forceEntry?: { file: string; line: number; ordinal: number };
+  releaseEntry?: { file: string; line: number; ordinal: number };
+  precedingForce?: { file: string; line: number; ordinal: number; tick: string };
   outputBits?: number[];
   evidence: "settledExpression" | "temporalCandidate" | "declarationRange";
   reason?: CauseReason;
+  possibleAssignment?: { uri: string; line: number };
   recordedOverride?: { kind: "force" | "release"; tick: string; ordinal: number };
   continuousDrivers?: RecordedContinuousDriver[];
+  driverDelta?: DriverDelta;
+  driverInputs?: DriverInput[];
+  switchInputs?: SwitchInput[];
   switchRoutes?: RecordedSwitchHop[];
   binaryBlockedDrivers?: number[];
   binaryBlockedDriverPairs?: [number, number][];
@@ -85,6 +107,25 @@ type LocatedCause = Cause & {
 };
 
 type CauseRow = Cause & { members?: Cause[] };
+
+export function xCauseOrderLabel(cause: Cause) {
+  const order = cause.waveformChangeOrder ?? cause.changeOrder;
+  if (order === undefined) return;
+  return cause.rootChangeOrder !== undefined && cause.rootChangeOrder !== order
+    ? `bit change #${order} · vector change #${cause.rootChangeOrder}`
+    : `change #${order}`;
+}
+
+type XOrigin = { reason: CauseReason; possibleAssignment?: Cause["possibleAssignment"] };
+
+function assignmentSite({ location }: VideTrace["assignments"][number]) {
+  return { uri: location.uri, line: location.range.start.line + 1 };
+}
+
+function recordedForceSite(entry: ExecutionEvent | undefined) {
+  if (entry?.kind !== "force-entered" || !entry.statementSite || entry.statementSite.ambiguous) return;
+  return { ordinal: entry.ordinal, file: entry.statementSite.file, line: entry.statementSite.line };
+}
 
 function alignedReportExpression(expression: AssignmentValue, condition: (expression: AssignmentValue) => string | undefined): boolean {
   switch (expression.op) {
@@ -116,9 +157,12 @@ function alignedReportExpression(expression: AssignmentValue, condition: (expres
 export type XCausePage = {
   signal: string;
   tick: string;
+  liveSessionId?: string;
+  heldSample?: LiveContext["context"]["heldSample"];
   changeOrder?: number;
   sampling?: "transition" | "endOfTick";
   causes: CauseRow[];
+  driverChanges?: Cause[];
   continuationCursor?: string;
   gaps: string[];
 };
@@ -137,11 +181,102 @@ function overrideRange(selection: ExecutionEvent["statementSelection"], declarat
   return [declaration[0] + step * window.start, declaration[0] + step * (window.end - 1)];
 }
 
+function overrideStatement(callback: ExecutionEvent, byOrdinal: ReadonlyMap<number, ExecutionEvent>) {
+  if (!isDriverOverride(callback)) return;
+  let entry = byOrdinal.get(callback.ordinal - 1);
+  if (entry?.kind === "signal-value-changed") {
+    if (entry.tick !== callback.tick || entry.value !== callback.value) return;
+    entry = byOrdinal.get(callback.ordinal - 2);
+  }
+  const kind = callback.kind === "signal-forced" ? "force-entered" : "release-entered";
+  if (entry?.kind === kind && entry.tick === callback.tick &&
+      entry.instance === callback.instance && entry.signal === callback.signal) return entry;
+}
+
+function vectorOverrideRange(entry: ExecutionEvent | undefined, range: PackedRange) {
+  const selection = entry?.statementSelection;
+  if (!selection || selection.packedPrefix?.length) return;
+  const target = overrideRange(selection, range);
+  if (!target || target.some(bit => bit < Math.min(...range) || bit > Math.max(...range))) return;
+  return target;
+}
+
+function containsBit(range: PackedRange, bit: number) {
+  return bit >= Math.min(...range) && bit <= Math.max(...range);
+}
+
+type ReleaseEvidence = Required<Pick<Cause, "recordedOverride" | "releaseEntry">> & Pick<Cause, "precedingForce">;
+
+// A release callback is synchronous, but the driver monitor runs at the
+// end of the slot. Other signals and sibling bits can change in between.
+// Match only the first settled sample for each released, uninterrupted X.
+function driverRecording(events: readonly ExecutionEvent[], range: PackedRange | undefined) {
+  const byOrdinal = new Map(events.map(event => [event.ordinal, event]));
+  const samples = new Map<number, Map<number, ReleaseEvidence>>();
+  const resumed = new Map<number, Map<number, ExecutionEvent>>();
+  const recording = { events, byOrdinal, samples, resumed };
+  if (!events.some(event => event.kind === "signal-released")) return recording;
+  const forced = new Map<number, NonNullable<Cause["precedingForce"]>>();
+  const pending = new Map<number, ReleaseEvidence>();
+  let tick: string | undefined;
+  for (const event of events) {
+    if (tick !== event.tick) {
+      pending.clear();
+      tick = event.tick;
+    }
+    if (isDriverOverride(event)) {
+      const entry = overrideStatement(event, byOrdinal);
+      const declaration = event.value?.length === 1 ? [0, 0] as const : range;
+      const selection = declaration && vectorOverrideRange(entry, declaration);
+      if (!declaration || !selection || !event.value) {
+        forced.clear();
+        pending.clear();
+        continue;
+      }
+      const first = Math.abs(selection[0] - declaration[0]);
+      const last = Math.abs(selection[1] - declaration[0]);
+      for (let offset = Math.min(first, last); offset <= Math.max(first, last); offset++) {
+        const precedingForce = forced.get(offset);
+        forced.delete(offset);
+        pending.delete(offset);
+        if (event.value[offset] !== "x" || !entry?.statementSite || entry.statementSite.ambiguous) continue;
+        const site = { file: entry.statementSite.file, line: entry.statementSite.line, ordinal: entry.ordinal };
+        if (event.kind === "signal-forced") {
+          forced.set(offset, { ...site, tick: event.tick });
+          continue;
+        }
+        if (entry.targetValueAtEntry?.[offset] !== "x") continue;
+        pending.set(offset, {
+          recordedOverride: { kind: "release", tick: event.tick, ordinal: event.ordinal },
+          releaseEntry: site, precedingForce,
+        });
+      }
+    } else if (event.kind === "signal-value-changed") {
+      for (const offset of forced.keys()) if (event.value?.[offset] !== "x") forced.delete(offset);
+      for (const offset of pending.keys()) if (event.value?.[offset] !== "x") pending.delete(offset);
+    } else if (pending.size && event.kind === "contention-sampled") {
+      const matched = new Map<number, ReleaseEvidence>();
+      for (const { offset } of driverRows(event)) {
+        const release = pending.get(offset);
+        pending.delete(offset);
+        if (!release || event.value?.[offset] !== "x") continue;
+        matched.set(offset, release);
+        const ordinal = release.recordedOverride.ordinal;
+        const lanes = resumed.get(ordinal) ?? new Map<number, ExecutionEvent>();
+        lanes.set(offset, event);
+        resumed.set(ordinal, lanes);
+      }
+      if (matched.size) samples.set(event.ordinal, matched);
+    }
+  }
+  return recording;
+}
+
 function recordedBitCause(
   context: NonNullable<Trace["context"]>,
   root: NonNullable<Trace["context"]>["observations"][number],
   selectedBit: number,
-  events: readonly ExecutionEvent[],
+  recording: ReturnType<typeof driverRecording>,
   coverageStart: string,
   ordered: boolean,
 ): LocatedCause | undefined {
@@ -164,8 +299,7 @@ function recordedBitCause(
   const initial = fragment.initial ?? fragment.history[0];
   if (!initial?.value || BigInt(initial.tick) < BigInt(coverageStart)) return;
   const changes = fragment.initial ? fragment.history : fragment.history.slice(1);
-  const recorded = events.filter(event => event.instance + "." + event.signal === recordedPath);
-  const byOrdinal = new Map(recorded.map(event => [event.ordinal, event]));
+  const { events: recorded, byOrdinal, resumed } = recording;
   const transitions: { event: ExecutionEvent; before: string; value: string }[] = [];
   let previous = initial.value;
   // VPI reports changes to the entire declaration, including changes in other FSDB fragments.
@@ -195,19 +329,32 @@ function recordedBitCause(
   if (!selected || bitValue(selected.value) !== "x" ||
       !/^[01z]$/.test(bitValue(selected.before) ?? "")) return;
   const { event: change } = selected;
-  const start = byOrdinal.get(change.ordinal - 1);
-  const force = byOrdinal.get(change.ordinal + 1);
+  // Resolved nets and variables can report cbForce on opposite sides of cbValueChange.
+  const priorEvent = byOrdinal.get(change.ordinal - 1);
+  const force = priorEvent?.kind === "signal-forced" && priorEvent.tick === change.tick &&
+      priorEvent.value === change.value ? priorEvent : byOrdinal.get(change.ordinal + 1);
+  const start = force && overrideStatement(force, byOrdinal);
   const changeOrder = bitChanges.filter(({ event }) =>
     event.tick === change.tick && event.ordinal <= change.ordinal).length;
+  const rootChangeOrder = vector && !root.projected
+    ? transitions.filter(({ event }) => event.tick === change.tick && event.ordinal <= change.ordinal).length
+    : undefined;
+  const orders = rootChangeOrder === undefined ? {} : { rootChangeOrder, waveformChangeOrder: changeOrder };
+  const bitPath = `${declaredSignalName(recordedPath)}[${bit}]`;
   if (vector) {
+    const overridesBit = (event: ExecutionEvent) => {
+      if (!isDriverOverride(event)) return false;
+      const selection = vectorOverrideRange(overrideStatement(event, byOrdinal), range);
+      return !selection || containsBit(selection, bit);
+    };
     const offset = Math.abs(bit - range[0]);
     let sample = change.continuousDriverBits?.find(sample => sample.offset === offset);
+    let callbackOrdinal = change.ordinal;
     let sampleTick = change.tick;
     let updatedSample = false;
-    const bitPath = `${declaredSignalName(recordedPath)}[${bit}]`;
     if (sample && ordered && !cursor) {
       const later = recorded.filter(event => event.ordinal > change.ordinal);
-      if (!later.some(isDriverOverride)) {
+      if (!later.some(overridesBit)) {
         let signature = driverSignature(sample.drivers, sample.switchRoutes, sample.definiteContention);
         for (const event of later) {
           if (event.kind !== "signal-value-changed" ||
@@ -220,6 +367,7 @@ function recordedBitCause(
           if (key === signature) continue;
           signature = key;
           sample = next;
+          callbackOrdinal = event.ordinal;
           sampleTick = event.tick;
           updatedSample = true;
         }
@@ -227,16 +375,16 @@ function recordedBitCause(
     }
     const drivers = sample?.drivers;
     const indeterminate = sample?.switchRoutes?.some(hop => hop.control !== undefined);
-    const prior = recorded.findLast(event => event.ordinal < change.ordinal && isDriverOverride(event));
+    const prior = recorded.findLast(event => event.ordinal < change.ordinal && overridesBit(event));
     if (drivers && (indeterminate ? switchRouteEndsAt(sample.switchRoutes, bitPath) : recordedBusContention(drivers)) &&
         (!sample.definiteContention || switchRouteEndsAt(sample.definiteContention.switchRoutes, bitPath)) &&
-        force?.kind !== "signal-forced" && force?.kind !== "signal-released" &&
+        (!force || !overridesBit(force)) &&
         prior?.kind !== "signal-forced" && (prior || context.historyStart === coverageStart)) {
       const signal = root.projected && root.waveformSignal
         ? root.waveformSignal : `${declaredSignalName(root.waveformSignal ?? recordedPath)}[${bit}]`;
       return {
         signal,
-        tick: sampleTick, value: "x", ...(!updatedSample && { changeOrder }),
+        tick: sampleTick, value: "x", callbackOrdinal, ...(!updatedSample && { changeOrder, ...orders }),
         reason: recordedContentionReason(drivers, sample.switchRoutes, sample.definiteContention),
         evidence: "settledExpression", continuousDrivers: drivers,
         switchRoutes: sample.switchRoutes,
@@ -244,11 +392,11 @@ function recordedBitCause(
         ...(sample.definiteContention && { definiteContention: sample.definiteContention }),
       };
     }
-    return;
   }
   const target = (entry: ExecutionEvent) => {
     const selection = entry.statementSelection;
     if (!selection) return;
+    if (vector) return vectorOverrideRange(entry, range);
     if ("wholeWidth" in selection)
       return selection.wholeWidth === width ? [width - 1, 0] as const : undefined;
     if (!packed || selection.packedPrefix?.length !== packed.dimensions.length - 1) return;
@@ -261,7 +409,10 @@ function recordedBitCause(
   };
   const selectsX = (entry: ExecutionEvent) => {
     const selection = target(entry);
-    return selection && entry.rhsSample?.length === selection[0] - selection[1] + 1 &&
+    if (!selection || !containsBit(selection, bit)) return false;
+    // For an unbased 'x VCS can expose a one-bit RHS. The force callback
+    // and the recorded net value must still confirm X on the selected bit.
+    return entry.rhsSample === "x" || entry.rhsSample?.length === Math.abs(selection[0] - selection[1]) + 1 &&
       sliceTraceBits(entry.rhsSample, selection, bit, bit) === "x";
   };
   if (start?.kind !== "force-entered" || force?.kind !== "signal-forced" ||
@@ -269,15 +420,21 @@ function recordedBitCause(
       fragmentValue(start.targetValueAtEntry) !== selected.before || !selectsX(start)) return;
   const next = cursor && transitions.find(({ event }) => event.ordinal > cursor.event.ordinal);
   let sameValueForce: Cause["sameValueForce"];
+  let recordedOverride: Cause["recordedOverride"] = { kind: "force", tick: force.tick, ordinal: force.ordinal };
   for (const callback of recorded) {
     if (callback.ordinal <= force.ordinal) continue;
     if (next && callback.ordinal >= next.event.ordinal) break;
-    const previous = byOrdinal.get(callback.ordinal - 1);
-    const entry = previous?.kind === "signal-value-changed"
-      ? byOrdinal.get(previous.ordinal - 1) : previous;
+    const entry = overrideStatement(callback, byOrdinal);
     if (callback.kind === "signal-released") {
       const released = entry?.kind === "release-entered" && entry.tick === callback.tick && target(entry);
-      if (!released || bit >= released[1] && bit <= released[0]) return;
+      if (!released) return;
+      if (!containsBit(released, bit)) continue;
+      if (packed) return;
+      const offset = Math.abs(range[0] - bit);
+      const sample = resumed.get(callback.ordinal)?.get(offset);
+      if (!sample || next && sample.ordinal >= next.event.ordinal ||
+          !recordedDriverX(sample, offset, vector ? bitPath : recordedPath)) return;
+      recordedOverride = { kind: "release", tick: callback.tick, ordinal: callback.ordinal };
     }
     if (callback.kind === "signal-forced" && entry?.kind === "force-entered" &&
         entry.tick === callback.tick && callback.value === entry.targetValueAtEntry &&
@@ -288,12 +445,13 @@ function recordedBitCause(
   }
   const signal = packed
     ? packed.name + packedCoordinatesAtOffset(packed.dimensions, bit).map(index => "[" + index + "]").join("")
-    : recordedPath;
+    : vector ? bitPath : recordedPath;
   return {
     signal,
-    tick: change.tick, value: "x", changeOrder,
+    tick: change.tick, value: "x", changeOrder: rootChangeOrder ?? changeOrder, ...orders, callbackOrdinal: change.ordinal,
+    forceEntry: recordedForceSite(start),
     reason: "forcedX", evidence: "settledExpression",
-    recordedOverride: { kind: "force", tick: force.tick, ordinal: force.ordinal }, sameValueForce,
+    recordedOverride, sameValueForce,
   };
 }
 
@@ -301,7 +459,7 @@ function switchRouteEndsAt(routes: readonly RecordedSwitchHop[] | undefined, sig
   return !!routes?.some(hop => hop.to === signal) && !routes.some(hop => hop.from === signal);
 }
 
-function isDriverOverride(event: ExecutionEvent) {
+export function isDriverOverride(event: ExecutionEvent) {
   return event.kind === "signal-forced" || event.kind === "signal-released";
 }
 
@@ -310,6 +468,12 @@ function driverSignature(drivers: readonly RecordedContinuousDriver[], routes?: 
   return JSON.stringify([drivers.map(driver => JSON.stringify(driver)).sort(),
     routes?.map(hop => JSON.stringify(hop)).sort(), fixed]);
 }
+
+function driverSnapshot(tick: string, ordinal: number | undefined, drivers: readonly RecordedContinuousDriver[],
+                        routes?: readonly RecordedSwitchHop[], fixed?: RecordedDefiniteContention) {
+  return { tick, ordinal, drivers, signature: driverSignature(drivers, routes, fixed) };
+}
+type DriverSnapshot = ReturnType<typeof driverSnapshot>;
 
 function isSwitchXCallback(event: ExecutionEvent) {
   return event.kind === "signal-value-changed" && (
@@ -521,7 +685,76 @@ function compareCauses(a: CauseRow, b: CauseRow) {
   return BigInt(a.tick) > BigInt(b.tick) ? -1 : 1;
 }
 
-async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, operation: AbortSignal,
+// The live history starts at a retained snapshot and ends at a reconciled
+// callback. Count changes on the requested bit, including repeated ticks.
+function capturedXEntry(point: WaveformObservation, bit: number | undefined, state: string) {
+  let entrance: Awaited<ReturnType<typeof firstUnknown>> = null;
+  let previous: string | undefined;
+  let tick: string | undefined;
+  let order = 0;
+  for (const sample of [point.initial, ...point.history]) {
+    if (!sample?.value) continue;
+    const value = bit === undefined || point.projected ? sample.value
+      : sliceTraceBits(sample.value, point.range ?? [point.width - 1, 0], bit, bit);
+    if (value === undefined) return;
+    if (value === previous) continue;
+    if (sample.tick !== tick) order = 0;
+    tick = sample.tick;
+    const changeOrder = previous === undefined ? undefined : ++order;
+    if (value.includes(state) && !previous?.includes(state))
+      entrance = { tick, value, previous, changeOrder, firstObservedSample: previous === undefined,
+        ordered: true, enteredBits: [] };
+    previous = value;
+  }
+  return previous?.includes(state) ? entrance : undefined;
+}
+
+// Live callbacks have been reconciled against the retained snapshots. The
+// entire declaration is needed for force/release even on a projected bit.
+type CapturedWindow = {
+  events: readonly ExecutionEvent[];
+  noPriorOverrides?: boolean;
+  wholeRoot: WaveformObservation;
+  samples: TransitionSamples;
+  atChange(tick: string, order: number): TransitionSamples | undefined;
+  driverChangeMask?: string;
+};
+
+function combinationalDrive(assignment: Assignment) {
+  return assignment.kind === "continuous" ||
+    (assignment.kind === "primitive" && assignment.delayFreeContinuous);
+}
+
+// For a single combinational expression, the input values at X entry can
+// differ from the settled slot. Force and contention require the full episode.
+function expressionEntry(trace: VideTrace, events: readonly ExecutionEvent[]) {
+  const writers = trace.assignments.filter(writer => writer.targets.includes(trace.root));
+  return writers.length === 1 && combinationalDrive(writers[0]) && !!writers[0].value &&
+    !writers[0].hasUnresolvedOperands && !writers[0].guards?.length &&
+    !events.some(event => isDriverOverride(event) || event.continuousDrivers || event.continuousDriverBits);
+}
+
+function sampleSettled(trace: Trace, declarationView: boolean, sampling: XCausePage["sampling"],
+  events: readonly ExecutionEvent[]) {
+  if (sampling !== undefined) return sampling === "endOfTick";
+  return declarationView && !trace.context?.selectedTransition && expressionEntry(trace, events);
+}
+
+export async function sampledXCauses(trace: VideTrace, context: LiveContext["context"],
+  captured: CapturedWindow, operation: AbortSignal, declarationView: boolean,
+  sampling?: XCausePage["sampling"]): Promise<XEvidence> {
+  const observed = { ...trace, context };
+  const byEntry = sampling === "transition" || sampling === undefined && !declarationView;
+  const entries = byEntry ? await traceVectorEntries(captured, observed, operation, declarationView) : undefined;
+  const result = entries ?? await locateCauses(captured, observed, context.tick, operation, declarationView,
+    sampleSettled(observed, declarationView, sampling, captured.events));
+  const changes = context.selectedTransition ? [] :
+    driverHistory(captured.events, result, context.tick, captured.driverChangeMask, captured.wholeRoot.range);
+  linkDriverInputs(trace, context, changes, true);
+  return presentCauses(result, changes, declarationView);
+}
+
+async function locateCauses(source: AnalysisView | CapturedWindow, trace: Trace, tick: string, operation: AbortSignal,
   declarationView: boolean, endOfTick = false,
   laneSample?: { samples: TransitionSamples; bits: ReadonlySet<number> }) {
   const context = trace.context;
@@ -530,8 +763,22 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
   const selectionGaps = new Set<string>();
   const rangeOnly: CauseRow[] = [];
   if (!context) return { causes: [], rangeOnly, gaps: ["Waveform trace evidence is unavailable."] };
-  const selectedSamples = endOfTick ? undefined : laneSample?.samples ??
-    await observationsAtTransition(viewer, context, trace.execution ? undefined : trace.root, operation);
+  const viewer = "backend" in source ? source : undefined;
+  const captured = "wholeRoot" in source ? source : undefined;
+  const ordered = !!captured || viewer?.meta.supportsOrderedHistory === true;
+  let selectedSamples = endOfTick ? undefined : laneSample?.samples ?? captured?.samples;
+  if (!endOfTick && !selectedSamples && viewer) {
+    const infer = !trace.execution || expressionEntry(trace, trace.execution.events);
+    selectedSamples = await observationsAtTransition(viewer, context, infer ? trace.root : undefined, operation);
+  }
+  if (!endOfTick && captured && !laneSample && !context.selectedTransition &&
+      expressionEntry(trace, captured.events)) {
+    const root = context.observations.find(point => point.signal === trace.root);
+    if (root?.width === 1 && root.value === "x") {
+      const order = observedChangeCount(root, undefined);
+      if (order) selectedSamples = captured.atChange(tick, order) ?? selectedSamples;
+    }
+  }
   const observations = new Map((selectedSamples?.observations ?? context.observations).map(point => [point.signal, point]));
   const partialSamples = selectedSamples?.partialPackedSamples ?? context.partialPackedSamples;
   const coverageBySignal = new Map(context.packedWaveformCoverage?.map(coverage => [coverage.signal, coverage]));
@@ -628,7 +875,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
     });
   }
   const names = new Map(trace.signals.map(signal => [
-    signal.id, [traceSignalScope(signal), signal.name].filter(Boolean).join("."),
+    signal.id, traceSignalPath(signal),
   ]));
   const retainDeclaration = (id: number) => {
     if (!declarationView) return;
@@ -687,7 +934,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
     return strongest["0"] > 0 && strongest["0"] === strongest["1"];
   };
   const reasonAt = async (id: number, entrance: NonNullable<Awaited<ReturnType<typeof firstUnknown>>>,
-      bit: number | undefined): Promise<CauseReason | undefined> => {
+      bit: number | undefined): Promise<XOrigin | undefined> => {
     if (!entrance.value?.includes("x") || trace.scope !== "elaborated" || context.sourceMatch === "mismatched") return;
     const signal = signalById.get(id);
     const writers = drivers.get(id) ?? [];
@@ -697,19 +944,21 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
     if (entrance.tick === "0" && entrance.firstObservedSample &&
         trace.compilation?.complete && !trace.frontier.some(item => item.signal === id)) {
       if (writers.every(writer => writer.kind === "initialization")) {
-        if (prefix && /(?:^|[;])\s*integer\s*$/.test(prefix) && !writers.length) return "uninitializedInteger";
-        if (prefix && /(?:^|[;])\s*(?:reg|logic|wire|tri)\b/.test(prefix)) return "noDriver";
+        if (prefix && /(?:^|[;])\s*integer\s*$/.test(prefix) && !writers.length) return { reason: "uninitializedInteger" };
+        // An undriven wire/tri resolves to Z. Startup X on a net needs
+        // positive driver evidence, even when the static index has no edges.
+        if (prefix && /(?:^|[;])\s*(?:reg|logic)\b/.test(prefix)) return { reason: "noDriver" };
       }
-      if (startupStorage(id, writers)) return "uninitializedStorage";
+      if (startupStorage(id, writers)) return { reason: "uninitializedStorage" };
       if (prefix && plainScalarNet(prefix) && await contendedBus(id, writers))
-        return "busContention";
+        return { reason: "busContention" };
     }
     const candidates = writers.filter(writer => writer.kind !== "initialization");
     if (entrance.tick === "0" || !candidates.length) return;
     if (candidates.length > 1 && (!trace.compilation?.complete || trace.frontier.some(item =>
       item.signal === id && item.reason !== "unresolvedProceduralTiming"))) return;
     const declarationRange = rangeOf(id);
-    let initialWriter = false;
+    const matchingWriters: VideTrace["assignments"] = [];
     for (const writer of candidates) {
       const targetRange = writer.targetRange;
       if (targetRange && bit !== undefined && !writer.targetIndex && !writer.targetElementIndex &&
@@ -727,17 +976,20 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       const start = writer.process?.range.start.character;
       const process = (await sourceLine(writer.process))?.slice(start);
       if (!process || !/^initial\b/.test(process)) return;
-      initialWriter = true;
+      matchingWriters.push(writer);
     }
-    if (initialWriter) return "initialBlock";
+    if (matchingWriters.length) return {
+      reason: "initialBlock",
+      possibleAssignment: matchingWriters.length === 1 ? assignmentSite(matchingWriters[0]) : undefined,
+    };
   };
   const classifications = trace.scope === "elaborated" && trace.compilation?.complete &&
     context.sourceMatch !== "mismatched";
   const recording = trace.execution;
-  const recordedEvents = recording?.waveformMatch === "verified" && !recording.truncated &&
-    classifications
-    ? recording.events
-    : [];
+  const coverageStart = captured ? "0" : recording?.observationCoverage?.status === "complete"
+    ? recording.observationCoverage.start : undefined;
+  const recordedEvents = classifications ? captured?.events ??
+    (recording?.waveformMatch === "verified" && !recording.truncated ? recording.events : []) : [];
   const staticValue = (expression: AssignmentValue | undefined, width?: number) =>
     expression && evaluateTraceValue(expression, width, () => undefined);
   const constantIndex = (expression: AssignmentValue | undefined) => {
@@ -747,7 +999,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
   async function memoryCause(id: number, name: string, bit: number | undefined,
       assignment: VideTrace["assignments"][number]): Promise<Cause | undefined> {
     const read = assignment.wordRead;
-    if (!read || assignment.kind !== "continuous" || assignment.hasUnresolvedOperands ||
+    if (!viewer || !read || assignment.kind !== "continuous" || assignment.hasUnresolvedOperands ||
         assignment.guards?.length || assignment.targetRange || assignment.targetIndex ||
         trace.frontier.some(item => item.signal === id || item.signal === read.signal)) return;
     const memory = signalById.get(read.signal);
@@ -775,7 +1027,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       outputBits: bit === undefined ? undefined : [bit] };
   }
   async function localXReason(id: number, bit: number | undefined, writers: VideTrace["assignments"]):
-      Promise<{ reason: CauseReason; inputIds?: number[] } | undefined> {
+      Promise<(XOrigin & { inputIds?: number[] }) | undefined> {
     const width = observations.get(id)?.width;
     const range = rangeOf(id);
     const lane = (bits: string | undefined) =>
@@ -789,7 +1041,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       const line = await sourceLine(statement.location);
       if (start.line === end.line && !statement.guards?.length &&
           /^force\s+[A-Za-z_$][\w$]*\s*=\s*(?:1'bx|'x)\s*;?$/i.test(line?.slice(start.character, end.character) ?? ""))
-        return { reason: "forcedX" };
+        return { reason: "forcedX", possibleAssignment: assignmentSite(statement) };
     }
     if (active.length !== 1) return;
     const [writer] = active;
@@ -797,7 +1049,8 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
         writer.targetElementIndex || writer.guards?.length) return;
     if (writer.kind === "continuous" && !writer.hasUnresolvedOperands &&
         (writer.value.op === "literal" || writer.value.op === "fillUnknown") &&
-        lane(staticValue(writer.value, width)?.bits) === "x") return { reason: "constantX" };
+        lane(staticValue(writer.value, width)?.bits) === "x")
+      return { reason: "constantX", possibleAssignment: assignmentSite(writer) };
     if (writer.kind !== "blocking" || !writer.process || writer.value.op !== "conditional" ||
         (writer.hasUnresolvedOperands && !writer.unresolvedControlOnly)) return;
     const start = writer.process.range.start;
@@ -811,7 +1064,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
     const selected = condition.bits.includes("1") ? yes : no;
     if ((selected.op === "literal" || selected.op === "fillUnknown") &&
         lane(staticValue(selected, width)?.bits) === "x")
-      return { reason: "constantX", inputIds: condition.inputs };
+      return { reason: "constantX", inputIds: condition.inputs, possibleAssignment: assignmentSite(writer) };
   }
   const temporalCandidates = async () => {
     for (const candidate of unknownTraceCandidates(trace, context.temporalTrace)) {
@@ -822,8 +1075,18 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       const previous = point?.cursorSamples.initial;
       const { value } = candidate;
       let { tick: causeTick, changeOrder } = candidate;
-      let reason: CauseReason | undefined;
-      if (id !== undefined && point?.waveformSignal && previous && candidate.sampleOnly &&
+      let origin: XOrigin | undefined;
+      // A history query can already contain the entry that a point query
+      // would have to look up. Keep its RTL site and projected change order.
+      if (id !== undefined && point && !point.historyTruncated && !candidate.sampleOnly && value.includes("x")) {
+        const entrance = capturedXEntry(point, point.bit, "x");
+        if (entrance?.tick === causeTick && entrance.value === value &&
+            (changeOrder === undefined || changeOrder === entrance.changeOrder)) {
+          if (!viewer || viewer.meta.supportsOrderedHistory) changeOrder = entrance.changeOrder;
+          origin = await reasonAt(id, entrance, point.bit);
+        }
+      }
+      if (viewer && id !== undefined && point?.waveformSignal && previous && candidate.sampleOnly &&
           candidate.tick === tick && value === previous.value && !point.cursorSamples.events.length &&
           !point.cursorSamples.truncated && BigInt(previous.tick) < BigInt(tick) && value.includes("x")) {
         let entrance: Awaited<ReturnType<typeof firstUnknown>> = null;
@@ -832,12 +1095,12 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
         if (entrance?.value === value) {
           causeTick = entrance.tick;
           changeOrder = entrance.changeOrder;
-          reason = await reasonAt(id, entrance, point.bit);
+          origin = await reasonAt(id, entrance, point.bit);
         }
       }
       const key = JSON.stringify([signal, causeTick, changeOrder, value]);
       if (!causes.has(key)) causes.set(key, { signal, tick: causeTick, value, changeOrder,
-        evidence: "temporalCandidate", reason });
+        evidence: "temporalCandidate", ...origin });
     }
   };
   // Slot-end samples can only stand in for the selected event if the slot is unambiguous.
@@ -847,22 +1110,24 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       point.cursorSamples.events.length));
   const root = observations.get(trace.root);
   const rootWriters = drivers.get(trace.root) ?? [];
-  const continuous = rootWriters.filter(writer => writer.kind === "continuous");
+  const continuous = rootWriters.filter(combinationalDrive);
   const rootStatement = continuous.length === 1 && rootWriters.every(writer =>
-    writer.kind === "continuous" || writer.kind === "force" || writer.kind === "release")
+    combinationalDrive(writer) || writer.kind === "force" || writer.kind === "release")
     ? continuous[0] : undefined;
   const fullRoot = context.observations.find(point => point.signal === trace.root);
   const rootPath = root?.waveformSignal;
   const rootRange = rangeOf(trace.root);
   const storagePath = root?.projected ? rootPath?.replace(/\[-?\d+\]$/, "") : rootPath && declaredSignalName(rootPath);
-  const rootEvents = storagePath && rootRange &&
-    recording?.observationCoverage?.status === "complete"
+  const rootEvents = storagePath && rootRange && coverageStart !== undefined
     ? recordedEvents.filter(event => event.instance + "." + event.signal === storagePath) : [];
   let rootTransitions = fullRoot?.cursorSamples.events.map(event => event.value) ?? [];
   let rootOrder = context.selectedTransition?.orderAtTick ?? rootTransitions.length;
-  const projectedStorage = root?.projected && rootEvents.length && storagePath && rootRange
+  const projectedStorage = viewer && root?.projected && rootEvents.length && storagePath && rootRange
     ? await findExactSignal(viewer.backend, storagePath) : undefined;
-  if (root?.projected && rootEvents.length && storagePath && rootRange) {
+  if (captured && root?.projected) {
+    rootTransitions = captured.wholeRoot.cursorSamples.events.map(sample => sample.value);
+    rootOrder = selectedSamples ? root.cursorSamples.events.length : rootTransitions.length;
+  } else if (viewer && root?.projected && rootEvents.length && storagePath && rootRange) {
     const descriptor = projectedStorage;
     if (descriptor && descriptor.width === Math.abs(rootRange[0] - rootRange[1]) + 1) {
       const query = await viewer.backend.request("query", {
@@ -880,7 +1145,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
   const rootChanges = slotEvents.filter(event => event.kind === "signal-value-changed");
   const matchedChanges = !fullRoot?.cursorSamples.truncated
     ? matchRecordedChanges(rootChanges, rootTransitions, fullRoot?.cursorSamples.initial?.value,
-      root?.width === 1 && !root.projected && viewer.meta.supportsOrderedHistory === true &&
+      root?.width === 1 && !root.projected && ordered &&
       !slotEvents.some(isDriverOverride))
     : undefined;
   const matchingChange = matchedChanges?.[rootOrder - 1];
@@ -921,8 +1186,9 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
   if (!orderedForce && rootRange && fullRoot && !fullRoot.historyTruncated &&
       !fullRoot.cursorSamples.truncated && rootEvents.length && ordinary && !context.selectedTransition &&
       (!orderedSlot || fullRoot.projected && matchingChange) && selectedBits.length) {
-    let history = [fullRoot.initial, ...fullRoot.history].filter(sample => sample !== undefined);
-    if (fullRoot.projected) {
+    const declaration = captured?.wholeRoot ?? fullRoot;
+    let history = [declaration.initial, ...declaration.history].filter(sample => sample !== undefined);
+    if (viewer && fullRoot.projected) {
       history = [];
       if (projectedStorage && projectedStorage.width === Math.abs(rootRange[0] - rootRange[1]) + 1) {
         operation.throwIfAborted();
@@ -977,10 +1243,12 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
   const packedRoot = context.recordedPackedRoot;
   const vectorRoot = context.recordedVectorRoot;
   if (root && (packedRoot || vectorRoot || !root.projected && root.width === 1 && continuous.length > 1) &&
-      (!context.selectedTransition || selectedSamples) && recording?.observationCoverage?.status === "complete") {
+      (!context.selectedTransition || selectedSamples) && coverageStart !== undefined) {
+    const path = packedRoot?.recordedPath ?? vectorRoot?.recordedPath ?? root.waveformSignal;
+    const record = driverRecording(recordedEvents.filter(event => event.instance + "." + event.signal === path),
+      vectorRoot?.fragment.range);
     for (const bit of selectedBits) {
-      const cause = recordedBitCause(context, root, bit, recordedEvents, recording.observationCoverage.start,
-        viewer.meta.supportsOrderedHistory === true);
+      const cause = recordedBitCause(context, root, bit, record, coverageStart, ordered);
       if (cause) exactForces.set(bit, cause);
     }
     if (packedRoot && !root.projected && root.width > 1 && rootPath) {
@@ -1000,9 +1268,16 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
         }
       }
     }
-    if (vectorRoot && !root.projected && rootPath && rootRange) {
+    if (vectorRoot && rootPath && rootRange) {
       const declarationTick = (root.cursorSamples.events.at(-1) ?? root.cursorSamples.initial)?.tick;
       for (const [bit, cause] of exactForces) {
+        if (root.projected) {
+          if (cause.reason === "forcedX" && declarationTick && declarationTick !== cause.tick) {
+            cause.declaration = { signal: `${storagePath}[${rootRange.join(":")}]`, tick: declarationTick };
+            cause.reportRanges = [[bit, bit]];
+          }
+          continue;
+        }
         cause.outputBits = [bit];
         if (declarationTick && exactForces.size === selectedBits.length) {
           cause.declaration = {
@@ -1034,7 +1309,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       const changes = onsetSlot.filter(event => event.kind === "signal-value-changed");
       if (changes.length === 1) {
         change = changes[0];
-      } else if (viewer.meta.supportsOrderedHistory) {
+      } else if (ordered) {
         const firstAtTick = samples.findIndex(sample => sample.tick === onset.tick);
         const values = samples.slice(firstAtTick).filter(sample => sample.tick === onset.tick).map(sample => sample.value);
         const matched = matchRecordedChanges(changes, values, samples[firstAtTick - 1]?.value, true);
@@ -1043,7 +1318,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       if (samples[preceding]?.value === "z" && !change?.switchRoutes?.some(hop => hop.control)) return;
       // VCS can report a strength change as another value callback with X.
       // Use it only within the same uninterrupted, ordered X episode.
-      if (viewer.meta.supportsOrderedHistory && change &&
+      if (ordered && change &&
           !rootEvents.some(event => event.ordinal > change!.ordinal && isOverride(event))) {
         const latest = rootEvents.findLast(event => event.kind === "signal-value-changed");
         if (latest && latest.ordinal > change.ordinal && isSwitchXCallback(latest) &&
@@ -1056,14 +1331,16 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
     }
     if (change?.value !== "x") return;
     const prior = rootEvents.findLast(event => event.ordinal < change.ordinal && isOverride(event));
-    if (prior?.kind !== "signal-released" && (prior || context.historyStart !== recording?.observationCoverage?.start))
+    const prefixVerified = context.historyStart === coverageStart ||
+      captured?.noPriorOverrides || recording?.observationCoverage?.noPriorOverrides;
+    if (prior?.kind !== "signal-released" && (prior || !prefixVerified))
       return;
     const continuousDrivers = change.continuousDrivers;
     const indeterminate = change.switchRoutes?.some(hop => hop.control !== undefined);
     if (change.switchRoutes && !switchRouteEndsAt(change.switchRoutes, rootPath)) return;
     if (change.definiteContention && !switchRouteEndsAt(change.definiteContention.switchRoutes, rootPath)) return;
     if (indeterminate && continuousDrivers) {
-      return { signal: rootPath, tick: change.tick, value: "x",
+      return { signal: rootPath, tick: change.tick, value: "x", callbackOrdinal: change.ordinal,
         ...(heldDriverChange ? {} : { changeOrder: context.selectedTransition?.orderAtTick ?? 1 }),
         reason: recordedContentionReason(continuousDrivers, change.switchRoutes, change.definiteContention),
         evidence: "settledExpression", continuousDrivers, switchRoutes: change.switchRoutes,
@@ -1105,6 +1382,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
         callback.ordinal === event.ordinal + 1 && callback.tick === event.tick && callback.value === "x";
     });
     return { signal: rootPath, tick: change.tick, value: "x", changeOrder: context.selectedTransition?.orderAtTick ?? 1,
+      ...(continuousDrivers && { callbackOrdinal: change.ordinal }),
       reason: "busContention", evidence: "settledExpression", continuousDrivers, switchRoutes: change.switchRoutes,
       recordedOverride: override && { kind: override.kind === "signal-forced" ? "force" : "release",
         tick: override.tick, ordinal: override.ordinal },
@@ -1113,6 +1391,26 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
   };
   for (const cause of exactForces.values()) causes.set(cause.signal, cause);
   const rootCause = exactForces.size ? undefined : await contention();
+  const conflicts = rootCause ? [rootCause] : [...exactForces.values()];
+  if (conflicts.some(cause => cause.continuousDrivers) && context.sourceMatch !== "mismatched" &&
+      !context.runtimeMismatches?.length && (!context.selectedTransition || selectedSamples)) {
+    // A later change in this same slot may undo the input change. Use only
+    // the samples up to the selected sequence number, for each resolved bit.
+    const inputs = context.selectedTransition && selectedSamples
+      ? selectedSamples.observations.map(point => {
+          // Keep preceding ticks for delayed switches. Only this slot must
+          // be cut back to the selected callback's event sequence.
+          const prior = firstSampleAtOrAfter(point.history, tick);
+          return {
+            ...point, history: [...point.history.slice(0, prior), ...point.cursorSamples.events],
+            initial: prior ? point.initial : point.cursorSamples.initial,
+            historyTruncated: point.cursorSamples.truncated || point.historyTruncated,
+          };
+        })
+      : context.observations;
+    linkDriverInputs(trace, { scale: context.scale, observations: inputs,
+      driverInputWrites: context.driverInputWrites }, conflicts, false);
+  }
   if (exactForces.size && exactForces.size === selectedBits.length) {
     // All requested X bits have recorded causes.
   } else if (rootCause) {
@@ -1131,6 +1429,10 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       const forceTick = held?.tick ?? tick;
       const ordinal = held?.ordinal ?? orderedForce?.ordinal;
       if (ordinal === undefined) continue;
+      const changed = statementEvents.find(event => event.ordinal === ordinal - 1 &&
+        event.tick === forceTick && event.kind === "signal-value-changed");
+      const entry = changed && statementEvents.find(event =>
+        event.ordinal === changed.ordinal - 1 && event.tick === forceTick);
       let sameValueForce: Cause["sameValueForce"];
       for (let index = statementEvents.length - 1; index > 0; index--) {
         const callback = statementEvents[index];
@@ -1157,6 +1459,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
         value: root.projected ? undefined : root.value,
       } : undefined;
       causes.set(signal, { signal, tick: forceTick, value: "x",
+        callbackOrdinal: changed?.ordinal, forceEntry: recordedForceSite(entry),
         changeOrder: held?.order ?? context.selectedTransition?.orderAtTick ?? (root.projected ? undefined : rootOrder),
         outputBits: root.width > 1 ? [bit] : undefined,
         reason: "forcedX", evidence: "settledExpression",
@@ -1165,6 +1468,12 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
     }
   } else if (selectedValue && !/[x?]/.test(selectedValue)) {
     gaps.add("No X is observed at the selected point.");
+  } else if (tick === "0" && selectedBits.length && selectedBits.every(bit =>
+      rootWriters.some(site => site.primitive?.bidirectional && site.primitive.delayed &&
+        (!site.targetRange || bit >= Math.min(...site.targetRange) && bit <= Math.max(...site.targetRange))))) {
+    // A delayed pass device can still be settling when the first dump
+    // sample is taken. Its static connectivity alone cannot prove a cause.
+    gaps.add("Startup X on a delayed switch net requires recorded driver and control evidence.");
   } else if (orderedSlot) {
     await temporalCandidates();
     gaps.add("The selected X requires transition-level evidence.");
@@ -1192,7 +1501,14 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       enqueue({ id: trace.root, bit: root.bit, outputBit: root.bit });
     }
     const entrances = new Map<string, Awaited<ReturnType<typeof firstUnknown>>>();
-    const evaluations = new Map<number, {
+    const gatePins = new Map<number, Map<number, Assignment>>();
+    const incomplete = new Set(trace.frontier.map(item => item.signal));
+    for (const [id, writers] of drivers) {
+      if (incomplete.has(id)) continue;
+      const pins = gateDriversByBit(writers);
+      if (pins) gatePins.set(id, pins);
+    }
+    const evaluations = new Map<Assignment, {
       observed: Map<AssignmentValue, string>;
       value: ReturnType<typeof evaluateTraceValue>;
       unavailable: Set<string>;
@@ -1203,8 +1519,9 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       const name = point?.waveformSignal ?? names.get(id) ?? String(id);
       const value = sampledBit(id, bit);
       const writers = drivers.get(id) ?? [];
-      const assignment = writers.length === 1 ? writers[0]
-        : id === trace.root && selectedSamples && observedUnforced ? rootStatement : undefined;
+      const pin = bit === undefined ? undefined : gatePins.get(id)?.get(bit);
+      const assignment = pin ?? (writers.length === 1 ? writers[0]
+        : id === trace.root && selectedSamples && observedUnforced ? rootStatement : undefined);
       if (classifications && assignment?.wordRead && value?.includes("x")) {
         const cause = await memoryCause(id, name, bit, assignment);
         if (cause) {
@@ -1217,12 +1534,12 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
         writers.some(writer => writer.kind === "force" || writer.value?.op === "conditional" ||
           writer.value?.op === "literal" || writer.value?.op === "fillUnknown")
         ? await localXReason(id, bit, writers) : undefined;
-      if (!local && point && assignment?.kind === "continuous" && assignment.value &&
+      if (!local && point && assignment && combinationalDrive(assignment) && assignment.value &&
           !assignment.hasUnresolvedOperands && !assignment.guards?.length &&
-          assignment.targets.length === 1 && !assignment.targetRange && !assignment.targetElementIndex) {
-        const [left, right] = rangeOf(id)!;
+          assignment.targets.length === 1 && (!assignment.targetRange || pin) && !assignment.targetElementIndex) {
+        const [left, right] = pin?.targetRange ?? rangeOf(id)!;
         const width = Math.abs(left - right) + 1;
-        let evaluation = evaluations.get(id);
+        let evaluation = evaluations.get(assignment);
         if (!evaluation) {
           const observed = new Map<AssignmentValue, string>();
           const unavailable = new Set<string>();
@@ -1230,14 +1547,16 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
             if (bits !== undefined) observed.set(expression, bits);
           });
           evaluation = { observed, value, unavailable };
-          evaluations.set(id, evaluation);
+          evaluations.set(assignment, evaluation);
         }
         const expression = assignment.value;
         const indexed = expression.op === "bitSelect" || expression.op === "indexedPartSelect" ? expression : undefined;
         const packed = expression.op === "packedIndexedSelect" || expression.op === "packedPartSelect" ? expression : undefined;
         const arithmetic = expression.op === "binary" && isTraceArithmetic(expression.args[0]) ? expression : undefined;
         const selectsBit = width === 1 && (expression.op === "select" || expression.op === "slice");
-        let slot = bit === undefined ? (indexed || packed || arithmetic || selectsBit ? 0 : undefined) : Math.abs(bit - right);
+        let slot = bit === undefined
+          ? (indexed || packed || arithmetic || selectsBit || assignment.kind === "primitive" ? 0 : undefined)
+          : Math.abs(bit - right);
         let { observed, value: evaluated } = evaluation;
         let unavailable = evaluation.unavailable;
         if (!evaluated && (slot !== undefined || width === 1)) {
@@ -1424,8 +1743,9 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
           if (hasInputs || zeroDivisor) continue;
         }
       } else if (!local && writers.some(writer => writer.inputs.length || writer.kind === "continuous")) {
-        const startup = point?.initial?.tick === "0" && point.initial.value === point.value &&
-          !point.history.length && !point.historyTruncated;
+        const first = point?.initial ?? point?.history[0];
+        const startup = first?.tick === "0" && first.value === point.value && !point.historyTruncated &&
+          point.history.length === (point.initial ? 0 : 1);
         if (!startup || (!startupStorage(id, writers) && !await contendedBus(id, writers))) {
           gaps.add(name);
           continue;
@@ -1444,7 +1764,9 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
       // Use the most recent entry into the held X run, even when the output changed earlier.
       const state = value === "z" ? "z" : "x";
       const entranceKey = JSON.stringify([path, descriptor?.id, descriptor?.bitOffset, state]);
-      if (!entrances.has(entranceKey)) {
+      if (!viewer && !entrances.has(entranceKey))
+        entrances.set(entranceKey, capturedXEntry(point, bit, state));
+      if (viewer && !entrances.has(entranceKey)) {
         let entrance: Awaited<ReturnType<typeof firstUnknown>> = null;
         const limit = selectedSamples ? observedChangeCount(partial ?? point, point.bit === bit ? undefined : bit) : undefined;
         for await (const event of unknownOnsets(viewer, descriptor ?? path, undefined, tick, operation, undefined, state,
@@ -1482,8 +1804,7 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
         tick: latest.tick,
         ordinal: latest.ordinal,
       };
-      const sameValueEntry = forced && latest?.kind === "signal-released" &&
-        recording?.observationCoverage?.status === "complete"
+      const sameValueEntry = forced && latest?.kind === "signal-released" && coverageStart !== undefined
         ? signalEvents.findLast(event => event.kind === "assignment-entered" &&
           event.ordinal > latest.ordinal && event.writeKind === "blocking" &&
           event.statementSelection?.wholeWidth === 1 && event.targetValueAtEntry === "x" &&
@@ -1500,9 +1821,16 @@ async function locateCauses(viewer: AnalysisView, trace: Trace, tick: string, op
         : undefined;
       const waveformSelection = descriptor?.sourceWidth && descriptor.sourceWidth > 1 && descriptor.bitOffset !== undefined
         ? path.replace(/\[(-?\d+)\]$/, "[$1:$1]") : undefined;
+      const origin = forced ? undefined : local ?? await reasonAt(id, entrance, bit);
+      const forceChange = forced && onsetChanges[0].ordinal + 1 === onsetOverrides[0].ordinal
+        ? onsetChanges[0] : undefined;
+      const forceEntry = forceChange && signalEvents.find(event =>
+        event.ordinal === forceChange.ordinal - 1 && event.tick === forceChange.tick &&
+        event.targetValueAtEntry === entrance.previous && event.rhsSample === entrance.value);
       const cause: LocatedCause = { signal: path, waveformCoordinate, waveformSelection, tick: entrance.tick, value: entrance.value,
         changeOrder: entrance.changeOrder, evidence: "settledExpression",
-        reason: forced ? "forcedX" : local?.reason ?? await reasonAt(id, entrance, bit),
+        reason: forced ? "forcedX" : origin?.reason, possibleAssignment: origin?.possibleAssignment,
+        callbackOrdinal: forceChange?.ordinal, forceEntry: recordedForceSite(forceEntry),
         recordedOverride,
         sameValueAssignment: sameValueEntry?.statementSite && {
           tick: sameValueEntry.tick, ordinal: sameValueEntry.ordinal,
@@ -1674,6 +2002,7 @@ function causesByDeclaration(causes: LocatedCause[], rangeOnly: CauseRow[]): Cau
       rows.push({ signal, tick: declaration.tick, value: value ?? members[0].value,
         evidence: members[0].evidence, outputBits, members,
         continuousDrivers: members.length === 1 ? members[0].continuousDrivers : undefined,
+        driverInputs: members.length === 1 ? members[0].driverInputs : undefined,
         switchRoutes: members.length === 1 ? members[0].switchRoutes : undefined,
         recordedOverride: recordedOverride && members.every(member =>
           member.recordedOverride?.ordinal === recordedOverride.ordinal) ? recordedOverride : undefined,
@@ -1693,7 +2022,7 @@ function causesByDeclaration(causes: LocatedCause[], rangeOnly: CauseRow[]): Cau
 export async function contentionByTimeRange(
   viewer: AnalysisView,
   args: Record<string, unknown>,
-  trace: (signal: string, position: UnknownOnsetPosition) => Promise<Trace>,
+  source: ((signal: string, position: UnknownOnsetPosition) => Promise<Trace>) | ReturnType<typeof liveContentionWindow>,
   operation: AbortSignal,
   readDriverEvidence?: (signal: string, from: string, to: string) => ReturnType<typeof readExecutionEvidence>,
 ) {
@@ -1704,9 +2033,11 @@ export async function contentionByTimeRange(
   if (typeof signal !== "string" || !signal.trim() ||
       typeof from !== "string" || lower === undefined || typeof to !== "string" || upper === undefined)
     throw Error("Specify a dumped signal and exact start and end ticks.");
-  const fileStart = BigInt(viewer.meta.start);
-  if (lower < fileStart || upper > BigInt(viewer.meta.end) || upper < lower)
-    throw Error("The contention range is outside the waveform or reversed.");
+  const live = typeof source === "function" ? undefined : source;
+  const fileStart = BigInt(live?.start ?? viewer.meta.start);
+  if (lower < fileStart || upper > BigInt(live?.end ?? viewer.meta.end) || upper < lower)
+    throw Error(live ? `Choose a range within the retained live ticks ${live.start}–${live.end}.`
+      : "The contention range is outside the waveform or reversed.");
   if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 32)
     throw Error("Specify 1–32 X onsets per page.");
   type ContentionPosition = UnknownOnsetPosition & { driverSample?: true };
@@ -1718,6 +2049,8 @@ export async function contentionByTimeRange(
         (position.driverSample !== undefined && (position.driverSample !== true || position.changeOrder !== undefined)))
       throw Error("Use the next onset position from the previous page.");
     resume = { tick: String(BigInt(position.tick)), changeOrder: position.changeOrder, driverSample: position.driverSample };
+    if (BigInt(resume.tick) < lower || BigInt(resume.tick) > upper)
+      throw Error("Unknown search position outside its time range.");
   }
   const descriptor = await findSignal(viewer.backend, signal, ".");
   if (!descriptor.supported || descriptor.real) throw Error("Choose a dumped digital signal.");
@@ -1727,11 +2060,25 @@ export async function contentionByTimeRange(
     throw Error("Select a dumped bit or a vector with a known index range.");
   const base = declaredSignalName(selection);
   const projected = descriptor.bitOffset !== undefined;
+  const part = tracePartSelection(signal, descriptor);
+  const firstOffset = range && part ? Math.abs(part[0] - range[0]) : 0;
+  const lastOffset = range && part ? Math.abs(part[1] - range[0]) : descriptor.width - 1;
+  const selected = (offset: number) => firstOffset <= offset && offset <= lastOffset;
   const recordingSignal = projected ? selection.replace(/\[-?\d+\]$/, "") : base;
   const fullWidth = projected ? descriptor.sourceWidth : descriptor.width;
   const storage = projected && fullWidth ? { ...descriptor, width: fullWidth, bitOffset: undefined } : descriptor;
   const selectedOffset = projected && range && selectedBit !== undefined ? Math.abs(range[0] - selectedBit) : undefined;
-  const ordered = viewer.meta.supportsOrderedHistory === true;
+  const ordered = !!live || viewer.meta.supportsOrderedHistory === true;
+  if (live && (live.history.seed.value.length !== fullWidth || projected && selectedOffset === undefined))
+    throw Error("The live signal does not match the selected declaration.");
+  const read = (signal: typeof descriptor, start: bigint, end: bigint) =>
+    live ? live.read(start, end) : readSignalEvents(viewer, signal, start, end, operation, ordered);
+  async function observe(position: UnknownOnsetPosition): Promise<Trace & { captured?: CapturedWindow }> {
+    if (typeof source === "function") return source(selection, position);
+    const point = source.at(position.tick, position.changeOrder);
+    if (!point) throw Error("The selected change does not align with live value callbacks.");
+    return point;
+  }
   const incidents: (Cause & { carriedIntoRangeAt?: string })[] = [];
   const indeterminateSwitches: typeof incidents = [];
   const unresolved: { tick: string; changeOrder?: number; signals: string[]; gaps: string[] }[] = [];
@@ -1740,16 +2087,18 @@ export async function contentionByTimeRange(
   const driverChanges: Cause[] = [];
   let driverChangeSlots = 0;
   let driverHistoryGap: string | undefined;
-  const driverSignatures = new Map<string, string>();
+  const unmonitored = new Set<string>();
+  const snapshots = new Map<string, DriverSnapshot>();
+  let releases: ReturnType<typeof driverRecording>["samples"] | undefined;
   let onsetTick: string | undefined;
-  const slotStartSignatures = new Map<string, string | undefined>();
-  const samples = await driverSamples();
-  let sampleIndex = 0;
+  const slotStart = new Map<string, DriverSnapshot | undefined>();
   const boundaryTick = resume ? BigInt(resume.tick) : lower;
+  const samples = await driverSamples(upper);
+  let sampleIndex = 0;
   if (boundaryTick > fileStart && boundaryTick <= upper) {
     let previous: string | undefined;
     let boundary: string | undefined;
-    for await (const [tick, raw] of readSignalEvents(viewer, descriptor, boundaryTick, boundaryTick, operation, ordered)) {
+    for await (const [tick, raw] of read(descriptor, boundaryTick, boundaryTick)) {
       const value = digitalValue(raw, descriptor);
       if (tick === boundaryTick) {
         boundary = value;
@@ -1768,9 +2117,12 @@ export async function contentionByTimeRange(
     if (!resume && carried.size)
       await resolve({ tick: String(boundaryTick - 1n) }, carried, String(boundaryTick));
   }
+  const onsetEvents = read(descriptor, boundaryTick > fileStart ? boundaryTick - 1n : boundaryTick, upper);
   for await (const { tick, changeOrder, value, previous } of
-    unknownOnsets(viewer, descriptor, from, to, operation, resume, "x", true)) {
+    unknownOnsetsFromEvents(onsetEvents, descriptor, boundaryTick, ordered, resume, "x", true)) {
     if (resume?.driverSample && tick === resume.tick) continue;
+    const pending = enteringBits(value, previous);
+    if (!pending.size) continue;
     await appendDriverChanges(BigInt(tick));
     if (nextOnset) break;
     if (scannedOnsets + driverChangeSlots === limit) {
@@ -1778,35 +2130,87 @@ export async function contentionByTimeRange(
       break;
     }
     scannedOnsets++;
-    const pending = enteringBits(value, previous);
     if (onsetTick !== tick) {
       onsetTick = tick;
-      slotStartSignatures.clear();
+      slotStart.clear();
     }
     for (const signal of pending) {
-      if (!slotStartSignatures.has(signal)) slotStartSignatures.set(signal, driverSignatures.get(signal));
+      if (!slotStart.has(signal)) slotStart.set(signal, snapshots.get(signal));
     }
     await resolve({ tick, changeOrder }, pending);
   }
   if (!nextOnset) await appendDriverChanges(upper + 1n);
-  return { signal: selection, from, to, ordered, incidents, unresolved, scannedOnsets, nextOnset,
-    ...(driverChanges.length ? { driverChanges } : {}),
-    ...(indeterminateSwitches.length ? { indeterminateSwitches } : {}), driverHistoryGap };
-
-  async function driverSamples() {
-    if (!readDriverEvidence || projected && selectedOffset === undefined) return [];
+  let driverInputGap: string | undefined;
+  if (driverChanges.some(change => change.driverDelta || change.releaseEntry)) {
+    // The onset trace ends before later handoffs. Read one window for this
+    // entire page, including any driver changes carried past its first tick.
     try {
-      const evidence = await readDriverEvidence(recordingSignal, resume?.tick ?? from as string, to as string);
-      const explicit = evidence.events.filter(event => event.kind === "contention-sampled");
-      let samples = explicit;
-      if (ordered && evidence.observationCoverage?.status === "complete" && !evidence.truncated) {
-        const slots = new Set(evidence.events.filter(isSwitchXCallback).map(event => event.tick));
-        samples = evidence.events.filter(event => event.kind === "contention-sampled" || slots.has(event.tick));
+      const last = driverChanges.at(-1)!;
+      const observed = await observe({ tick: last.tick });
+      if (observed.context && observed.context.sourceMatch !== "mismatched" && !observed.context.runtimeMismatches?.length) {
+        // A clipped range or a continuation may start after the force.
+        // Match the full recording by callback and lane, never by tick alone.
+        const execution = observed.execution;
+        if (driverChanges.some(row => row.releaseEntry && !row.precedingForce) &&
+            execution?.waveformMatch === "verified" && !execution.truncated &&
+            execution.observationCoverage?.status === "complete") {
+          const full = driverRecording(execution.events, range);
+          for (const change of driverChanges) {
+            if (!change.releaseEntry || change.callbackOrdinal === undefined) continue;
+            for (const [offset, release] of full.samples.get(change.callbackOrdinal) ?? []) {
+              if (signalAtOffset(offset) === change.signal && release.releaseEntry.ordinal === change.releaseEntry.ordinal)
+                change.precedingForce = release.precedingForce;
+            }
+          }
+        }
+        linkDriverInputs(observed, observed.context, driverChanges, true);
       }
-      if (!samples.length && !evidence.truncated) return [];
-      if (evidence.truncated || evidence.observationCoverage?.status !== "complete")
+    } catch (error) {
+      operation.throwIfAborted();
+      driverInputGap = error instanceof Error ? error.message : String(error);
+    }
+  }
+  return { signal: part ? `${base}[${part[0]}:${part[1]}]` : selection,
+    from, to, ordered, incidents, unresolved, scannedOnsets, nextOnset,
+    ...(live && { liveSessionId: live.liveSessionId }),
+    ...(driverChanges.length ? { driverChanges } : {}),
+    ...(indeterminateSwitches.length ? { indeterminateSwitches } : {}), driverHistoryGap, driverInputGap };
+
+  async function driverSamples(end: bigint) {
+    if (projected && selectedOffset === undefined) return [];
+    if (live?.packed) {
+      // Multi-dimensional force/release selectors are resolved from the full
+      // word in recordedBitCause. Driver offsets would refer to that word,
+      // not the independently dumped row used for this scan.
+      if (live.events.some(event => event.kind === "contention-sampled"))
+        driverHistoryGap = "Packed driver samples cannot be mapped to this waveform row.";
+      return [];
+    }
+    try {
+      const evidence = await readDriverEvidence?.(recordingSignal, resume?.tick ?? from as string, to as string);
+      if (!live && !evidence) return [];
+      const verified = !!live || evidence?.waveformMatch === "verified";
+      const mask = live?.driverChangeMask ?? evidence?.observationCoverage?.driverChangeMask;
+      if (mask && verified) {
+        for (let offset = 0; offset < mask.length; offset++) {
+          if (mask[offset] === "0" && (projected ? offset === selectedOffset : selected(offset)))
+            unmonitored.add(signalAtOffset(offset));
+        }
+      }
+      const events = live ? live.events.filter(event =>
+        BigInt(event.tick) >= boundaryTick && BigInt(event.tick) <= end) : evidence?.events ?? [];
+      const complete = !!live || evidence?.observationCoverage?.status === "complete" && !evidence.truncated;
+      const explicit = events.filter(event => event.kind === "contention-sampled");
+      let samples = explicit;
+      if (ordered && complete) {
+        const slots = new Set(events.filter(isSwitchXCallback).map(event => event.tick));
+        samples = events.filter(event => event.kind === "contention-sampled" || slots.has(event.tick));
+      }
+      if (!samples.length && !evidence?.truncated) return [];
+      if (!complete)
         driverHistoryGap = "The execution recording does not cover the entire driver history in this range.";
-      if (evidence.waveformMatch !== "verified" || !evidence.observationCoverage) return [];
+      if (!verified || !live && !evidence?.observationCoverage) return [];
+      releases = driverRecording(live?.events ?? events, range).samples;
       return samples;
     } catch (error) {
       operation.throwIfAborted();
@@ -1832,7 +2236,7 @@ export async function contentionByTimeRange(
         if (fromCallback && !isSwitchXCallback(sample) ||
             !fromCallback && sample.kind !== "contention-sampled") return [];
         return driverRows(sample).flatMap(row => {
-          if (projected && row.offset !== selectedOffset) return [];
+          if (projected ? row.offset !== selectedOffset : !selected(row.offset)) return [];
           if (fromCallback && explicitOffsets.has(row.offset)) return [];
           if (row.switchRoutes && !switchRouteEndsAt(row.switchRoutes, signalAtOffset(row.offset)) ||
               row.definiteContention &&
@@ -1840,7 +2244,8 @@ export async function contentionByTimeRange(
           const reason = recordedContentionReason(row.drivers, row.switchRoutes, row.definiteContention);
           return reason === "mixedContention" ||
             (fromCallback ? reason === "indeterminateSwitch" : reason === "busContention")
-            ? [{ ...row, reason, sampleValue: sample.value, fromCallback, ordinal: sample.ordinal } as const] : [];
+            ? [{ ...row, reason, sampleValue: sample.value, fromCallback, ordinal: sample.ordinal,
+              release: releases?.get(sample.ordinal)?.get(row.offset) } as const] : [];
         });
       });
       if (!candidates.length) continue;
@@ -1850,7 +2255,7 @@ export async function contentionByTimeRange(
       const changes: (string | undefined)[] = [];
       let value: string | undefined;
       let seed: string | undefined;
-      for await (const [time, raw] of readSignalEvents(viewer, storage, at, at, operation, ordered)) {
+      for await (const [time, raw] of read(storage, at, at)) {
         value = digitalValue(raw, storage);
         if (value !== undefined) observedValues.add(value);
         if (time < at) seed = value;
@@ -1863,7 +2268,7 @@ export async function contentionByTimeRange(
           (seed === undefined || row.sampleValue !== value || !stableBits.has(row.offset))))
         driverHistoryGap = `The waveform does not confirm all uninterrupted X bits at tick ${tick}.`;
       if (seed === undefined) continue;
-      type DriverOnset = { ordinal: number; changeOrder: number; signature: string; end?: number };
+      type DriverOnset = { ordinal: number; changeOrder: number; snapshot: DriverSnapshot; end?: number };
       const onsetDrivers = new Map<number, DriverOnset[]>();
       const activeOnsets = new Map<number, DriverOnset>();
       if (ordered && !observations.some(isDriverOverride)) {
@@ -1873,10 +2278,10 @@ export async function contentionByTimeRange(
           for (const offset of new Set(candidates.map(row => row.offset))) {
             if (seed[offset] !== "x" || stableBits.has(offset)) continue;
             const signal = signalAtOffset(offset);
-            const signature = onsetTick === tick && slotStartSignatures.has(signal)
-              ? slotStartSignatures.get(signal) : driverSignatures.get(signal);
-            if (signature === undefined) continue;
-            const onset = { ordinal: -1, changeOrder: 0, signature };
+            const snapshot = onsetTick === tick && slotStart.has(signal)
+              ? slotStart.get(signal) : snapshots.get(signal);
+            if (!snapshot) continue;
+            const onset = { ordinal: -1, changeOrder: 0, snapshot };
             onsetDrivers.set(offset, [onset]);
             activeOnsets.set(offset, onset);
           }
@@ -1895,7 +2300,7 @@ export async function contentionByTimeRange(
               if (previous[row.offset] !== "x" && next[row.offset] === "x" &&
                   (!row.switchRoutes || switchRouteEndsAt(row.switchRoutes, signalAtOffset(row.offset)))) {
                 const onset = { ordinal: event.ordinal, changeOrder: projected ? projectedOrder : index + 1,
-                  signature: driverSignature(row.drivers, row.switchRoutes, row.definiteContention) };
+                  snapshot: driverSnapshot(tick, event.ordinal, row.drivers, row.switchRoutes, row.definiteContention) };
                 const episodes = onsetDrivers.get(row.offset);
                 if (episodes) episodes.push(onset);
                 else onsetDrivers.set(row.offset, [onset]);
@@ -1906,8 +2311,8 @@ export async function contentionByTimeRange(
           }
         }
       }
-      const signatures = new Map<string, string>();
-      const episodeSignatures = new Map<DriverOnset, string>();
+      const latest = new Map<string, DriverSnapshot>();
+      const episodeSamples = new Map<DriverOnset, DriverSnapshot>();
       const totals = new Map<number, number>();
       const confirmed = [];
       for (const row of candidates) {
@@ -1917,16 +2322,14 @@ export async function contentionByTimeRange(
         // A callback can precede a sibling bit's change within the slot.
         if (row.fromCallback ? !observedValues.has(row.sampleValue) : row.sampleValue !== value) continue;
         const signal = signalAtOffset(row.offset);
-        const signature = driverSignature(row.drivers, row.switchRoutes, row.definiteContention);
-        if (row.fromCallback) {
-          const prior = onset ? episodeSignatures.get(onset) ?? onset.signature
-            : signatures.get(signal) ?? driverSignatures.get(signal);
-          if (prior === signature || prior === undefined && storage.width > 1) continue;
-        }
-        if (onset) episodeSignatures.set(onset, signature);
-        if (!onset || onset.end === undefined) signatures.set(signal, signature);
+        const snapshot = driverSnapshot(tick, row.ordinal, row.drivers, row.switchRoutes, row.definiteContention);
+        const prior = onset ? episodeSamples.get(onset) ?? onset.snapshot : latest.get(signal) ?? snapshots.get(signal);
+        if (row.fromCallback && (prior?.signature === snapshot.signature || !prior && storage.width > 1)) continue;
+        if (onset) episodeSamples.set(onset, snapshot);
+        if (!onset || onset.end === undefined) latest.set(signal, snapshot);
         totals.set(row.offset, (totals.get(row.offset) ?? 0) + 1);
-        confirmed.push({ ...row, signal, afterChangeOrder: onset?.changeOrder });
+        confirmed.push({ ...row, signal, afterChangeOrder: onset?.changeOrder,
+          driverDelta: compareDriverSamples(prior, row.drivers) });
       }
       if (!confirmed.length) continue;
       if (scannedOnsets + driverChangeSlots === limit) {
@@ -1936,14 +2339,15 @@ export async function contentionByTimeRange(
         return;
       }
       driverChangeSlots++;
-      for (const [signal, signature] of signatures) driverSignatures.set(signal, signature);
+      for (const [signal, snapshot] of latest) snapshots.set(signal, snapshot);
       const orders = new Map<number, number>();
-      for (const { offset, signal, drivers, switchRoutes, definiteContention, reason, afterChangeOrder } of confirmed) {
+      for (const { offset, signal, drivers, switchRoutes, definiteContention, reason, afterChangeOrder, ordinal,
+                   driverDelta, release } of confirmed) {
         const order = (orders.get(offset) ?? 0) + 1;
         orders.set(offset, order);
         driverChanges.push({
-          signal, tick, value: "x", reason,
-          evidence: "settledExpression", continuousDrivers: drivers, switchRoutes,
+          signal, tick, value: "x", reason, callbackOrdinal: ordinal,
+          evidence: "settledExpression", continuousDrivers: drivers, switchRoutes, driverDelta, ...release,
           ...binarySwitchEvidence(drivers, switchRoutes),
           ...(definiteContention && { definiteContention }),
           ...(afterChangeOrder !== undefined && { afterChangeOrder }),
@@ -1957,7 +2361,7 @@ export async function contentionByTimeRange(
   function enteringBits(value: string | undefined, other: string | undefined, held = false) {
     const pending = new Set<string>();
     for (let offset = 0; value && offset < value.length; offset++) {
-      if (value[offset] !== "x" || (other?.[offset] === "x") !== held) continue;
+      if (!selected(offset) || value[offset] !== "x" || (other?.[offset] === "x") !== held) continue;
       pending.add(signalAtOffset(offset));
     }
     return pending;
@@ -1973,22 +2377,48 @@ export async function contentionByTimeRange(
                          seedOnly = false) {
     const { tick, changeOrder } = position;
     const observation = carriedIntoRangeAt ?? tick;
-    for (const signal of pending) driverSignatures.delete(signal);
+    for (const signal of pending) snapshots.delete(signal);
     try {
-      const result = await locateCauses(viewer, await trace(selection, position), tick, operation, false);
+      const observed = await observe(position);
+      const result = await locateCauses(observed.captured ?? viewer, observed, tick, operation, false);
+      // At a clipped start or page boundary the original X onset can be
+      // several handoffs old. Restore the last verified sample of each bit.
+      const carried = new Map<string, Cause>();
+      const { execution, context, captured } = observed;
+      const carriedEvents = captured?.events ?? (execution && !execution.truncated &&
+        execution.waveformMatch === "verified" && execution.observationCoverage?.status === "complete"
+          ? execution.events : undefined);
+      if (carriedIntoRangeAt && carriedEvents) {
+        const causes = result.causes.filter(cause => pending.has(cause.signal)).map(cause => ({ ...cause }));
+        for (const change of driverHistory(carriedEvents, { causes, gaps: [] }, tick,
+          captured?.driverChangeMask ?? execution?.observationCoverage?.driverChangeMask,
+          captured?.wholeRoot.range ?? context?.recordedVectorRoot?.fragment.range))
+          carried.set(change.signal, change);
+      }
       for (const { reportRanges, ...cause } of result.causes) {
         if (!pending.has(cause.signal) || !cause.reason ||
             (carriedIntoRangeAt ? BigInt(cause.tick) > BigInt(tick) : cause.tick !== tick)) continue;
         if (descriptor.width === 1 && changeOrder !== undefined && cause.changeOrder !== changeOrder) continue;
-        if (cause.continuousDrivers)
-          driverSignatures.set(cause.signal, driverSignature(cause.continuousDrivers, cause.switchRoutes, cause.definiteContention));
+        const last = carried.get(cause.signal) ?? cause;
+        if (last.continuousDrivers)
+          snapshots.set(cause.signal, driverSnapshot(last.tick, last.callbackOrdinal, last.continuousDrivers,
+            last.switchRoutes, last.definiteContention));
         if (seedOnly) continue;
+        if (cause.continuousDrivers && (unmonitored.has(cause.signal) || context?.onsetOnlyDriverRecording) &&
+            BigInt(cause.tick) < upper)
+          driverHistoryGap ??= unmonitoredHistoryGap(cause.signal);
         if (cause.reason === "busContention" || cause.reason === "mixedContention")
           incidents.push({ ...cause, carriedIntoRangeAt });
         if (cause.reason === "indeterminateSwitch") indeterminateSwitches.push({ ...cause, carriedIntoRangeAt });
         pending.delete(cause.signal);
       }
-      if (!seedOnly && pending.size) unresolved.push({ tick: observation, changeOrder, signals: [...pending], gaps: result.gaps });
+      if (!seedOnly && pending.size) {
+        const gaps = changeOrder === undefined && !carriedIntoRangeAt && BigInt(tick) === fileStart
+          ? result.gaps.map(gap => gap === "No X is observed at the selected point."
+            ? "The first waveform sample contains X before the value settles in the initial tick." : gap)
+          : result.gaps;
+        unresolved.push({ tick: observation, changeOrder, signals: [...pending], gaps });
+      }
     } catch (error) {
       operation.throwIfAborted();
       if (!seedOnly) unresolved.push({ tick: observation, changeOrder, signals: [...pending],
@@ -1997,36 +2427,47 @@ export async function contentionByTimeRange(
   }
 }
 
-async function traceVectorEntries(viewer: AnalysisView, trace: Trace, operation: AbortSignal,
+async function traceVectorEntries(source: AnalysisView | CapturedWindow, trace: Trace, operation: AbortSignal,
   declarationView: boolean, traceAt?: (tick: string) => Promise<Trace>) {
   const context = trace.context;
-  if (!context || context.selectedTransition || trace.execution || !viewer.meta.supportsEventSequence) return;
+  const viewer = "backend" in source ? source : undefined;
+  const captured = "wholeRoot" in source ? source : undefined;
+  if (!context || context.selectedTransition || viewer && !viewer.meta.supportsEventSequence) return;
   const root = context.observations.find(point => point.signal === trace.root);
-  if (!root?.value || root.width < 2) return;
+  if (!root?.value || root.width < 2 && (!root.projected || root.bit === undefined)) return;
+  const events = captured?.events ?? trace.execution?.events;
+  if ((events || root.projected) && !expressionEntry(trace, events ?? [])) return;
   const fragments = context.waveformFragments?.[trace.root];
-  const range = root.range ?? [root.width - 1, 0] as const;
-  const selection = trace.bitSelection?.range ?? range;
+  const range: PackedRange = root.projected ? [root.bit, root.bit] : root.range ?? [root.width - 1, 0];
+  const selection = root.projected ? range : trace.bitSelection?.range ?? range;
   const final = sliceTraceBits(root.value, range, ...selection);
   if (!final?.includes("x")) return;
   const indexOf = (bit: number) => Math.abs(bit - range[0]);
   const step = range[0] < range[1] ? 1 : -1;
   const demanded = new Set([...final].flatMap((value, offset) => value === "x" ? [selection[0] + step * offset] : []));
   const entries = new Map<number, { tick: string; changeOrder: number }>();
-  let previous = root.cursorSamples.initial?.value;
+  let previous = captured ? root.initial?.value : root.cursorSamples.initial?.value;
+  let slot: string | undefined;
   let changeOrder = 0;
-  if (!previous || previous.length !== root.width) return;
-  for (const { value } of root.cursorSamples.events) {
+  if (!captured && (!previous || previous.length !== root.width)) return;
+  for (const { tick, value } of captured ? root.history : root.cursorSamples.events) {
     if (!value || value.length !== root.width) return;
+    if (tick !== slot) changeOrder = 0;
+    slot = tick;
+    if (previous === undefined) {
+      previous = value;
+      continue;
+    }
     if (value === previous) continue;
     changeOrder++;
     for (const bit of demanded) {
       const index = indexOf(bit);
-      if (value[index] === "x" && previous[index] !== "x") entries.set(bit, { tick: context.tick, changeOrder });
+      if (value[index] === "x" && previous[index] !== "x") entries.set(bit, { tick, changeOrder });
     }
     previous = value;
   }
   const held = [...demanded].filter(bit => !entries.has(bit));
-  if (held.length && traceAt && (root.recordedSignal || fragments?.length) &&
+  if (viewer && held.length && traceAt && (root.recordedSignal || fragments?.length) &&
       BigInt(context.tick) > BigInt(viewer.meta.start)) {
     const offsets = new Map(held.map(bit => [indexOf(bit), bit]));
     const before = String(BigInt(context.tick) - 1n);
@@ -2046,12 +2487,12 @@ async function traceVectorEntries(viewer: AnalysisView, trace: Trace, operation:
   }
   // An initial X has no entry ordinal. Retain startup analysis when there
   // are no observed changes or entry events for any of the selected lanes.
-  if (!changeOrder && !entries.size) return;
+  if ((!changeOrder || captured && slot !== context.tick) && !entries.size) return;
   const groups = new Map<string, Map<number, Set<number>>>();
   const gaps = new Set<string>();
   const causes = new Map<string, LocatedCause>();
   const rangeOnly: CauseRow[] = [];
-  const target = (bit: number) => `${declaredSignalName(root.waveformSignal)}[${bit}]`;
+  const target = (bit: number) => root.projected ? root.waveformSignal : `${declaredSignalName(root.waveformSignal)}[${bit}]`;
   for (const bit of demanded) {
     const entry = entries.get(bit);
     if (!entry) {
@@ -2068,7 +2509,7 @@ async function traceVectorEntries(viewer: AnalysisView, trace: Trace, operation:
     operation.throwIfAborted();
     let entryTrace: Trace;
     try {
-      entryTrace = tick === context.tick ? trace : await traceAt!(tick);
+      entryTrace = captured || tick === context.tick ? trace : await traceAt!(tick);
     } catch {
       operation.throwIfAborted();
       for (const bits of orders.values())
@@ -2082,10 +2523,13 @@ async function traceVectorEntries(viewer: AnalysisView, trace: Trace, operation:
       point.waveformSignal === root.waveformSignal &&
       entryFragments?.length === fragments?.length && fragments?.every(({ offset, signal }, index) =>
         entryFragments?.[index].offset === offset && entryFragments[index].signal.id === signal.id) !== false &&
-      (point.range?.[0] ?? point.width - 1) === range[0] && (point.range?.[1] ?? 0) === range[1];
-    const sampleAt = entryContext && sameRecord && await transitionSampler(viewer, entryContext, operation);
+      point.projected === root.projected && point.bit === root.bit &&
+      point.recordedSignal?.bitOffset === root.recordedSignal?.bitOffset &&
+      point.width === root.width && point.range?.[0] === root.range?.[0] && point.range?.[1] === root.range?.[1];
+    const sampleAt = viewer && entryContext && sameRecord
+      ? await transitionSampler(viewer, entryContext, operation) : undefined;
     const indices: number[] = [];
-    if (point) {
+    if (viewer && point) {
       let previous = point.cursorSamples.initial?.value;
       for (const [index, { value }] of point.cursorSamples.events.entries()) {
         if (previous !== undefined && value !== undefined && previous !== value) indices.push(index);
@@ -2094,15 +2538,15 @@ async function traceVectorEntries(viewer: AnalysisView, trace: Trace, operation:
     }
     for (const [orderAtTick, bits] of orders) {
       const index = indices[orderAtTick - 1];
-      const value = point?.cursorSamples.events[index]?.value;
-      const samples = point && sampleAt?.(point, index);
+      const samples = captured ? captured.atChange(tick, orderAtTick) : point && sampleAt?.(point, index);
+      const value = samples?.observations.find(row => row.signal === entryTrace.root)?.value;
       if (!entryContext || !point || !samples || !value || value.length !== root.width ||
           [...bits].some(bit => value[indexOf(bit)] !== "x")) {
         for (const bit of bits) gaps.add(`${target(bit)}: the X entry requires transition-level evidence`);
         continue;
       }
       const selectedTransition = { signal: point.signal, tick, orderAtTick, value };
-      const result = await locateCauses(viewer, { ...entryTrace, context: { ...entryContext, selectedTransition } },
+      const result = await locateCauses(source, { ...entryTrace, context: { ...entryContext, tick, selectedTransition } },
         tick, operation, declarationView, false, { samples, bits });
       for (const gap of result.gaps) gaps.add(gap);
       rangeOnly.push(...result.rangeOnly);
@@ -2127,14 +2571,164 @@ function withPartialRoot(trace: Trace): Trace {
   return { ...trace, context: { ...context, observations } };
 }
 
+// A selected delta change can be X even when the value at the cursor has
+// settled to 0 or 1. A bit projection must ignore X on unselected lanes.
+export function needsXAnalysis(trace: Trace) {
+  const context = withPartialRoot(trace).context;
+  const point = context?.observations.find(row => row.signal === trace.root);
+  const value = context?.selectedTransition?.value ?? point?.value;
+  if (context?.packedWaveformCoverage?.some(row => row.signal === trace.root && row.missingOffsets.length))
+    return true;
+  if (!point || !value?.includes("x")) return false;
+  const selection = trace.bitSelection?.range;
+  if (!selection || point.projected || value.length !== point.width) return true;
+  const bits = sliceTraceBits(value, point.range ?? [point.width - 1, 0], ...selection);
+  return bits?.includes("x") === true;
+}
+
+export type XEvidence = Pick<XCausePage, "causes" | "gaps" | "driverChanges">;
+
+export function xEvidenceGaps(context: Trace["context"], replay?: LiveContext["replayMatch"]) {
+  const gaps: string[] = [];
+  if (context?.sourceMatch === "mismatched") gaps.push("The source build differs from the recording.");
+  if (context?.runtimeMismatches?.length)
+    gaps.push(`Simulation inputs differ from the recording (${context.runtimeMismatches.join(", ")}).`);
+  if (replay && replay.status !== "matched") gaps.push(`Live execution replay is ${replay.status}.`);
+  return gaps;
+}
+
+function recordedDriverX(event: ExecutionEvent, offset: number, signal: string): Cause | undefined {
+  if (event.value?.[offset] !== "x") return;
+  const row = driverRows(event).find(item => item.offset === offset);
+  if (!row) return;
+  const { drivers, switchRoutes, definiteContention } = row;
+  if (switchRoutes && !switchRouteEndsAt(switchRoutes, signal)) return;
+  if (definiteContention && !switchRouteEndsAt(definiteContention.switchRoutes, signal)) return;
+  const reason = recordedContentionReason(drivers, switchRoutes, definiteContention);
+  if (!reason) return;
+  return {
+    signal, value: "x", tick: event.tick, callbackOrdinal: event.ordinal,
+    evidence: "settledExpression", reason, continuousDrivers: drivers, switchRoutes,
+    ...binarySwitchEvidence(drivers, switchRoutes), definiteContention,
+  };
+}
+
+// Follow the established episode on this lane. An override on a sibling
+// lane does not interrupt the driver history of the selected bit.
+function heldDriverChanges(recording: ReturnType<typeof driverRecording>, start: number, onset: Cause, offset: number,
+  range: PackedRange | undefined, gaps: string[]) {
+  const changes: Cause[] = [];
+  let prior = onset.continuousDrivers &&
+    driverSnapshot(onset.tick, start, onset.continuousDrivers, onset.switchRoutes, onset.definiteContention);
+  let beforeCallback: DriverSnapshot | undefined;
+  const { events, byOrdinal, samples } = recording;
+  const bit = range ? range[0] + Math.sign(range[1] - range[0]) * offset : 0;
+  let forced = !onset.continuousDrivers;
+  for (const event of events) {
+    if (event.ordinal <= start) continue;
+    if (isDriverOverride(event)) {
+      const entry = overrideStatement(event, byOrdinal);
+      if (entry && entry.ordinal === onset.forceEntry?.ordinal) continue;
+      const selection = range && vectorOverrideRange(entry, range);
+      if (selection && !containsBit(selection, bit)) continue;
+      beforeCallback = undefined;
+      if (!entry || (!selection && event.value?.length !== 1)) {
+        gaps.push(`${onset.signal}: the override at tick ${event.tick} has no confirmed bit selection.`);
+        break;
+      }
+      if (event.value?.[offset] !== "x" || entry.targetValueAtEntry?.[offset] !== "x") break;
+      forced = event.kind === "signal-forced";
+      onset.recordedOverride = { kind: forced ? "force" : "release", tick: event.tick, ordinal: event.ordinal };
+      if (forced && entry.statementSite)
+        onset.sameValueForce = { tick: entry.tick, ordinal: entry.ordinal,
+          file: entry.statementSite.file, line: entry.statementSite.line };
+      continue;
+    }
+    if (event.kind !== "contention-sampled" && event.kind !== "signal-value-changed") continue;
+    if (event.value?.[offset] !== "x") break;
+    if (forced) continue;
+    const sample = recordedDriverX(event, offset, onset.signal);
+    if (!sample?.continuousDrivers) continue;
+    const next = driverSnapshot(sample.tick, event.ordinal, sample.continuousDrivers, sample.switchRoutes, sample.definiteContention);
+    const release = samples.get(event.ordinal)?.get(offset);
+    if (!prior && !release) continue;
+    if (prior && next.signature === prior.signature && !release) {
+      // A sibling value callback can expose the same drive before the lane's
+      // explicit monitor fires. Use the monitor ordinal as in a range scan,
+      // including when restoring the previous change at a page boundary.
+      if (!beforeCallback || event.kind !== "contention-sampled" || event.tick !== prior.tick) continue;
+      changes.pop();
+      prior = beforeCallback;
+    }
+    beforeCallback = event.kind === "signal-value-changed" ? prior : undefined;
+    sample.driverDelta = compareDriverSamples(prior, sample.continuousDrivers);
+    changes.push({ ...sample, ...release });
+    prior = next;
+  }
+  return changes;
+}
+
+function unmonitoredHistoryGap(signal: string) {
+  return `${signal}: driver changes while X persisted were not monitored for this bit.`;
+}
+
+function driverHistory(events: readonly ExecutionEvent[], { causes, gaps }: XEvidence, tick: string,
+  driverChangeMask?: string, range?: PackedRange, onsetOnly = false) {
+  const changes: Cause[] = [];
+  const recordings = new Map<string, ReturnType<typeof driverRecording>>();
+  for (const cause of causes) {
+    if (cause.callbackOrdinal === undefined) continue;
+    const start = events.find(event => event.ordinal === cause.callbackOrdinal);
+    if (!start?.signal) continue;
+    let offset = driverRows(start).find(row => row.drivers === cause.continuousDrivers)?.offset;
+    if (!cause.continuousDrivers && cause.reason === "forcedX" && cause.recordedOverride?.kind === "release") {
+      // A net can become contended while it is forced. The first observed
+      // resolution is the release sample, with no previous drives to diff.
+      if (start.value === "x") offset = 0;
+      else if (range) {
+        const match = /\[(-?\d+)\]$/.exec(cause.signal);
+        if (match && containsBit(range, Number(match[1]))) offset = Math.abs(range[0] - Number(match[1]));
+      }
+    }
+    if (offset === undefined) continue;
+    const key = `${start.instance}.${start.signal}`;
+    let recording = recordings.get(key);
+    if (!recording) {
+      const matching = events.filter(event => event.instance === start.instance && event.signal === start.signal);
+      recording = driverRecording(matching, range);
+      recordings.set(key, recording);
+    }
+    // A released variable can simply retain its forced value. Only follow
+    // resolution if the monitor actually observed contention on this lane.
+    if (!cause.continuousDrivers) {
+      const sample = cause.recordedOverride && recording.resumed.get(cause.recordedOverride.ordinal)?.get(offset);
+      if (!sample || !recordedDriverX(sample, offset, cause.signal)) continue;
+    }
+    if ((onsetOnly || driverChangeMask !== undefined && driverChangeMask[offset] !== "1") && cause.tick !== tick)
+      gaps.push(unmonitoredHistoryGap(cause.signal));
+    changes.push(...heldDriverChanges(recording, start.ordinal, cause, offset, range, gaps));
+  }
+  return changes.sort((a, b) => a.callbackOrdinal! - b.callbackOrdinal!);
+}
+
 export async function reportXCauses(viewer: AnalysisView, trace: Trace, tick: string,
   operation: AbortSignal, declarationView = false,
-  sampling?: XCausePage["sampling"], traceAt?: (tick: string) => Promise<Trace>): Promise<Pick<XCausePage, "causes" | "gaps">> {
+  sampling?: XCausePage["sampling"], traceAt?: (tick: string) => Promise<Trace>,
+  automaticHistory = false): Promise<XEvidence> {
+  const mismatches = xEvidenceGaps(trace.context);
+  if (mismatches.length) return { causes: [], gaps: mismatches };
   const byEntry = sampling === "transition" || sampling === undefined && !declarationView;
-  const partial = withPartialRoot(trace);
+  // A force can precede the automatic window. A release or a drive change
+  // can also follow the last transition while the net remains X.
+  const held = trace.execution && trace.context && BigInt(trace.context.historyEnd) < BigInt(tick);
+  const coverageStart = trace.execution?.observationCoverage?.start;
+  const missingPrefix = automaticHistory && trace.context && coverageStart !== undefined &&
+    BigInt(trace.context.historyStart) > BigInt(coverageStart);
+  const partial = withPartialRoot((held || missingPrefix) && traceAt ? await traceAt(tick) : trace);
   const entries = byEntry ? await traceVectorEntries(viewer, partial, operation, declarationView,
     traceAt && (async tick => withPartialRoot(await traceAt(tick)))) : undefined;
-  const result = entries ?? await locateCauses(viewer, partial, tick, operation, declarationView, sampling === "endOfTick");
+  const result = entries ?? await locateCauses(viewer, partial, tick, operation, declarationView,
+    sampleSettled(partial, declarationView, sampling, partial.execution?.events ?? []));
   const coverage = trace.context?.packedWaveformCoverage?.find(item => item.signal === trace.root);
   const name = trace.context?.observations.find(point => point.signal === trace.root)?.waveformSignal;
   const gaps = result.gaps.filter(gap => !coverage || gap !== "No terminal cause was resolved.");
@@ -2143,8 +2737,22 @@ export async function reportXCauses(viewer: AnalysisView, trace: Trace, tick: st
       Array.from({ length: high - low + 1 }, (_, index) => packedCoordinatesAtOffset(coverage.dimensions, high - index)));
     gaps.push(`${coordinateEndpoint(name, coverage.dimensions, coordinates)}: packed waveform bits are not recorded`);
   }
+  const { execution, context } = partial;
+  const driverChanges = execution && context && !context.selectedTransition && !execution.truncated &&
+    execution.waveformMatch === "verified" && execution.observationCoverage?.status === "complete"
+    ? driverHistory(execution.events, { causes: result.causes, gaps }, tick,
+        execution.observationCoverage.driverChangeMask, context.recordedVectorRoot?.fragment.range,
+        context.onsetOnlyDriverRecording)
+    : [];
+  if (context) linkDriverInputs(partial, context, driverChanges, true);
+  return presentCauses({ ...result, gaps }, driverChanges, declarationView);
+}
+
+function presentCauses(result: Awaited<ReturnType<typeof locateCauses>>, driverChanges: Cause[],
+  declarationView: boolean): XEvidence {
   return {
-    gaps,
+    gaps: result.gaps,
+    ...(driverChanges.length && { driverChanges }),
     causes: declarationView ? causesByDeclaration(result.causes, result.rangeOnly)
       : result.causes.map(({ reportRanges, ...cause }) => cause),
   };
@@ -2157,6 +2765,7 @@ export function createXCausePages() {
     args: Record<string, unknown>,
     trace: (tick?: string) => Promise<Trace>,
     operation: AbortSignal,
+    live?: { id: string; query: () => Promise<XEvidence | undefined> },
   ): Promise<XCausePage> => {
     const limit = args.maxCauses ?? 8;
     operation.throwIfAborted();
@@ -2171,7 +2780,8 @@ export function createXCausePages() {
       offset = Number(parts[1]);
       const prior = retained.get(id);
       if (!prior || parts.length !== 2 || !Number.isSafeInteger(offset) || offset < 1 ||
-          offset >= prior.page.causes.length || prior.viewer !== viewer ||
+          offset >= Math.max(prior.page.causes.length, prior.page.driverChanges?.length ?? 0) ||
+          prior.viewer !== viewer || prior.page.liveSessionId !== live?.id ||
           prior.backend !== viewer.backend || viewer.disposed)
         throw Error("This X cause continuation is unavailable. Start a new trace.");
       page = prior.page;
@@ -2189,19 +2799,22 @@ export function createXCausePages() {
         throw Error("Choose transition or end-of-tick sampling.");
       if (sampling === "endOfTick" && changeOrder !== undefined)
         throw Error("End-of-tick sampling uses the tick alone.");
-      const traceResult = await trace();
-      const result = await reportXCauses(viewer, traceResult, tick, operation, presentation === "declaration", sampling, trace);
+      const result = live
+        ? await live.query() ?? { causes: [], gaps: ["No X is observed at the selected point."] }
+        : await reportXCauses(viewer, await trace(), tick, operation, presentation === "declaration", sampling, trace,
+            args.historyStart === "auto");
       page = { signal, tick, changeOrder: changeOrder as number | undefined,
-        sampling, ...result };
+        sampling, ...(live && { liveSessionId: live.id }), ...result };
       operation.throwIfAborted();
       id = randomUUID();
-      if (page.causes.length > limit) {
+      if (Math.max(page.causes.length, page.driverChanges?.length ?? 0) > limit) {
         if (retained.size >= 4) retained.delete(retained.keys().next().value!);
         retained.set(id, { page, viewer, backend: viewer.backend });
       }
     }
     const next = offset + limit;
     return { ...page, causes: page.causes.slice(offset, next),
-      ...(next < page.causes.length && { continuationCursor: id + ":" + next }) };
+      ...(page.driverChanges && { driverChanges: page.driverChanges.slice(offset, next) }),
+      ...(next < Math.max(page.causes.length, page.driverChanges?.length ?? 0) && { continuationCursor: id + ":" + next }) };
   };
 }

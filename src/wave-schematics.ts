@@ -5,13 +5,14 @@
 
 import { localizeHtml } from "./shared/localization";
 import type { SchematicGraph } from "./shared/schematic";
+import type { TracePresentationSchematic } from "./wave-trace-presentation";
 import type { Viewer } from "./viewer";
 import type { Signal } from "./shared/protocol";
 import type * as vscode from "vscode";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import { randomUUID } from "node:crypto";
-import { contentionSchematic, traceSchematic, traceTimeSchematic } from "./rtl-schematic";
+import { contentionSchematic, contentionTitle, traceSchematic, traceTimeSchematic } from "./rtl-schematic";
 import { kdbSchematicRoots } from "./kdb-schematic";
 
 import { backendPlan, isFsdb } from "./backend-selection";
@@ -23,6 +24,7 @@ import { KdbSession, mapPrefix } from "./kdb";
 import {
   boundHierarchyMappings,
   resolveBoundSource,
+  resolveCallbackSource,
 } from "./rtl-project-binding";
 import {
   mergeTemporalContinuationGraph,
@@ -195,18 +197,27 @@ export function createWaveSchematics(
     openSignalSchematic(viewer, fullname, tick, direction, diagram);
   }
 
-  function showContentionSchematic(viewer: Viewer, occurrence: Parameters<typeof contentionSchematic>[0]) {
+  function showTracePresentation(viewer: Viewer, schematic: TracePresentationSchematic) {
+    if (viewer.disposed) return;
+    openSignalSchematic(viewer, schematic.title, schematic.tick, "drivers", {
+      graph: schematic.graph,
+      locations: new Map(schematic.locations),
+      signalNodes: new Map(),
+      mapped: new Map(),
+    }, true);
+  }
+
+  function showContentionSchematic(viewer: Viewer, occurrence: Parameters<typeof contentionSchematic>[0], recording?: string) {
     if (viewer.disposed) return;
     const project = traceProjectSelection(viewer);
     const workingDirectory = project && "workingDirectory" in project
-      ? project.workingDirectory : path.dirname(viewer.uri.fsPath);
+      ? project.workingDirectory : path.dirname(recording ?? viewer.uri.fsPath);
     const mappings = vscode.workspace.getConfiguration("waveWorkbench", viewer.uri)
       .get<Record<string, string>>("sourcePathMappings");
-    const diagram = contentionSchematic(occurrence, file => {
-      const absolute = resolveBoundSource(file, workingDirectory, viewer.document.rtlBinding, mappings);
-      return fs.statSync(absolute, { throwIfNoEntry: false })?.isFile() ? absolute : undefined;
-    });
-    openSignalSchematic(viewer, `Bus contention · ${occurrence.signal}`, occurrence.tick, "drivers",
+    const diagram = contentionSchematic(occurrence, file =>
+      resolveCallbackSource(file, workingDirectory, viewer.kdb?.path, viewer.document.rtlBinding, mappings));
+    const title = contentionTitle(occurrence.signal, occurrence.tick, occurrence.callbackOrdinal);
+    openSignalSchematic(viewer, title, occurrence.tick, "drivers",
       { ...diagram, mapped: new Map() }, true);
   }
 
@@ -949,6 +960,7 @@ export function createWaveSchematics(
     showCurrentTraceSchematic,
     showContentionSchematic,
     showWaveSchematic,
+    showTracePresentation,
     showModuleSchematic,
     showWaveModuleSchematic,
   };

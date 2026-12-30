@@ -22,4 +22,7 @@ module same_range_tb;
     q[2:1] <= c;
     #1 $finish;
   end
+  // Retain the last slot in the original VCD even when q holds its value.
+  logic done = 1'b0;
+  initial #4 done = 1'b1;
 endmodule

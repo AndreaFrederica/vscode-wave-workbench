@@ -20,28 +20,38 @@ const { parseAssertionExpression } = require("../dist/assertion-expression");
 const { packedDependencies, packedIndexAnalysis } = require("../dist/rtl-trace-bits");
 
 const { staticGraphSnapshot, temporalGraphSnapshot, traceGraphPage } = require("../dist/rtl-trace-graph-page");
-const { selectTracePathNodes, traceGraphPaths, tracePathReport } = require("../dist/rtl-trace-path");
+const { createTraceGraphs, createTraceStorage } = require("../dist/wave-analysis-graphs");
+const { createTraceJobs } = require("../dist/wave-trace-jobs");
+const { exportSignalReport } = require("../dist/wave-signal-export");
+const { selectTracePathNodes, temporalEndpoints, temporalEvidencePaths, traceGraphPaths, tracePathReport } = require("../dist/rtl-trace-path");
 const { temporalFeedback } = require("../dist/rtl-trace-feedback");
 const { staticTracePaths, staticPathReport } = require("../dist/rtl-static-path");
+const { createSignalLinks } = require("../dist/rtl-static-evidence");
 const { staticBitPaths, staticBitReport } = require("../dist/rtl-static-bit-path");
 const {
   followStaticFrontier,
   mergeStaticContinuationGraph,
   mergedStaticMermaid,
   pageStaticContinuationGraph,
+  staticContinuationMermaid,
 } = require("../dist/rtl-static-continuations");
 const {
+  createTraceRecordPool,
   followTemporalFrontier,
   mergeTemporalContinuationGraph,
   combinedTemporalMermaid,
+  combinedTemporalMermaidPages,
   continuationReport,
   TraceContextChanged,
   staticTraceCoverage,
   observationReport,
   queryTrace,
+  sameTraceSource,
+  traceUriKey,
   observationMermaidPages,
   temporalMermaid,
   temporalMermaidOutput,
+  temporalTraceReferences,
   staticTracePage,
   traceFeedback,
   traceMermaid,
@@ -88,6 +98,31 @@ test("packed breakpoint part selects retain declaration order and pad whole elem
   assert.equal(parseAssertionExpression("asc[2:3][-2]", undefined, breakpoint), undefined);
 });
 
+test("unsigned constant table lookups require a valid four-state selector", () => {
+  const lookup = { op: "unsignedLookup", args: [3, 2, [0xffffffff, 5, 0]] };
+  const read = bits => evaluateTraceValue(lookup, undefined,
+    id => id === 3 ? { bits, width: bits.length, signed: false } : undefined);
+  assert.equal(read("010").bits, "1".repeat(32));
+  assert.equal(read("011").bits, "101".padStart(32, "0"));
+  assert.equal(read("100").bits, "0".repeat(32));
+  for (const bits of ["0x0", "z10", "001", "101", "1".repeat(256)]) {
+    assert.equal(read(bits), undefined);
+  }
+  const product = (lane, twoState, swap = false) => {
+    const factors = [
+      { op: "literal", args: [lane, false] },
+      { op: "cast", args: [32, false, twoState, lookup] },
+    ];
+    if (swap) factors.reverse();
+    return evaluateTraceValue({ op: "binary", args: ["multiply", ...factors] }, undefined,
+      () => ({ bits: "0xz", width: 3, signed: false }));
+  };
+  assert.equal(product("0", true).bits, "0".repeat(32));
+  assert.equal(product("0", true, true).bits, "0".repeat(32));
+  assert.equal(product("0", false), undefined);
+  assert.equal(product("1", true), undefined);
+});
+
 test("inside comparisons use the full case type and wildcard only label bits", () => {
   const literal = (bits, signed = false) => ({ op: "literal", args: [bits, signed] });
   const compare = (selector, labels, span = [0, 1], operand = () => undefined) =>
@@ -125,6 +160,140 @@ test("case guards use later declarations for type and share the correct four-sta
   assert.equal(compare("inside", literal("1x01"), label), "x");
 });
 
+test("a transient static allocation does not discard the rest of the trace", async (t) => {
+  const perf = require("node:perf_hooks");
+  let used = 51;
+  let collect;
+  let disconnected = false;
+  t.mock.method(require("node:v8"), "getHeapStatistics", () => ({
+    used_heap_size: used, heap_size_limit: 100,
+  }));
+  t.mock.method(perf, "PerformanceObserver", function (callback) {
+    collect = (kind) => callback({ getEntriesByType: () => [{ detail: { kind } }] });
+    this.observe = () => {};
+    this.disconnect = () => { disconnected = true; };
+  });
+  const jobs = createTraceJobs((_, __, run) => run(), new AbortController().signal);
+  const job = jobs.start({ signal: "tb.q" }, async (_, progress) => {
+    assert.equal(progress.begin("timing").update(16, 20), "memoryBudget");
+    const drivers = progress.begin("upstream");
+    assert.equal(drivers.update(16, 20), undefined);
+    collect(perf.constants.NODE_PERFORMANCE_GC_MINOR);
+    assert.equal(drivers.update(32, 20), undefined);
+    used = 25;
+    collect(perf.constants.NODE_PERFORMANCE_GC_MAJOR);
+    used = 63;
+    assert.equal(drivers.update(48, 20), undefined);
+    collect(perf.constants.NODE_PERFORMANCE_GC_MAJOR);
+    assert.equal(drivers.update(64, 20), "memoryBudget");
+    used = 68;
+    assert.equal(progress.begin("downstream").update(16, 20), "memoryBudget");
+    return {};
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const result = jobs.query(job);
+  assert.equal(result.status, "completed", result.error);
+  assert(disconnected);
+});
+
+test("extended trace jobs own cancellation, progress and results until host disposal", async () => {
+  const lifetime = new AbortController();
+  const jobs = createTraceJobs((_, __, run) => run(), lifetime.signal);
+  const args = { signal: "tb.q", maxContinuations: 42 };
+  const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
+  const walk = (signal, monitor) => {
+    const timing = monitor.begin("timing");
+    assert.equal(timing.limit, 42);
+    assert.equal(monitor.continuationBudgetMs, 3_600_000);
+    timing.update(3, 7);
+    return new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  };
+  for (const invalid of [0, 1.5, 86_400_001])
+    assert.throws(() => jobs.start({ ...args, continuationBudgetMs: invalid }, walk), /continuationBudgetMs/);
+  for (const invalid of [-1, 1.5, 43, null, "0"])
+    assert.throws(() => jobs.start({ ...args, maxStaticContinuations: invalid }, walk), /maxStaticContinuations/);
+  const first = jobs.start(args, walk);
+  assert.equal(first.continuationBudgetMs, 3_600_000);
+  assert.equal(first.maxContinuations, 42);
+  assert.deepEqual(jobs.query(first).progress.timing, { queried: 3, remaining: 7 });
+  assert.throws(() => jobs.start(args, walk), /already running/);
+  assert.equal(jobs.query({ ...first, action: "cancel" }).status, "cancelling");
+  await nextTurn();
+  assert.equal(jobs.query(first).status, "cancelled");
+  assert.equal(jobs.query({ ...first, action: "result" }).result, undefined);
+  const failed = jobs.start(args, async () => { throw Error("waveform was closed"); });
+  await nextTurn();
+  assert.equal(jobs.query(failed).status, "failed");
+  assert.match(jobs.query(failed).error, /waveform was closed/);
+  const data = { complete: false, coverageComplete: false, timing: { tick: "5" } };
+  const success = jobs.start({ ...args, continuationBudgetMs: 86_400_000, maxStaticContinuations: 2 }, async (_, monitor) => {
+    assert.equal(monitor.continuationBudgetMs, 86_400_000);
+    assert.equal(monitor.begin("timing").limit, 42);
+    assert.equal(monitor.begin("upstream").limit, 2);
+    assert.equal(monitor.begin("downstream").limit, 2);
+    return data;
+  });
+  await nextTurn();
+  assert.equal(jobs.query(success).continuationBudgetMs, 86_400_000);
+  assert.equal(jobs.query(success).status, "completed");
+  assert.equal(jobs.query(success).result, undefined);
+  assert.deepEqual(jobs.query({ ...success, action: "result" }).result, data);
+  const current = jobs.start(args, walk);
+  lifetime.abort();
+  await nextTurn();
+  assert.equal(jobs.query(current).status, "cancelled");
+  assert.throws(() => jobs.start(args, walk), /aborted/);
+  assert.throws(() => jobs.query({ jobId: "stale" }), /unavailable/);
+});
+
+test("trace records share later cones after rotation and distinguish omitted fields", () => {
+  const sample = { bit: 1 };
+  const share = createTraceRecordPool(JSON.stringify(sample).length);
+  const first = share(sample);
+  const second = share({ bit: 2 });
+  assert.equal(share({ bit: 1 }), first);
+  assert.equal(share({ bit: 2 }), second);
+  const withOrder = { bit: 2, orderAtTick: undefined };
+  assert.equal(share(withOrder), withOrder);
+  const third = share({ bit: 3 });
+  assert.equal(share({ bit: 3 }), third);
+  assert.notEqual(share({ bit: 1 }), first);
+  const oversized = { bit: 125 };
+  assert.equal(share(oversized), oversized);
+  assert.notEqual(share({ bit: 125 }), oversized);
+});
+
+test("signal walks reuse source records while keeping local signal and assignment indices", async () => {
+  const root = { signal: "tb.q", tick: "5" };
+  const gaps = ["3", "4"].map(tick => ({ continuation: { signal: "tb.d", tick } }));
+  const signal = new AbortController().signal;
+  const query = async ({ tick }) => ({
+    signals: [{ id: 0, name: "tb.d" }, { id: 1, name: "tb.in" + tick }],
+    assignmentSources: { [tick]: { instance: "tb", location: { line: 7 } } },
+    buildVerification: { status: "matched" },
+    context: {
+      temporalTrace: {
+        nodes: [{ signal: 0, tick }], gaps: [], edges: [],
+        missingEvidence: [{ signal: 0, reason: "noTrigger" }], feedbackEdges: [],
+      },
+    },
+  });
+  const walk = await followTemporalFrontier(
+    root, { gaps }, 2, signal, signal, query,
+    { progress: { limit: 2, update() {} } },
+  );
+  assert.deepEqual(walk.stopReasons, []);
+  const [left, right] = walk.segments.map(segment => segment.trace);
+  assert.deepEqual(left, await query({ tick: "3" }));
+  assert.deepEqual(right, await query({ tick: "4" }));
+  assert.equal(left.signals[0], right.signals[0]);
+  assert.equal(left.assignmentSources[3], right.assignmentSources[4]);
+  assert.equal(left.buildVerification, right.buildVerification);
+  assert.equal(left.context.temporalTrace.missingEvidence[0], right.context.temporalTrace.missingEvidence[0]);
+});
+
 test("automatic temporal continuations reuse shared targets and preserve unfinished work", async () => {
   const root = { signal: "tb.q", tick: "5" };
   const input = { signal: "tb.d", tick: "3" };
@@ -153,6 +322,15 @@ test("automatic temporal continuations reuse shared targets and preserve unfinis
   ]);
   assert.deepEqual(walk.remaining, [clock]);
   assert.deepEqual(walk.stopReasons, ["requestBudget"]);
+
+  const signal = new AbortController().signal;
+  const bounded = await followTemporalFrontier(
+    root, frontier(input, clock), 8, signal, signal,
+    async () => ({ context: { temporalTrace: frontier() } }),
+    { progress: { limit: 8, update: (done) => done === 1 ? "memoryBudget" : undefined } },
+  );
+  assert.deepEqual(bounded.remaining, [clock]);
+  assert.deepEqual(bounded.stopReasons, ["memoryBudget"]);
 
   const deadline = new AbortController();
   const interrupted = await followTemporalFrontier(
@@ -331,6 +509,130 @@ test("static path export preserves declaration IDs, source operands, and trace d
   assert.equal(staticTracePaths({ ...graph, root: 2 }, "drivers", [7], [], "all").paths[0].status, "unreachable");
 });
 
+test("only unambiguous elaborated identities link time nodes and gaps to static snapshots", () => {
+  const links = createSignalLinks();
+  const declaration = { uri: "file:///rtl%20test/dut.sv", range: { start: { line: 1, character: 2 } } };
+  const signal = { id: 77, instance: "tb.dut", name: "data", declaration };
+  const other = { ...signal, instance: "tb.other" };
+  const selected = { ...signal, selectedElement: 8 };
+  const first = {}, repeated = {}, ambiguous = {}, missing = {}, local = {}, word = {}, otherWord = {}, mixedWords = {};
+  links.observe(first, signal);
+  links.observe(repeated, signal);
+  links.observe(repeated, { ...signal, id: 42, declaration: { ...declaration, uri: "file:///rtl test/dut.sv" } });
+  links.observe(ambiguous, signal);
+  links.observe(ambiguous, other);
+  links.observe(ambiguous, signal);
+  links.observe(missing, undefined);
+  links.observe(missing, signal);
+  links.observe(local, { ...signal, lexicalScope: ["inner"] });
+  links.observe(word, selected);
+  links.observe(otherWord, { ...signal, selectedElement: 0 });
+  links.observe(mixedWords, selected);
+  links.observe(mixedWords, { ...signal, selectedElement: 0 });
+  links.connect(
+    { signals: [{ ...signal, id: 0 }, { ...other, id: 1 }] },
+    { signals: [{ ...selected, id: 9 }, { ...signal, id: 6 }] },
+  );
+  assert.deepEqual(links.get(first), { upstream: 0, downstream: 6 });
+  assert.deepEqual(links.get(repeated), links.get(first));
+  assert.deepEqual(links.get(word), { upstream: 0, downstream: 9, arrayDeclaration: { element: 8, upstream: true } });
+  assert.deepEqual(links.get(otherWord), { upstream: 0, downstream: 6,
+    arrayDeclaration: { element: 0, upstream: true, downstream: true } });
+  for (const entry of [ambiguous, missing, local, mixedWords]) assert.equal(links.get(entry), undefined);
+  assert.deepEqual(first, {});
+});
+
+test("static paths distinguish selected array words and retain array declaration selectors", () => {
+  const graph = {
+    root: 2, status: "partial", gaps: [], feedbackEdges: [],
+    signals: [0, 1].map(id => ({ id, instance: "tb", name: "mem", selectedElement: 35 + id }))
+      .concat({ id: 2, instance: "tb", name: "dout" }),
+    assignments: [0, 1].map(id => ({
+      id, kind: "continuous", targets: [2], inputs: [{ signal: id, kind: "data" }],
+      bitDependencies: [{ targetBit: 7, reads: [{ signal: id, bits: [3] }] }],
+    })),
+  };
+  const select = signal => staticTracePaths(graph, "drivers", [], [{ signal }], "all");
+  assert.deepEqual(select("tb.mem").matches[0].nodeIds, [0, 1]);
+  assert.deepEqual(select("tb.mem[35]").matches[0].nodeIds, [0]);
+  assert.deepEqual(select("tb.mem[36]").matches[0].nodeIds, [1]);
+  assert.throws(() => select("tb.mem[37]"), /No static/);
+  const bits = signal => staticBitPaths(graph, "drivers", [{ signal, bit: 3 }], "all");
+  assert.throws(() => bits("tb.mem"), /one signal/);
+  assert.deepEqual(bits("tb.mem[35]").edges[0].input, { signal: 0, bit: 3 });
+});
+
+test("static adjacency pages preserve RTL direction, assignment offsets, and selected bits", async () => {
+  const graphs = createTraceGraphs();
+  const signal = new AbortController().signal;
+  const location = { uri: "file:///tb.sv", range: { start: { line: 8, character: 3 } } };
+  const graph = {
+    root: 30, status: "partial",
+    signals: [7, 11, 30, 41].map(id => ({ id, name: "n" + id, instance: "tb", packedRange: [7, 0] })),
+    assignments: [
+      { id: 52, kind: "blocking", location, targets: [30, 41], inputs: [
+        { signal: 7, kind: "trigger", edge: "rising", location },
+        { signal: 11, kind: "control", location },
+        { signal: 11, kind: "data", readBits: [0], location },
+      ] },
+      { id: 74, kind: "continuous", location, targets: [30], inputs: [],
+        value: { op: "literal", args: ["1010", false] } },
+      { id: 83, kind: "continuous", location, targets: [30], inputs: [
+        { signal: 7, kind: "data", location },
+        { signal: 11, kind: "data", location },
+      ], bitDependencies: [
+        { targetBit: 3, reads: [{ signal: 7, bits: [2] }] },
+        { targetBit: 5, reads: [{ signal: 11, bits: [1] }] },
+      ] },
+    ],
+    feedbackEdges: [{ assignment: 52, signal: 11, side: "input" }],
+    gaps: [{ signal: 7, reason: "depth" }, { signal: 30, reason: "signals" }],
+  };
+  const save = (direction, root) => graphs.saveGraph(staticGraphSnapshot({ ...graph, root }), {
+    staticTrace: { graph: { ...graph, root }, direction }, mermaid: () => [], report: () => ["Static"],
+  }).graphCursor;
+  const read = (graphCursor, section, nodeId, options = {}) =>
+    graphs.readGraph("wave_trace_graph_page", { graphCursor, section, nodeId, ...options }, signal);
+  const drivers = save("drivers", 30);
+  const loads = save("loads", 7);
+  const first = await read(drivers, "inputs", 30, { limit: 2 });
+  assert.equal(first.total, 6);
+  assert.equal(first.items[0].edge, "rising");
+  assert.equal(first.items[1].inputFeedback, true);
+  const next = await read(drivers, "inputs", 30, { offset: 2 });
+  assert.deepEqual(next.items[0].readBits, [0]);
+  assert.equal(next.items[1].literal.args[0], "1010");
+  assert.equal(next.items[1].source, undefined);
+  assert.equal(next.items[1].sites[0].line, 9);
+  assert.deepEqual(next.items[1].record, { section: "assignments", offset: 1 });
+  const consumers = await read(loads, "consumers", 11);
+  assert.deepEqual(consumers.items.map(item => [item.assignment, item.role, item.target]), [
+    [52, "control", 30], [52, "control", 41], [52, "data", 30], [52, "data", 41], [83, "data", 30],
+  ]);
+  assert.deepEqual(consumers.items[2], next.items[0]);
+  assert.deepEqual((await read(loads, "gaps", 7)).items, [graph.gaps[0]]);
+  assert.equal((await read(loads, "inputs", 7)).total, 0);
+  await assert.rejects(read(drivers, "consumers", 1), /nodeId/);
+  for (const [graphCursor, endpoint, bit] of [[drivers, 7, 2], [loads, 30, 3]]) {
+    const path = await graphs.readGraph("wave_trace_graph_path", {
+      graphCursor, nodeSelectors: [{ signal: "tb.n" + endpoint, bit }],
+    }, signal);
+    const focused = path.graphSnapshot.graphCursor;
+    const page = await read(focused, "inputs", 30);
+    assert.equal(page.total, 1);
+    const [edge] = page.items;
+    assert.equal(edge.sourceSignal, "tb.n7");
+    assert.equal(edge.targetSignal, "tb.n30");
+    assert.equal(edge.sourceBit, 2);
+    assert.equal(edge.targetBit, 3);
+    assert.equal(edge.bitEdge, 0);
+    assert.deepEqual(edge.record, { section: "assignments", offset: 0 });
+    assert.equal(edge.assignment, 83);
+    assert.deepEqual((await read(focused, "consumers", 7)).items, [edge]);
+    await assert.rejects(read(focused, "consumers", 11), /nodeId/);
+  }
+});
+
 test("static bit paths follow elaborated direct ports by packed position", () => {
   const location = { uri: "file:///port.sv", range: { start: { line: 0, character: 0 } } };
   const graph = { root: 1, bitSelection: { bit: 4 }, status: "partial", feedbackEdges: [], gaps: [],
@@ -418,6 +720,85 @@ test("whole-bus static bit paths recover RTL expressions across merged segments"
   const conflicting = find([segment(3), segment(0)]);
   assert.ok(conflicting.paths.every(({ status }) => status === "unreachable"));
   assert.equal(conflicting.assignmentsWithoutBitMappings, 1);
+});
+
+test("bitwise accumulators require bounded iterations and keep both the accumulator and all matching lanes", () => {
+  const { loopBitDependencies } = require("../dist/rtl-trace-bits");
+  const counter = { op: "signal", args: 2 };
+  const signals = new Map([
+    [0, { name: "flags", packedRange: [1, 0] }],
+    [1, { name: "lanes", packedRange: [5, 0] }],
+    [2, { name: "i", proceduralLoopVariable: true }],
+    [3, { name: "LIMIT", parameterValue: { bits: "11", signed: false } }],
+  ]);
+  const write = {
+    kind: "blocking", targets: [0],
+    value: { op: "binary", args: [
+      "bitOr", { op: "signal", args: 0 },
+      { op: "packedIndexedSelect", args: [1, [counter], [[0, 2], [1, 0]]] },
+    ] },
+    inputs: [
+      { signal: 0, kind: "data" }, { signal: 1, kind: "data" },
+      { signal: 2, kind: "data", loopIndex: { start: 1, endParameter: 3 } },
+      { signal: 3, kind: "control" },
+    ],
+  };
+  const map = (site = write, budget = 64) => loopBitDependencies(site, signals, budget)?.mappings;
+  assert.deepEqual(map()[1], {
+    targetBit: 1,
+    reads: [{ signal: 0, bits: [1] }, { signal: 1, bits: [1, 3] }],
+  });
+  assert.equal(map(write, 15), undefined);
+  assert.equal(map({ ...write, inputs: write.inputs.slice(0, 3) }), undefined);
+  assert.equal(map({ ...write, guards: [{ takenWhenTrue: true }] }), undefined);
+  assert.equal(map({ ...write, value: { ...write.value, args: ["add", ...write.value.args.slice(1)] } }), undefined);
+  signals.get(3).parameterValue.signed = undefined;
+  assert.equal(map(), undefined);
+  signals.get(3).parameterValue.bits = "x1";
+  assert.equal(map(), undefined);
+});
+
+test("static loop bit paths require a proven counter and disjoint writes", () => {
+  const { focusPackedTrace } = require("../dist/rtl-trace-bits");
+  const location = { uri: "file:///loop.sv", range: { start: { line: 3, character: 0 } } };
+  const counter = { op: "signal", args: 9 };
+  const write = {
+    kind: "blocking", location, targets: [7], targetIndex: counter,
+    value: { op: "bitSelect", args: [5, counter] },
+    inputs: [
+      { signal: 5, kind: "data", location },
+      { signal: 9, kind: "data", location, loopIndex: { start: 1, endExclusive: 4 } },
+    ],
+    hasUnresolvedOperands: true, unresolvedControlOnly: true,
+  };
+  const trace = {
+    root: 7, diagnostics: [], frontier: [], assignments: [write],
+    signals: [
+      { id: 5, name: "data", instance: "tb", declaration: location, packedRange: [3, 0] },
+      { id: 7, name: "q", instance: "tb", declaration: location, packedRange: [0, 3] },
+      { id: 9, name: "i", instance: "tb", declaration: location, proceduralLoopVariable: true },
+    ],
+  };
+  const select = (site, bit) => focusPackedTrace({ ...trace, assignments: [site] }, bit, "drivers", new Map());
+  assert.deepEqual(select(write, 0).assignments, []);
+  assert.deepEqual(select(write, 2).assignments[0].inputs[0].readBits, [2]);
+  const graph = mergeStaticContinuationGraph(trace);
+  const result = staticBitPaths(graph, "drivers", [
+    { signal: "tb.data", bit: 2 }, { signal: "tb.data", bit: 0 },
+  ], "all");
+  assert.deepEqual(result.paths.map(path => path.status), ["found", "unreachable"]);
+  assert.deepEqual(result.edges.map(edge => [edge.input.bit, edge.output.bit]), [[2, 2]]);
+  const aliases = { ...write, targetIndex: { op: "binary", args: [
+    "bitAnd", counter, { op: "literal", args: ["1", false] },
+  ] } };
+  const unbounded = { ...write, inputs: [write.inputs[0], { ...write.inputs[1], loopIndex: undefined }] };
+  for (const site of [aliases, unbounded]) {
+    const candidate = select(site, 2).assignments[0];
+    assert.equal(candidate.writtenBits, undefined);
+    assert.equal(candidate.inputs[0].readBits, undefined);
+    assert.equal(mergeStaticContinuationGraph({ ...trace, assignments: [site] })
+      .assignments[0].bitDependencies, undefined);
+  }
 });
 
 test("structural packed selectors preserve widened, signed and wrapped ranges", () => {
@@ -714,6 +1095,39 @@ test("path export follows joined gaps and retains original evidence through cycl
   assert.match(tracePathReport(all, []), /Every recorded branch/);
 });
 
+test("settled changes of packed members preserve the order barrier and reject event ordinals", async () => {
+  const trace = { root: 0, signals: [{ id: 0 }], assignments: [], frontier: [] };
+  const binding = {
+    name: "tb.reply", width: 2, dimensions: [[1, 0]], struct: true,
+    pieces: ["lo", "hi"].map((id, offset) => ({
+      offset, signal: { id, width: 1, name: id, scope: "tb.reply" },
+    })),
+  };
+  const read = (hiOrder) => readTraceObservations({
+    request: async () => ({
+      lo: { events: [["0", "0"], ["4", "1"]], eventSequence: [0, 17], truncated: false },
+      hi: { events: [["0", "0"], ["4", "x"]], eventSequence: [1, hiOrder], truncated: false },
+    }),
+  }, { start: "0", end: "5", scale: "1ps", supportsEventSequence: true },
+  new Map(), "4", "0", 0, undefined, undefined, undefined, new Map([[0, binding]]));
+  for (const order of [undefined, 17]) {
+    const evidence = await read(order);
+    assert.deepEqual(evidence.observations[0].history.slice(-2), [
+      { tick: "4", value: undefined }, { tick: "4", value: "x1", unorderedMembers: true },
+    ]);
+    const callbacks = () => [{ value: "x1", ordinal: 88 }];
+    const graph = buildTemporalTrace(trace, { ...evidence, recordedValueCallbacks: callbacks });
+    assert.deepEqual(graph.nodes, [{ signal: 0, tick: "4", value: "x1", unorderedMembers: true }]);
+    assert.equal(graph.coverage.status, "partial");
+    assert.equal(graph.gaps[0].reason, "unprovenMemberOrder");
+    const selected = buildTemporalTrace(trace, evidence, undefined, false, undefined, { changeOrder: 1 });
+    assert.deepEqual(selected.nodes, []);
+  }
+  const ordered = buildTemporalTrace(trace, await read(16));
+  assert.deepEqual(ordered.nodes.map(node => [node.orderAtTick, node.value]), [[2, "x1"], [1, "x0"]]);
+  assert.ok(!ordered.gaps.some(gap => gap.reason === "unprovenMemberOrder"));
+});
+
 test("path selectors distinguish ordered changes from same-tick samples", () => {
   const graph = { nodes: [
     { signal: "tb.req[1:0]", waveformSignal: "dump.req[1:0]", point: { tick: "5", orderAtTick: 1, valueChangeOrdinal: 0 } },
@@ -721,7 +1135,12 @@ test("path selectors distinguish ordered changes from same-tick samples", () => 
     { signal: "tb.req[1:0]", point: { tick: "5", sampleOnly: true } },
     { signal: "tb.req[0]", point: { tick: "5" } },
     { signal: "tb.req[1:0]", point: { tick: "6" } },
+    { signal: "tb.reply", point: { tick: "5", unorderedMembers: true } },
   ] };
+  assert.deepEqual(selectTracePathNodes(graph, [], [
+    { signal: "tb.reply", tick: "5" },
+    { signal: "tb.reply", tick: "5", changeOrder: 1 },
+  ]).matches.map(row => row.nodeIds), [[5], []]);
   const selection = selectTracePathNodes(graph, [0], [
     { signal: "tb.req", tick: "0005", changeOrder: 2 },
     { signal: "tb.req[1:0]", tick: "5", changeOrder: 1 },
@@ -744,6 +1163,49 @@ test("path selectors distinguish ordered changes from same-tick samples", () => 
   assert.throws(() => selectTracePathNodes(graph, [], [{ signal: "tb.req", tick: "5ps" }]), /decimal tick/);
   assert.throws(() => selectTracePathNodes(graph, [], [{ signal: "tb.req", tick: "10" }]), /No time graph nodes/);
   assert.throws(() => selectTracePathNodes({ nodes: Array(17).fill(graph.nodes[0]) }, [], [{ signal: "tb.req", tick: "5" }]), /exceeds 16 nodes/);
+});
+
+test("startup gaps require two tick-zero endpoints and deduplicate repeated trigger paths", () => {
+  const trigger = (target, edge = "rising") => ({
+    signal: 2, reason: "unprovenTrigger", tick: "0",
+    use: { kind: "trigger", assignment: 0, target, edge },
+  });
+  const trace = {
+    root: 0, signals: [], assignmentSources: {},
+    waveformSignals: { 0: "tb.q", 1: "tb.d", 2: "tb.clk", 3: "tb.image" },
+    context: {
+      scale: "1ps", provider: { kind: "waveform", sampling: "orderedChanges" }, observations: [],
+      temporalTrace: {
+        nodes: [{ signal: 0, tick: "4", value: "1" }, { signal: 1, tick: "0", value: "1" }],
+        edges: [{ source: 1, target: 0, assignment: 0, kind: "data", confidence: "possible" }],
+        gaps: [
+          trigger(0), trigger(1), trigger(1), trigger(1, "falling"),
+          { ...trigger(1), tick: "3" },
+          { signal: 3, reason: "unmapped", tick: "0", bindingIssue: "waveformUnsupported",
+            runtimeArgument: { format: "image=%s", path: "/boot.hex" },
+            use: { kind: "data", assignment: 0, target: 1 } },
+          { signal: 1, reason: "noChangeInWindow", tick: "0", anchor: 1 },
+          { signal: 2, reason: "unprovenTrigger", tick: "0" },
+        ],
+        coverage: { status: "partial", reasons: ["missingObservations"] },
+      },
+    },
+  };
+  const graph = mergeTemporalContinuationGraph(trace,
+    { segments: [], remaining: [], stopReasons: [], links: [] });
+  const { gapSummary, coverage } = temporalGraphSnapshot(graph).metadata;
+  assert.equal(coverage.status, "partial");
+  assert.equal(gapSummary.unresolved, 8);
+  assert.deepEqual(gapSummary.timeZero, {
+    unresolved: 5,
+    byReason: { unprovenTrigger: 3, unmapped: 1, noChangeInWindow: 1 },
+    triggerEdges: { rising: 2, falling: 1, other: 0 },
+    triggerRelations: 2, runtimeArguments: 1,
+  });
+  const path = traceGraphPaths(graph, [1]);
+  assert.deepEqual(path.graph.gapSummary.timeZero, gapSummary.timeZero);
+  assert.match(tracePathReport(path, []), /2 rising, 1 falling/);
+  assert.equal(traceGraphPaths(graph, [0]).graph.gapSummary.timeZero, undefined);
 });
 
 test("combined time graphs join only the same transition and retain both edge sources", () => {
@@ -794,6 +1256,12 @@ test("combined time graphs join only the same transition and retain both edge so
   assert.equal(joined.nodes.length, 3);
   assert.deepEqual(joined.nodes[1].sources, [{ segment: 0, node: 1 }, { segment: 1, node: 1 }]);
   assert.equal(joined.gaps[0].status, "joined");
+  const [joinedPath] = temporalEvidencePaths(joined, [2]);
+  assert.equal(joinedPath.steps[0].continuation.role, "index");
+  assert.equal(joinedPath.steps[0].confidence, "possible");
+  assert.equal(joinedPath.steps[0].timing, "sameTickUnordered");
+  assert.equal(joinedPath.steps[0].arrayIndexEvidence, "recordedTarget");
+  assert.equal(joinedPath.steps[0].recordedCommitOrdinal, 8);
   assert.deepEqual(snapshot.metadata.gapSummary, {
     joined: 1, pending: 0, unmatched: 0, unresolved: 0,
     byReason: { nodeBudget: { joined: 1, pending: 0, unmatched: 0, unresolved: 0 } },
@@ -848,6 +1316,94 @@ test("combined time graphs join only the same transition and retain both edge so
     kind: "continuous", instance,
     location: { ...continuedDeclaration, range: { start: { line, character: 2 } } },
   });
+  const overlap = (assignment, site, extra = {}) => ({
+    ...segment("tb.q", root.context.temporalTrace.nodes, [{ ...relation, assignment, ...extra }], [{
+      signal: 1, tick: "2", reason: "unprovenInitialOrder",
+      use: { target: 0, assignment, kind: "data", evidence: { confidence: "possible", ...extra } },
+    }]),
+    assignmentSources: { [assignment]: site },
+  });
+  const revisited = mergeTemporalContinuationGraph(overlap(1, sourceAt(4, "tb")), {
+    ...walk, links: [],
+    segments: [
+      overlap(7, sourceAt(4, "tb")), overlap(8, sourceAt(5, "tb")),
+      overlap(9, sourceAt(4, "tb"), { timing: "sameTickUnordered" }),
+      overlap(10, sourceAt(4, "tb.child")),
+      overlap(11, sourceAt(4, "tb")),
+    ].map(trace => ({ request, trace })),
+  });
+  assert.deepEqual(revisited.edges.map(edge => edge.assignment), [1, 8, 9, 10]);
+  assert.deepEqual(revisited.edges[0].additionalSources.map(({ segment, edge, assignment }) =>
+    [segment, edge, assignment]), [[1, 0, 7], [5, 0, 11]]);
+  assert.deepEqual(revisited.gaps.map(item => item.evidence.use.assignment), [1, 8, 9, 10]);
+  assert.deepEqual(revisited.gaps[0].additionalSources, [
+    { segment: 1, gap: 0, assignment: 7 }, { segment: 5, gap: 0, assignment: 11 },
+  ]);
+  assert.equal(revisited.gapSummary.unresolved, 4);
+  const selected = traceGraphPaths(revisited, [1]).graph;
+  assert.deepEqual(selected.assignmentSources[1][7], sourceAt(4, "tb"));
+  assert.deepEqual(selected.assignmentSources[5][11], sourceAt(4, "tb"));
+  function missingDriver(use, writer, line) {
+    const part = overlap(use, sourceAt(4, "tb"));
+    part.assignmentSources[writer] = sourceAt(line, "tb");
+    Object.assign(part.context.temporalTrace.gaps[0], {
+      reason: "unmapped", declaration: continuedDeclaration,
+      staticDrivers: { assignments: [writer], total: 1 },
+    });
+    return part;
+  }
+  const hints = mergeTemporalContinuationGraph(missingDriver(1, 2, 11), {
+    ...walk, links: [],
+    segments: [
+      { request, trace: missingDriver(4, 5, 11) },
+      { request, trace: missingDriver(1, 2, 12) },
+    ],
+  });
+  assert.equal(hints.gaps.length, 2);
+  assert.deepEqual(hints.gaps[0].additionalSources, [
+    { segment: 1, gap: 0, assignment: 4, staticDriverAssignments: [5] },
+  ]);
+  // Rediscover the same sites through enough segments to use indexed
+  // storage. Both a page and a focused copy must keep every local ID.
+  function duplicate(use) {
+    const part = missingDriver(use, use + 1, 11);
+    part.context.temporalTrace.edges[0].alsoAssignments = [use + 1];
+    return part;
+  }
+  for (const last of [64, 2 ** 32 + 7]) {
+    const initial = duplicate(0);
+    const repeated = {
+      ...walk, links: [],
+      segments: Array.from({ length: 32 }, (_, i) => ({
+        request, trace: duplicate(i === 31 ? last : 2 * (i + 1)),
+      })),
+    };
+    const expected = mergeTemporalContinuationGraph(initial, repeated);
+    const graphs = createTraceGraphs();
+    const { graphCursor } = graphs.pagedTemporal(initial, undefined, false, () => "", { root: request, walk: repeated });
+    const operation = new AbortController().signal;
+    const page = (cursor, section) => graphs.queryGraph("wave_trace_graph_page",
+      { graphCursor: cursor, section, limit: 128 }, operation).items;
+    for (const section of ["edges", "gaps"]) {
+      assert.equal(expected[section][0].additionalSources.length, 32);
+      assert.equal(JSON.stringify(page(graphCursor, section)), JSON.stringify(expected[section]));
+      assert.deepEqual(structuredClone(page(graphCursor, section)), expected[section]);
+    }
+    const path = graphs.queryGraph("wave_trace_graph_path", { graphCursor, nodeIds: [1] }, operation);
+    const sites = page(path.graphSnapshot.graphCursor, "assignmentSources");
+    assert(sites.some(site => site.segment === 32 && site.assignment === last + 1));
+  }
+  const focused = traceGraphPaths(hints, [1]);
+  assert.deepEqual(focused.graph.assignmentSources[0][2], sourceAt(11, "tb"));
+  assert.deepEqual(focused.graph.assignmentSources[1][5], sourceAt(11, "tb"));
+  assert.deepEqual(focused.graph.assignmentSources[2][2], sourceAt(12, "tb"));
+  assert.match(tracePathReport(focused, []), /Static RTL drivers S0\/A3/);
+  assert.match(combinedTemporalMermaid(focused.graph).join("\n"), /Static RTL drivers S2\/A3/);
+  const staticDiagram = traceTimeSchematic(root, focused.graph);
+  assert.deepEqual(staticDiagram.locations.get("gap-0"), continuedDeclaration);
+  assert.deepEqual(staticDiagram.locations.get("static-driver-0-2"), sourceAt(11, "tb").location);
+  assert(staticDiagram.graph.edges.some(edge =>
+    edge.from === "static-driver-0-2" && edge.to === "gap-0" && edge.label === "静态候选"));
   const sourceIndex = {
     ...joined,
     edges: [
@@ -1015,6 +1571,36 @@ test("combined time graphs join only the same transition and retain both edge so
   assert(conflict.coverage.reasons.includes("staticTraversalBudget"));
 });
 
+test("extended static walks share repeated guards while retaining local signal IDs", async () => {
+  const graph = (id) => ({
+    scope: "elaborated", root: 0, signals: [{ id: 0, instance: "tb", name: "q" }],
+    diagnostics: [], frontier: [],
+    assignments: [{
+      targets: [0], inputs: [{ kind: "data", signal: id }],
+      guards: [
+        { takenWhenTrue: true, expression: { op: "signal", args: 1 } },
+        { takenWhenTrue: true, expression: { op: "signal", args: id } },
+      ],
+    }],
+  });
+  const initial = { ...graph(1), frontier: ["tb.a", "tb.b"].map((signal) => ({
+    signal: 0, reason: "depth", continuation: { signal },
+  })) };
+  initial.frontier[1].reason = "signals";
+  const cancel = new AbortController().signal;
+  const args = ["tb.q", initial, 4, cancel, cancel,
+    async (name) => graph(name === "tb.a" ? 2 : 3), async () => {}];
+  const expected = await followStaticFrontier(...args);
+  const walk = await followStaticFrontier(...args, [], undefined, { limit: 4, update() {} });
+  assert.deepEqual(walk, expected);
+  const [a, b] = walk.segments.map((segment) => segment.trace.assignments[0]);
+  assert.equal(walk.segments[0].trace.signals[0], walk.segments[1].trace.signals[0]);
+  assert.equal(a.targets, b.targets);
+  assert.equal(a.guards[0], b.guards[0]);
+  assert.notEqual(a.guards[1], b.guards[1]);
+  assert.notEqual(a.inputs[0], b.inputs[0]);
+});
+
 test("automatic static continuations share targets, close cycles, and retain partial results", async () => {
   const graph = (...paths) => ({
     scope: "elaborated",
@@ -1105,6 +1691,93 @@ test("automatic static continuations share targets, close cycles, and retain par
   assert.deepEqual(interrupted.stopReasons, ["cancelled"]);
 });
 
+test("static continuations require the same RTL identity and resume through matching aliases", async () => {
+  const signal = (id, name, line, uri = "file:///D:/packed%20bus.sv") => ({
+    id, name, instance: "tb", declaration: { uri, range: { start: { line, character: 2 } } },
+  });
+  const stop = (id, path) => ({ signal: id, reason: "depth", continuation: { signal: path } });
+  const graph = (signals, frontier = []) => ({
+    root: signals[0].id, scope: "elaborated", signals, assignments: [], diagnostics: [], frontier,
+  });
+  const initial = graph([signal(1, "q", 1), signal(2, "a", 2), signal(3, "b", 3)],
+    [stop(2, "tb.a"), stop(3, "tb.b")]);
+  const queries = {
+    "tb.a": graph([signal(4, "a", 22), signal(5, "x", 4)], [stop(5, "tb.x")]),
+    "tb.b": graph([signal(6, "b", 3, "file:///d%3A/packed bus.sv"), signal(7, "a", 22)],
+      [stop(7, "tb.a")]),
+    "tb.x": graph([signal(8, "x", 4)]),
+  };
+  const abort = new AbortController().signal;
+  const run = (limit, previous) => followStaticFrontier(
+    "tb.q", initial, limit, abort, abort, async (name) => queries[name], async () => {}, previous,
+  );
+  const first = await run(1);
+  assert.deepEqual(first.remaining, ["tb.b"]);
+  assert(first.stopReasons.includes("continuationIdentityMismatch"));
+  const partial = mergeStaticContinuationGraph(initial, first);
+  assert.equal(partial.signals.length, 3);
+  assert.deepEqual(partial.gaps[0].continuationSignals, ["tb.a"]);
+  const resumed = await run(2, first.segments);
+  assert.deepEqual(resumed, await run(3));
+  assert.equal(resumed.status, "partial");
+  assert.deepEqual(resumed.segments.map(({ signal }) => signal), ["tb.a", "tb.b", "tb.x"]);
+  const merged = mergeStaticContinuationGraph(initial, resumed);
+  assert.deepEqual(merged.signals.map(({ name }) => name), ["q", "a", "b", "a", "x"]);
+  assert.deepEqual(merged.gaps.map(({ signal, reason }) => [signal, reason]),
+    [[1, "continuationIdentityMismatch"]]);
+  assert.match(staticContinuationMermaid("tb.q", resumed).join("\n"), /identity mismatch/);
+});
+
+test("overlapping unprojected cones can supply a loop counter's drivers by declaration", async () => {
+  const location = line => ({ uri: "file:///loop.sv", range: { start: { line, character: 5 } } });
+  const signal = (id, name, line) => ({
+    id, name, instance: "tb", declaration: location(line),
+    ...(name === "i" && { proceduralLoopVariable: true }),
+  });
+  const initial = {
+    root: 1, scope: "elaborated", assignments: [], diagnostics: [],
+    signals: [signal(1, "q", 2), signal(2, "v", 3), signal(3, "i", 7)],
+    frontier: [
+      { signal: 3, reason: "depth", continuation: null },
+      { signal: 2, reason: "depth", continuation: { signal: "tb.v" } },
+    ],
+  };
+  const next = {
+    root: 8, scope: "elaborated", diagnostics: [],
+    signals: [signal(8, "v", 3), signal(9, "i", 7), signal(10, "LIMIT", 1)],
+    assignments: [
+      { targets: [8], inputs: [
+        { kind: "data", signal: 9, loopIndex: { start: 0, endParameter: 10 } },
+        { kind: "control", signal: 10 },
+      ], location: location(8), kind: "blocking" },
+      { targets: [9], inputs: [], location: location(7), kind: "initialization" },
+      { targets: [9], inputs: [{ kind: "data", signal: 9 }], location: location(7), kind: "blocking" },
+    ],
+    frontier: [{ signal: 9, reason: "unresolvedUpdateEvaluation" }],
+  };
+  const abort = new AbortController().signal;
+  const run = trace => followStaticFrontier("tb.q", initial, 2, abort, abort, async name => {
+    assert.equal(name, "tb.v");
+    return trace;
+  }, async () => {});
+  const walk = await run(next);
+  assert.deepEqual(walk.stopReasons, ["unresolvedRelations"]);
+  assert.match(staticContinuationMermaid("tb.q", walk).join("\n"), /shared loop drivers/);
+  const graph = mergeStaticContinuationGraph(initial, walk);
+  assert.deepEqual(graph.gaps.map(item => item.reason), ["unresolvedUpdateEvaluation"]);
+  assert.equal(graph.assignments[0].inputs[0].loopIndex.endParameter, graph.signals.find(s => s.name === "LIMIT").id);
+  for (const change of [
+    { signals: [next.signals[0], signal(9, "i", 11), next.signals[2]] },
+    { assignments: next.assignments.slice(0, 2) },
+    { frontier: [...next.frontier, { signal: 9, reason: "assignments" }] },
+    { bitSelection: { bit: 0, feedbackEdges: [] } },
+  ]) {
+    const incomplete = await run({ ...next, ...change });
+    assert(incomplete.stopReasons.includes("waveformUnavailable"));
+    assert(mergeStaticContinuationGraph(initial, incomplete).gaps.some(item => item.reason === "depth"));
+  }
+});
+
 test("combined static graphs share elaborated declarations and keep ordered evidence", () => {
   const location = (line) => ({
     uri: "file:///trace.sv",
@@ -1189,8 +1862,371 @@ test("combined static graphs share elaborated declarations and keep ordered evid
   assert(mergeStaticContinuationGraph(initial, walk).feedbackEdges.length > 0);
 });
 
+test("continuation export holds the cursor until publication and rolls back on interruption", async () => {
+  const storage = createTraceStorage();
+  const session = createTraceGraphs(storage);
+  const original = {
+    kind: "static",
+    walk: { remaining: ["tb.next"], stopReasons: ["requestBudget"] },
+    assertCurrent: async () => {},
+  };
+  const cursor = session.retain(original);
+  const operation = new AbortController();
+  const interrupted = session.stageResume(cursor, async (draft) => {
+    draft.retained.delete(cursor);
+    createTraceGraphs(draft).retain({ ...original });
+    await assert.rejects(
+      session.resume({ continuationCursor: cursor }, operation.signal),
+      /already running/,
+    );
+    operation.abort();
+    operation.signal.throwIfAborted();
+  });
+  await assert.rejects(interrupted, { name: "AbortError" });
+  assert.deepEqual([...storage.retained.keys()], [cursor]);
+  const next = await session.stageResume(cursor, async (draft, verify) => {
+    await verify();
+    draft.retained.delete(cursor);
+    return createTraceGraphs(draft).retain({ ...original, busy: false });
+  });
+  assert.deepEqual([...storage.retained.keys()], [next]);
+  await assert.rejects(session.stageResume(cursor, assert.fail), /unavailable/);
+  await assert.rejects(session.stageResume(next, async () => {
+    throw new TraceContextChanged("The design changed during export.");
+  }), TraceContextChanged);
+  assert.equal(storage.retained.size, 0);
+});
+
+test("a full X export preserves every held-driver transition across Mermaid page boundaries", async (t) => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "signal-x-export-"));
+  t.after(() => fs.rm(parent, { recursive: true, force: true }));
+  const graphs = createTraceGraphs();
+  const source = ordinal => ({
+    signal: "tb.q", value: "x", tick: String(ordinal), callbackOrdinal: ordinal, reason: "busContention",
+    evidence: "settledExpression",
+    continuousDrivers: [
+      { file: "bus.sv", line: ordinal + 1, strength: 64, value: "0" },
+      { file: "bus.sv", line: 2, strength: 64, value: "1" },
+    ],
+  });
+  const x = {
+    causes: [source(1)], causeCount: 1, gaps: [], gapCount: 0, locations: [],
+    driverChanges: Array.from({ length: 350 }, (_, index) => source(index + 2)), driverChangeCount: 350,
+  };
+  const temporal = {
+    roots: [0], nodes: [{ signal: "tb.q", point: { tick: "1", value: "x" } }],
+    assignmentSources: [], edges: [], gaps: [],
+  };
+  const graphSnapshot = graphs.saveGraph(temporalGraphSnapshot(temporal), {
+    format: "json", fullReport: false, xEvidence: x, temporal,
+    mermaid: () => [], report: () => ["Timing"],
+  });
+  const { reportFiles } = await exportSignalReport(
+    parent, ".", async () => ({ signal: "tb.q", report: "Summary", timing: { graphSnapshot }, xMermaid: "preview" }),
+    graphs, new AbortController().signal, async () => {}, () => x,
+  );
+  const read = file => fs.readFile(path.join(reportFiles.directory, file), "utf8");
+  const saved = JSON.parse(await read("summary.json"));
+  assert.equal(reportFiles.x, path.join(reportFiles.directory, saved.xReport.markdown));
+  assert.ok(saved.diagrams.x.length > 1);
+  const charts = await Promise.all(saved.diagrams.x.map(read));
+  assert.ok(charts.every(chart => chart.startsWith("flowchart LR") && chart.length < 50000));
+  assert.ok(charts.every(chart => chart.match(/held X/g).length <= 4));
+  assert.deepEqual(charts.flatMap(chart => chart.match(/x\d+ -\.->\|held X\| x\d+/g)),
+    x.driverChanges.map((_, index) => `x${index} -.->|held X| x${index + 1}`));
+  const markdown = (await Promise.all((saved.xReport.markdownPages ?? [saved.xReport.markdown]).map(read))).join("\n");
+  assert.match(markdown, /@351 callback #351/);
+  assert.match(markdown, /\[Graph data\]\(timing.json\)/);
+  for (const chart of charts) assert.ok(markdown.includes(chart.trim()));
+  assert.deepEqual(JSON.parse(await read(saved.timing.data)).sections.xDriverChanges, x.driverChanges);
+});
+
+test("a report streams large graph sections, survives competing queries and cleans cancelled output", async (t) => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "signal-export-"));
+  t.after(() => fs.rm(parent, { recursive: true, force: true }));
+  const session = createTraceGraphs();
+  const pending = createTraceStorage();
+  const batch = createTraceGraphs(pending);
+  const signals = Array.from({ length: 273 }, (_, id) => ({ id, name: `tb.dut.line[${id}]` }));
+  const save = (graphs) => graphs.saveGraph(
+    { kind: "static", metadata: { root: 0 }, sections: { signals, assignments: [], gaps: [] } },
+    {
+      fullReport: false,
+      format: "json",
+      mermaid: () => ["flowchart LR\nx-->y", "flowchart LR\ny-->z"],
+      report: () => "上游".repeat(33000) + "end",
+    },
+  );
+  const graphSnapshot = save(batch);
+  const collect = async () => {
+    for (let index = 0; index < 5; index++) save(session);
+    return { signal: "tb.dut.line[0]", mode: "static", report: "Test", upstream: { graphSnapshot } };
+  };
+  const operation = new AbortController();
+  const { reportFiles } = await exportSignalReport(
+    parent, ".", collect, batch, operation.signal, async () => {},
+  );
+  session.publish(pending);
+  const page = session.queryGraph("wave_trace_graph_page",
+    { graphCursor: graphSnapshot.graphCursor, section: "signals", offset: 256 }, operation.signal);
+  assert.deepEqual(page.items, signals.slice(256));
+  const read = (file) => fs.readFile(path.join(reportFiles.directory, file), "utf8");
+  const { upstream } = JSON.parse(await read("summary.json"));
+  assert.equal(upstream.diagrams.length, 2);
+  assert.deepEqual(JSON.parse(await read(upstream.data)).sections.signals, signals);
+  assert((await read(upstream.markdown)).includes("上游".repeat(33000) + "end"));
+  await assert.rejects(exportSignalReport(parent, ".", collect, batch, operation.signal,
+    async () => { throw Error("Design changed"); }), /Design changed/);
+  await assert.rejects(exportSignalReport(parent, ".", collect, batch, operation.signal,
+    async () => operation.abort()), { name: "AbortError" });
+  assert.deepEqual(await fs.readdir(parent), [path.basename(reportFiles.directory)]);
+  assert.equal(await read("index.md"), "Test\n");
+});
+
+test("late report pages share a resumable index across cancelled and concurrent MCP reads", async () => {
+  const graphs = createTraceGraphs(createTraceStorage());
+  const reader = new AbortController();
+  const survivor = new AbortController();
+  const page = (i) => `${String(i).padStart(2, "0")}${"x".repeat(32765)}🛰`;
+  let passes = 0;
+  const snapshot = { kind: "static", metadata: {}, sections: {} };
+  const options = {
+    format: "json",
+    fullReport: false,
+    mermaid: () => [],
+    *report() {
+      passes++;
+      for (let i = 0; i < 72; ++i) {
+        if (i === 40) reader.abort();
+        yield page(i);
+      }
+    },
+  };
+  const { graphCursor } = graphs.saveGraph(snapshot, options);
+  const read = (offset, operation = survivor.signal) =>
+    graphs.readGraph("wave_trace_graph_page", { graphCursor, section: "report", offset, limit: 2 }, operation);
+  await assert.rejects(read(70, reader.signal), { name: "AbortError" });
+  const [tail, middle, first] = await Promise.all([read(70), read(31), read(0)]);
+  assert.equal(passes, 1);
+  assert.equal(tail.total, 72);
+  assert.deepEqual(tail.items, [page(70), page(71)]);
+  assert.equal(tail.nextOffset, undefined);
+  assert.deepEqual(middle.items, [page(31), page(32)]);
+  assert.equal(middle.nextOffset, 33);
+  assert.deepEqual(first.items, [page(0), page(1)]);
+  assert.deepEqual((await read(72)).items, []);
+
+  const failed = graphs.saveGraph(snapshot, {
+    ...options,
+    *report() {
+      yield page(0);
+      throw Error("Incomplete report");
+    },
+  });
+  const args = { graphCursor: failed.graphCursor, section: "report" };
+  await assert.rejects(graphs.readGraph("wave_trace_graph_page", args, survivor.signal), /Incomplete report/);
+  assert.throws(() => graphs.queryGraph("wave_trace_graph_page", args, survivor.signal), /Incomplete report/);
+});
+
+test("timing diagrams stream once across export, cancelled reads and the embedded report", async () => {
+  const graphs = createTraceGraphs();
+  const reader = new AbortController();
+  const gaps = Array.from({ length: 9000 }, (_, index) => ({
+    status: "unresolved", target: 0, anchor: 1, signal: `tb.总线[${index}]`,
+    evidence: { tick: "0", reason: "noChangeInWindow" },
+  }));
+  gaps.push({ status: "unresolved", signal: "tb.orphan", evidence: gaps[0].evidence });
+  const graph = {
+    roots: [0], edges: [], gaps,
+    nodes: ["tb.q", "tb.d"].map((signal) => ({ signal, point: { tick: "10", value: "0" } })),
+  };
+  let produced = 0;
+  const { graphCursor } = graphs.saveGraph(temporalGraphSnapshot({ ...graph, assignmentSources: [] }), {
+    format: "json", fullReport: false,
+    *mermaid() {
+      for (const diagram of combinedTemporalMermaidPages(graph)) {
+        if (++produced === 33) reader.abort();
+        yield diagram;
+      }
+    },
+    *report(pages) {
+      for (const diagram of pages()) yield diagram;
+    },
+  });
+  const exporter = graphs.diagramPages(graphCursor)[Symbol.iterator]();
+  const first = exporter.next().value;
+  assert.equal(produced, 1);
+  const read = (offset, signal = new AbortController().signal) =>
+    graphs.readGraph("wave_trace_graph_page", { graphCursor, section: "mermaid", offset, limit: 1 }, signal);
+  await assert.rejects(read(32, reader.signal), { name: "AbortError" });
+  const { total, items } = await read(32);
+  const pages = [first, ...exporter];
+  assert.equal(total, pages.length);
+  assert.deepEqual(items, [pages[32]]);
+  assert.equal((await read(0)).items[0], first);
+  assert.deepEqual([...graphs.reportParts(graphCursor)], pages);
+  assert.equal(produced, total);
+  assert.match(pages.at(-1), /tb\.orphan/);
+  for (const page of pages) {
+    assert(page.length < 50000);
+    const edges = [...page.matchAll(/  (g\d+) -\.->/g)];
+    assert(edges.length <= 500);
+    for (const id of new Set(edges.map(([, id]) => id))) assert(page.includes(`  ${id}["`));
+  }
+  assert.equal(pages.join("\n").match(/  g\d+ -\.->/g).length, 18000);
+});
+
+test("static signal reports link every writer and use to the exact assignment across pages", async (t) => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "trace-connections-"));
+  t.after(() => fs.rm(parent, { recursive: true, force: true }));
+  const graphs = createTraceGraphs();
+  const location = { uri: "file:///tb.sv", range: { start: { line: 7, character: 6 } } };
+  const graph = {
+    root: 6, status: "partial",
+    signals: Array.from({ length: 522 }, (_, i) => ({ id: i + 6, instance: "tb", name: "wire_" + i, declaration: location })),
+    assignments: Array.from({ length: 521 }, (_, i) => ({
+      id: 201 + i, kind: "nonblocking", location,
+      targets: [6], inputs: [{ signal: i + 7, kind: "data", readBits: [2], location }],
+    })),
+    gaps: [{ signal: 6, reason: "depth", unavailableBits: [3], locations: [location] }],
+    feedbackEdges: [{ assignment: 201, side: "input", signal: 7 }],
+  };
+  const graphSnapshot = graphs.saveGraph(staticGraphSnapshot(graph), {
+    staticTrace: { graph, direction: "drivers" }, mermaid: () => [], report: () => ["Drivers"],
+  });
+  const { reportFiles } = await exportSignalReport(
+    parent, ".", async () => ({ report: "Overview", upstream: { graphSnapshot } }),
+    graphs, new AbortController().signal, async () => {},
+  );
+  assert.equal(reportFiles.loadPaths, undefined);
+  const { paths } = JSON.parse(await fs.readFile(reportFiles.summary, "utf8")).upstream;
+  assert.equal(reportFiles.driverPaths, path.join(reportFiles.directory, paths.markdown));
+  assert(paths.markdownPages.length > 3);
+  const index = await fs.readFile(reportFiles.driverPaths, "utf8");
+  assert.match(index, /Trace root · \[Node 6\]\(drivers-paths-page-1\.md#node-6\)/);
+  const pages = new Map();
+  for (const file of paths.markdownPages)
+    pages.set(file, await fs.readFile(path.join(reportFiles.directory, file), "utf8"));
+  const body = [...pages.values()].join("");
+  assert.equal(body.match(/Written by \[Assignment /g).length, 521);
+  assert.equal(body.match(/Used by \[Assignment /g).length, 521);
+  assert.match(body, /Gap · `depth` · bits 3/);
+  assert.match(body, /`tb\.wire_1\[2\]` · data · feedback/);
+  let checked = 0;
+  for (const [page, text] of pages) {
+    for (const [, label, dest, anchor] of text.matchAll(/\[((?:Node|Assignment) \d+)\]\(([^#)]*)#([^)]*)\)/g)) {
+      assert.equal(anchor, label.toLowerCase().replace(" ", "-"));
+      assert(pages.get(dest || page)?.includes(`### ${label}\n`));
+      checked++;
+    }
+  }
+  assert(checked >= 521 * 4);
+});
+
+test("oversized trace Markdown keeps fences, Unicode and cross-page continuation targets intact", async (t) => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "trace-pages-"));
+  t.after(() => fs.rm(parent, { recursive: true, force: true }));
+  const storage = createTraceStorage();
+  const graphs = createTraceGraphs(storage);
+  const operation = new AbortController();
+  const intro = "## Trace continuations\n\n[Continuation 1](#continuation-1)\n\n";
+  const paths = "- [Continuation 1](#continuation-1)\n".repeat(12000);
+  const row = "- `数据🛰️` · [alu.sv L7](<../alu.sv#L7>)\n";
+  const chart = "```mermaid\nflowchart LR\nx-->y\n%% " + "a".repeat(6100) + "\n```\n\n";
+  const end = "### Continuation 1\n\n[Root query](#trace-continuations)\n";
+  const expected = intro + paths + row.repeat(15000) + chart.repeat(25) + end;
+  const options = {
+    format: "json",
+    fullReport: false,
+    mermaid: () => [],
+    *report() {
+      yield intro;
+      yield paths;
+      for (let i = 0; i < 15; i++) yield row.repeat(1000);
+      for (let i = 0; i < 25; i++) {
+        yield chart.slice(0, 9);
+        yield chart.slice(9);
+      }
+      yield end;
+    },
+  };
+  const snapshot = { kind: "static", metadata: {}, sections: {} };
+  const graphSnapshot = graphs.saveGraph(snapshot, options);
+  const collect = async () => ({ report: "Overview", upstream: { graphSnapshot } });
+  const { reportFiles } = await exportSignalReport(
+    parent, ".", collect, graphs, operation.signal, async () => {},
+  );
+  const read = (name) => fs.readFile(path.join(reportFiles.directory, name), "utf8");
+  const { markdown, markdownPages } = JSON.parse(await read("summary.json")).upstream;
+  const index = await read(markdown);
+  assert(markdownPages.length >= 4);
+  assert.equal(storage.graphs.get(graphSnapshot.graphCursor).sections.report, undefined);
+  const pages = await Promise.all(markdownPages.map(read));
+  const bodies = pages.map((page, i) => {
+    assert(index.includes(`](${markdownPages[i]})`));
+    if (i) assert(page.includes(`[Previous](${markdownPages[i - 1]})`));
+    if (i + 1 < pages.length) assert(page.includes(`[Next](${markdownPages[i + 1]})`));
+    assert((page.match(/```mermaid/g) ?? []).length <= 12);
+    assert.equal((page.match(/^```/gm) ?? []).length % 2, 0);
+    assert(Buffer.byteLength(page) <= 512 * 1024);
+    return page.slice(page.indexOf("\n\n") + 2);
+  });
+  assert(bodies[0].includes(`](${markdownPages.at(-1)}#continuation-1)`));
+  assert(bodies.at(-1).includes(`](${markdownPages[0]}#trace-continuations)`));
+  assert.equal(bodies.join("").replace(/drivers-page-\d+\.md#/g, "#"), expected + "\n");
+  const cached = graphs.saveGraph(snapshot, options);
+  await graphs.prepareExport(cached.graphCursor, operation.signal);
+  assert.equal([...graphs.reportParts(cached.graphCursor)].join(""), expected);
+  const { reportFiles: prepared } = await exportSignalReport(
+    parent, ".", async () => ({ report: "Overview", upstream: { graphSnapshot: cached } }),
+    graphs, operation.signal, async () => {},
+  );
+  for (const [index, name] of markdownPages.entries())
+    assert.equal(await fs.readFile(path.join(prepared.directory, name), "utf8"), pages[index]);
+  const page = graphs.queryGraph("wave_trace_graph_page",
+    { graphCursor: graphSnapshot.graphCursor, section: "report", limit: 128 }, operation.signal);
+  assert.equal(page.items.join(""), expected);
+  for (const item of page.items) {
+    assert([...item].length <= 32768);
+    assert.doesNotMatch(item, /[\ud800-\udfff]/u);
+  }
+  assert(!(await fs.readdir(reportFiles.directory)).some((name) => name.endsWith(".pending")));
+  const cancelled = graphs.saveGraph(snapshot, {
+    ...options,
+    *report() {
+      yield row.repeat(25000);
+      operation.abort();
+      yield end;
+    },
+  });
+  await assert.rejects(exportSignalReport(
+    parent, ".", async () => ({ report: "Cancelled", upstream: { graphSnapshot: cancelled } }),
+    graphs, operation.signal, async () => {},
+  ), { name: "AbortError" });
+  assert.deepEqual((await fs.readdir(parent)).sort(),
+    [path.basename(reportFiles.directory), path.basename(prepared.directory)].sort());
+});
+
+test("source identity handles VIDE, Node and VS Code file URIs without mixing distinct declarations", () => {
+  const vide = "file:///z:/tb%20files/alu+top.sv";
+  const node = "file:///Z:/tb%20files/alu+top.sv";
+  const editor = "file:///z%3A/tb%20files/alu%2Btop.sv";
+  assert.ok(sameTraceSource(vide, node));
+  assert.equal(traceUriKey(vide), traceUriKey(editor));
+  for (const other of [
+    "file:///d:/tb%20files/alu+top.sv",
+    "file:///z:/tb%20files/ALU+top.sv",
+    "file:///z:/tb%20files%2Falu+top.sv",
+    "file:///z:/tb%2520files/alu+top.sv",
+    "file://server/z:/tb%20files/alu+top.sv",
+    "untitled:///z:/tb%20files/alu+top.sv",
+  ]) assert.equal(sameTraceSource(vide, other), false, other);
+  assert.equal(sameTraceSource("file:///rtl/A.sv", "file:///rtl/a.sv"), false);
+  assert.equal(sameTraceSource("file:///rtl/%.sv", "file:///rtl/%25.sv"), false);
+});
+
 test("a bounded instance trace preserves a nearby port before a deeper local branch", async () => {
-  const location = { uri: "file:///trace.sv", range: { start: { line: 0, character: 0 } } };
+  const location = { uri: "file:///z:/trace.sv", range: { start: { line: 0, character: 0 } } };
   const graph = (names, assignments = []) => ({
     schemaVersion: 1,
     revision: "bounded-port",
@@ -1209,7 +2245,7 @@ test("a bounded instance trace preserves a nearby port before a deeper local bra
     hasUnresolvedOperands: false,
   });
   const link = {
-    file: location.uri,
+    file: "file:///Z:/trace.sv",
     line: 1,
     from: { instance: "tb", signal: "stimulus" },
     to: { instance: "tb.dut", signal: "port" },
@@ -1217,7 +2253,7 @@ test("a bounded instance trace preserves a nearby port before a deeper local bra
   const design = {
     kind: "kdb",
     resolve: async (name) => ({
-      file: location.uri,
+      file: "file:///z%3A/trace.sv",
       line: 1,
       instance: name.slice(0, name.lastIndexOf(".")),
     }),
@@ -1238,9 +2274,496 @@ test("a bounded instance trace preserves a nearby port before a deeper local bra
   assert.equal(trace.signals.find(({ id }) => id === frontier.signal).name, "local");
 });
 
+test("time boundaries follow joined continuations, retain gaps and skip disconnected samples", () => {
+  const graph = {
+    roots: [0],
+    nodes: ["out", "enable", "peer", "in", "unrelated"].map((signal, i) => ({
+      signal,
+      point: { tick: String(10 - i), value: i === 3 ? "X" : "0", initialSample: i === 3 },
+    })),
+    edges: [{ source: 1, target: 0 }, { source: 0, target: 1 }, { source: 3, target: 2 }],
+    gaps: [
+      { status: "joined", source: 2, target: 1, anchor: 1 },
+      { status: "pending", anchor: 1, evidence: { reason: "depth" } },
+      { status: "unresolved", target: 4, evidence: { reason: "waveformMissing" } },
+    ],
+  };
+  const endpoints = temporalEndpoints(graph);
+  assert.deepEqual(endpoints.map(({ nodeId, hops, terminal, gaps }) => [nodeId, hops, terminal, gaps]),
+    [[1, 1, false, ["depth"]], [3, 3, true, []]]);
+  assert.equal(endpoints[1].observation, "initial");
+  assert.equal(endpoints[1].value, "X");
+  const paths = temporalEvidencePaths(graph, endpoints.map(node => node.nodeId));
+  assert.deepEqual(paths.map(path => path.steps.map(({ source, target }) => [source, target])),
+    [[[1, 0]], [[3, 2], [2, 1], [1, 0]]]);
+  assert.equal(paths[1].steps[1].role, "continuation");
+  assert.throws(() => temporalEndpoints(graph, AbortSignal.abort()), /abort/i);
+  assert.throws(() => temporalEvidencePaths(graph, [3], AbortSignal.abort()), /abort/i);
+});
+
+test("observed upstream changes precede case constants in the paged evidence", () => {
+  const signals = ["out", "OP_A", "OP_B", "decode", "instruction", "reset_n"];
+  const graph = {
+    roots: [0],
+    nodes: signals.map((signal, i) => ({
+      signal,
+      point: {
+        tick: "7", value: "1", sampleOnly: [1, 2, 5].includes(i),
+        packageParameter: i === 1, enumConstant: i === 2,
+      },
+    })),
+    edges: [1, 2, 3, 5].map(source => ({ source, target: 0 })).concat({ source: 4, target: 3 }),
+    gaps: [],
+  };
+  const endpoints = temporalEndpoints(graph);
+  assert.deepEqual(endpoints.map(e => e.signal), ["instruction", "reset_n", "OP_A", "OP_B"]);
+  assert.equal(endpoints[0].hops, 2);
+  assert.equal(endpoints[2].packageParameter, true);
+  assert.equal(endpoints[3].enumConstant, true);
+});
+
+test("a wide control branch leaves room for the ordered input and its matching image word", () => {
+  const controls = Array.from({ length: 20 }, (_, i) => i + 3);
+  const cause = { sourceOrdinal: 1736, targetOrdinal: 1737 };
+  const graph = {
+    roots: [0], gaps: [],
+    nodes: Array.from({ length: 28 }, (_, i) => ({
+      signal: `tb.s${i}`,
+      point: {
+        tick: i < 3 || i === 23 ? "445000" : "0",
+        value: "1",
+        memorySources: i >= 25 ? [{ word: { comparison: i === 25 ? "different" : "match" } }] : undefined,
+      },
+    })),
+    edges: [
+      { source: 1, target: 0, role: "condition" },
+      { source: 2, target: 0, continuousCause: cause },
+      ...controls.map(source => ({ source, target: 1 })),
+      { source: 23, target: 2 }, { source: 24, target: 2 },
+      { source: 25, target: 24 }, { source: 26, target: 24 },
+      { source: 26, target: 27 }, // Outside the root's upstream cone.
+    ],
+  };
+  const endpoints = temporalEndpoints(graph);
+  assert.deepEqual(endpoints.map(e => e.nodeId), [26, ...controls, 23, 25]);
+  const paths = temporalEvidencePaths(graph, endpoints.slice(0, 16).map(e => e.nodeId));
+  assert.deepEqual(paths[0].steps.map(e => e.source), [26, 24, 2]);
+  assert.deepEqual(paths[0].steps.at(-1).continuousCause, cause);
+  assert.equal(paths[1].steps.at(-1).role, "condition");
+  assert.equal(paths[1].steps.at(-1).continuousCause, undefined);
+  graph.nodes[26].point.memorySources[0].word.comparison = "different";
+  assert.equal(temporalEndpoints(graph)[0].nodeId, 23);
+});
+
+test("a bounded evidence path identifies omitted hops to the nearest root", () => {
+  const graph = {
+    roots: [0, 4],
+    edges: Array.from({ length: 50 }, (_, target) => ({ source: target + 1, target, kind: "data" })),
+    gaps: [],
+  };
+  const [path] = temporalEvidencePaths(graph, [50]);
+  assert.equal(path.root, 4);
+  assert.equal(path.hops, 46);
+  assert.equal(path.steps.length, 32);
+  assert.equal(path.omitted, 14);
+  assert.equal(path.steps.at(-1).target, 18);
+});
+
+test("time node pages and offline links retain alternate inputs, feedback and gaps", async (t) => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "trace-branches-"));
+  t.after(() => fs.rm(parent, { recursive: true, force: true }));
+  const graphs = createTraceGraphs();
+  const graph = {
+    roots: [0],
+    nodes: ["out", "enable", "data", "shared"].map((signal, id) => ({
+      signal, point: { tick: String(10 - id), value: String(id % 2), valueChangeOrdinal: 21 - id },
+    })),
+    edges: [
+      { source: 1, target: 0, kind: "control" },
+      { source: 2, target: 0, kind: "data" },
+      { source: 3, target: 1, kind: "data" },
+      { source: 3, target: 2, kind: "data" },
+      { source: 3, target: 2, kind: "control" },
+      { source: 0, target: 1, kind: "control" },
+    ].map((edge, assignment) => ({ ...edge, assignment, segment: 0, confidence: "possible" })),
+    gaps: [
+      {
+        status: "joined", segment: 0, gap: 16, source: 3, target: 2, anchor: 1,
+        evidence: { reason: "nodeBudget", use: { kind: "control", assignment: 4, evidence: {
+          kind: "control", confidence: "possible", controlSampleEvidence: "recordedBranchEntry",
+          branchEntry: { line: 16, column: 4, tick: "8" }, recordedCommitOrdinal: 41,
+        } } },
+      },
+      { status: "pending", target: 2, anchor: 2, signal: "tb.next", segment: 0,
+        evidence: { reason: "staticBudget", tick: "8" } },
+      { status: "unresolved", target: 2, signal: "tb.unobserved", segment: 0, evidence: {
+        reason: "unmapped", tick: "7", use: { target: 2, kind: "data", assignment: 0 },
+        staticDrivers: { assignments: [1, 2], total: 3, partial: true },
+      } },
+    ],
+    feedbackEdges: [{ source: 0, target: 1, edge: 5 }],
+    assignmentSources: [Object.fromEntries(Array.from({ length: 6 }, (_, id) => [
+      id, { kind: "blocking", location: { uri: "file:///branch.sv", range: { start: { line: 20 + id } } } },
+    ]))],
+  };
+  const graphSnapshot = graphs.saveGraph(temporalGraphSnapshot(graph), {
+    temporal: graph, mermaid: () => [], report: () => ["Timing"],
+  });
+  const signal = new AbortController().signal;
+  const read = (section, nodeId, options = {}) => graphs.readGraph("wave_trace_graph_page",
+    { graphCursor: graphSnapshot.graphCursor, section, nodeId, ...options }, signal);
+  const first = await read("inputs", 2, { limit: 2 });
+  assert.equal(first.total, 3);
+  assert.equal(first.nextOffset, 2);
+  assert.deepEqual(first.items.map(item => item.record), [
+    { section: "edges", offset: 3 }, { section: "edges", offset: 4 },
+  ]);
+  assert.deepEqual(first.items.map(item => item.role), ["data", "control"]);
+  assert.equal(first.items[0].sourceValue, "1");
+  assert.equal(first.items[0].targetValue, "0");
+  assert.equal(first.items[0].sourceCallbackOrdinal, 18);
+  assert.equal(first.items[0].targetCallbackOrdinal, 19);
+  const [continued] = (await read("inputs", 2, { offset: first.nextOffset })).items;
+  assert.deepEqual(continued.record, { section: "gaps", offset: 0 });
+  assert.equal(continued.sites[0].line, 25);
+  assert.equal(continued.branchEntry.tick, "8");
+  assert.equal(continued.recordedCommitOrdinal, 41);
+  const consumers = (await read("consumers", 3)).items;
+  assert.equal(consumers.length, 5);
+  assert.deepEqual(consumers.find(item => item.target === 2 && item.continuation), continued);
+  const anchor = consumers.find(item => item.continuation?.anchor);
+  assert.equal(anchor.target, 1);
+  assert.equal(anchor.assignment, undefined);
+  assert.equal(anchor.recordedCommitOrdinal, undefined);
+  assert.equal((await read("inputs", 1)).items.find(item => item.source === 0).feedback, true);
+  assert.deepEqual((await read("gaps", 2)).items, graph.gaps);
+  assert.deepEqual((await read("gaps", 1)).items, [graph.gaps[0]]);
+  const [history] = (await read("gaps", 1)).references;
+  assert.equal(history.historyAnchor, true);
+  assert.equal(history.sites, undefined);
+  const [missing] = (await read("gaps", 2, { offset: 2, limit: 1 })).references;
+  assert.deepEqual(missing.record, { section: "gaps", offset: 2 });
+  assert.equal(missing.sites[0].line, 21);
+  assert.deepEqual(missing.staticSites.map(site => site.line), [22, 23]);
+  assert.equal((await read("consumers", 0)).total, 1);
+  assert.equal((await read("inputs", 3)).total, 0);
+  await assert.rejects(read("inputs"), /nodeId/);
+  await assert.rejects(read("consumers", 4), /nodeId/);
+  await assert.rejects(read("edges", 0), /nodeId/);
+  const { reportFiles } = await exportSignalReport(
+    parent, ".", async () => ({ report: "Index", timing: { graphSnapshot } }),
+    graphs, signal, async () => {},
+  );
+  const markdown = await fs.readFile(reportFiles.paths, "utf8");
+  assert.match(markdown, /Other inputs to \[Node 2\]/);
+  assert.match(markdown, /shared @7.*data candidate.*L24/);
+  assert.match(markdown, /shared @7.*control candidate.*L25/);
+  assert.match(markdown, /shared @7.*branch entry at L16:4, tick 8.*commit #41/);
+  assert.match(markdown, /out @10.*feedback.*L26/);
+  assert.match(markdown, /shared @7.*history anchor/);
+  assert.match(markdown, /Gap 1 · `tb.next @8` · pending.*Static traversal budget reached/);
+  assert.match(markdown, /Gap 2 · `tb.unobserved @7` · unresolved · data.*L21.*Static RTL drivers.*L22.*L23.*1 more.*Partial static scope/);
+  assert.equal((markdown.match(/^### Node /gm) ?? []).length, 4);
+});
+
+test("a long timing path pages through every hop and preserves assignment sites across joins", async () => {
+  const graphs = createTraceGraphs();
+  const uri = "file:///workspace/rtl/pipeline.sv";
+  const graph = {
+    roots: [0],
+    nodes: Array.from({ length: 71 }, (_, id) => ({
+      signal: `tb.stage${id}`,
+      point: { tick: String(100 - id), value: "1" },
+    })),
+    edges: Array.from({ length: 69 }, (_, target) => ({
+      source: target + 1, target, kind: "data", segment: 0, assignment: 0,
+    })),
+    gaps: [{
+      status: "joined", segment: 0, gap: 3, source: 70, target: 69, signal: "tb.stage70",
+      evidence: { reason: "beforeWindow", use: { kind: "data", assignment: 0 } },
+    }],
+    assignmentSources: [{
+      0: { kind: "continuous", location: { uri, range: { start: { line: 4 } } } },
+    }],
+  };
+  const { graphCursor } = graphs.saveGraph(temporalGraphSnapshot(graph), {
+    temporal: graph, mermaid: () => [], report: () => [],
+  });
+  const read = (args, signal = new AbortController().signal) => graphs.readGraph(
+    "wave_trace_graph_page", { graphCursor, section: "evidencePaths", offset: 0, limit: 1, ...args }, signal,
+  );
+  const boundary = await read({ section: "endpoints" });
+  assert.equal(boundary.total, 1);
+  assert.equal(boundary.items[0].nodeId, 70);
+  const steps = [];
+  for (const stepOffset of [0, 32, 64]) {
+    const { items: [part], total } = await read({ stepOffset });
+    assert.equal(total, 1);
+    assert.equal(part.nodeId, 70);
+    assert.equal(part.root, 0);
+    assert.equal(part.hops, 70);
+    assert.equal(part.stepOffset ?? 0, steps.length);
+    steps.push(...part.steps);
+    assert.equal(part.omitted, 70 - steps.length);
+    assert.equal(part.nextStepOffset, part.omitted ? steps.length : undefined);
+  }
+  assert.equal(steps.length, 70);
+  assert.deepEqual(steps[0].continuation, { gap: 3, reason: "beforeWindow", role: "data" });
+  for (const [index, step] of steps.entries()) {
+    assert.equal(step.source, 70 - index);
+    assert.equal(step.target, 69 - index);
+    assert.equal(step.sourceSignal, graph.nodes[step.source].signal);
+    assert.equal(step.targetTick, graph.nodes[step.target].point.tick);
+    assert.deepEqual(step.sites, [{ assignment: 0, kind: "continuous", uri, line: 5 }]);
+  }
+  assert.deepEqual((await read({ stepOffset: 100 })).items[0].steps, []);
+  await assert.rejects(read({ stepOffset: -1 }), /Invalid path step offset/);
+  await assert.rejects(read({ stepOffset: 1.5 }), /Invalid path step offset/);
+  await assert.rejects(read({ section: "nodes", stepOffset: 0 }), /only to the evidencePaths/);
+  await assert.rejects(read({ offset: 2 }), /Invalid graph page bounds/);
+  await assert.rejects(read({ limit: 0 }), /Invalid graph page bounds/);
+  await assert.rejects(read({ stepOffset: 32 }, AbortSignal.abort()), { name: "AbortError" });
+  assert.deepEqual((await read({ stepOffset: 32 })).items[0].steps, steps.slice(32, 64));
+
+  const [anchor] = temporalEvidencePaths({
+    ...graph, gaps: [{ ...graph.gaps[0], anchor: 68 }],
+  }, [70]);
+  assert.equal(anchor.steps[0].target, 68);
+  assert.equal(anchor.steps[0].assignment, undefined);
+  assert.equal(anchor.steps[0].sites, undefined);
+});
+
+test("an offline path index links both directions across pages without duplicating shared hops", async (t) => {
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), "trace-paths-"));
+  t.after(() => fs.rm(parent, { recursive: true, force: true }));
+  const graphs = createTraceGraphs();
+  const graph = {
+    roots: [0],
+    nodes: Array.from({ length: 602 }, (_, id) => ({
+      signal: `tb.s${id}`, point: { tick: String(610 - id), value: "0" },
+    })),
+    edges: Array.from({ length: 600 }, (_, target) => ({
+      source: target + 1, target: Math.min(target, 300), kind: "data", segment: 0, assignment: 0,
+    })),
+    gaps: [{ status: "unresolved", target: 600, signal: "tb.input", evidence: { tick: "10", reason: "noChangeInWindow" } }],
+    assignmentSources: [{
+      0: { kind: "continuous", location: { uri: "file:///pipeline.sv", range: { start: { line: 9 } } } },
+    }],
+  };
+  const graphSnapshot = graphs.saveGraph(temporalGraphSnapshot(graph), {
+    temporal: graph, mermaid: () => [], report: () => ["Timing"],
+  });
+  const { reportFiles } = await exportSignalReport(
+    parent, ".", async () => ({ report: "Index", timing: { graphSnapshot } }),
+    graphs, new AbortController().signal, async () => {},
+  );
+  const read = name => fs.readFile(path.join(reportFiles.directory, name), "utf8");
+  const { paths } = JSON.parse(await read("summary.json")).timing;
+  assert.equal(reportFiles.paths, path.join(reportFiles.directory, paths.markdown));
+  const index = await read(paths.markdown);
+  assert.ok(paths.markdownPages.length >= 3);
+  assert.ok(index.includes(`[Node 0](${paths.markdownPages[0]}#node-0)`));
+  assert.match(index, /Upstream endpoints · 300/);
+  const anchors = new Map();
+  const links = [];
+  for (const file of paths.markdownPages) {
+    assert.ok(index.includes(`](${file})`));
+    const page = await read(file);
+    assert.ok(Buffer.byteLength(page) < 512 * 1024);
+    for (const block of page.split(/^### Node /m).slice(1)) {
+      const id = block.split("\n", 1)[0];
+      assert.ok(!anchors.has(id));
+      anchors.set(id, file);
+      assert.ok(block.includes(`tb.s${id} @`));
+      if (id === "0") assert.match(block, /Inputs · \[Node 1\]\(#node-1\) `s1 @609`/);
+      if (id !== "0") assert.match(block, /pipeline\.sv(?:#L10|` L10)/);
+      if (id === "600") assert.match(block, /301 hops to root · endpoint offset 299 · gaps `noChangeInWindow`/);
+    }
+    for (const [, id, target, ref] of page.matchAll(/\[Node (\d+)\]\(([^)]*)#node-(\d+)\)/g)) {
+      assert.equal(id, ref);
+      links.push({ id, target: target || file });
+    }
+  }
+  assert.equal(anchors.size, 601);
+  assert.equal(anchors.has("601"), false);
+  assert.equal(links.length, 1200 + Math.ceil(300 / 16) - 1);
+  for (const { id, target } of links) assert.equal(target, anchors.get(id));
+});
+
+test("a shared callback retains parallel assignment sites with a bounded overview", () => {
+  const others = Array.from({ length: 12 }, (_, index) => index + 1);
+  const graph = {
+    roots: [0], gaps: [],
+    edges: [{ source: 1, target: 0, segment: 0, assignment: 0, alsoAssignments: others, kind: "data" }],
+  };
+  const [{ steps: [step] }] = temporalEvidencePaths(graph, [1]);
+  assert.deepEqual(step.alsoAssignments, others.slice(0, 7));
+  assert.equal(step.omittedAssignments, 5);
+  assert.equal(graph.edges[0].alsoAssignments.length, 12);
+});
+
 const fixture = process.env.WAVE_TEST_RTL_TRACE;
 const portSliceFixture = process.env.WAVE_TEST_PORT_SLICE;
 const generateFixture = process.env.WAVE_TEST_GENERATE;
+
+test("VCS instance values are local to a matching waveform, build and parameter declaration", async t => {
+  const { vcsBuildIdentity, vcsParameterDigest } = require("../dist/vcs-build-identity");
+  const { readTraceBuildManifest } = require("../dist/rtl-build-verification");
+  const { waveformHash } = require("../dist/rtl-execution");
+  const { bindVcsParameters } = require("../dist/vcs-parameter-bindings");
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trace-instance-values-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const waveform = path.join(directory, "trace.fsdb");
+  const source = path.join(directory, "pipeline.sv");
+  const executable = path.join(directory, "simv");
+  const database = executable + ".daidir";
+  const library = path.join(database, "dut.so");
+  const filename = waveform + ".wave-build.json";
+  await fs.mkdir(database);
+  await fs.writeFile(library, "elaborated");
+  await fs.writeFile(executable, "simulator");
+  await fs.writeFile(waveform, "recorded");
+  await fs.writeFile(source, "module pipeline #(parameter N=0)(); endmodule\n");
+  const { programHash, buildLibraries } = await vcsBuildIdentity(executable);
+  const waveformSha256 = await waveformHash(waveform);
+  const fullname = "top.pipe.N";
+  const parameter = [fullname, source, 1, "01", false];
+  function manifestFor(entries, variables, libraries = buildLibraries) {
+    const snapshot = { entries, variables, buildLibraries: libraries };
+    return {
+      ...base,
+      runtime: {
+        workingDirectory: directory,
+        vcsParameters: { ...snapshot, sha256: vcsParameterDigest(programHash, waveformSha256, snapshot) },
+      },
+    };
+  }
+  const base = {
+    schemaVersion: 1, format: "wave-workbench-build", waveformSha256, harnessSha256: programHash,
+    roots: [source], include_dirs: [], defines: [], top_modules: ["top"],
+    files: [{ path: source, sha256: await waveformHash(source) }], files_complete: true,
+    vcs_trace_library: { path: library, sha256: await waveformHash(library) },
+  };
+  async function read(data) {
+    await fs.writeFile(filename, JSON.stringify(data));
+    return readTraceBuildManifest(filename);
+  }
+  const kdbValue = { bits: "00", signed: false };
+  const declaration = { kind: "npiParameter", fullname, file: source, line: 1, parameterValue: kdbValue };
+  const design = { path: database, kind: "kdb", resolve: async () => declaration };
+  const bind = (manifest, dirty = [], session = design) =>
+    bindVcsParameters(session, manifest, waveform, file => file, new Set(dirty));
+  const recorded = manifestFor([parameter]);
+  const manifest = await read(recorded);
+  const overlay = await bind(manifest);
+  assert.deepEqual((await overlay.resolve(fullname)).parameterValue,
+    { bits: "01", signed: false, source: "vcs-vpi", kdbValue });
+  assert.equal((await design.resolve(fullname)).parameterValue, kdbValue);
+  assert.equal(await bind(await read(base)), design);
+  assert.equal(await (await bind(manifest, [source])).resolve(fullname), declaration);
+  assert.equal(await overlay.resolve("top.other.N"), declaration);
+  for (const change of [{ line: 2 }, { file: executable }, { kind: "npiNet" }]) {
+    const other = { ...declaration, ...change };
+    const session = await bind(manifest, [], { ...design, resolve: async () => other });
+    assert.equal(await session.resolve(fullname), other);
+  }
+  const ready = ["top.pipe.ready", source, 1, 2, [0, 1], 0, "reg"];
+  const generated = ["top.pipe.lanes[0].enable", source, 1, 1, null, 1, "reg"];
+  const measured = manifestFor([parameter], [ready, generated]);
+  const withVariables = await read(measured);
+  const existing = {
+    fullname: ready[0], kind: "npiReg", file: source, line: 1, packedRange: [0, 0],
+  };
+  const owner = { kind: "npiModule", fullname: "top.pipe", definitionFile: source };
+  const incomplete = {
+    ...design,
+    async resolve(name) {
+      if (name === "top.pipe") return owner;
+      if (name === ready[0]) return existing;
+      if (name.startsWith("top.pipe.lanes[0]")) throw Error("KDB scope not found: " + name);
+    },
+    children: async () => [],
+    parent: async () => "",
+    async portLinks(scope) {
+      if (scope === "top.sink") return [];
+      throw Error("KDB scope not found: " + scope);
+    },
+  };
+  const bound = await bind(withVariables, [], incomplete);
+  const corrected = await bound.resolve(ready[0]);
+  assert.deepEqual(corrected.packedRange, [0, 1]);
+  assert.deepEqual(corrected.vcsVariable.kdbRange, [0, 0]);
+  assert.deepEqual(existing.packedRange, [0, 0]);
+  assert.deepEqual(await bound.children("top.pipe"), []);
+  const [scope] = await bound.children("top.pipe", true);
+  assert.equal(scope.fullname, "top.pipe.lanes[0]");
+  assert.equal(scope.vcsScopeWitness, generated[0]);
+  assert.equal(await bound.parent(scope.fullname), owner.fullname);
+  assert.equal(await bound.parent(generated[0]), scope.fullname);
+  assert.equal((await bound.resolve(generated[0])).kind, "npiReg");
+  assert.equal(await bound.resolve("top.pipe.lanes[1]"), undefined);
+  await assert.rejects(bound.portLinks(scope.fullname, "enable"), /KDB scope not found/);
+  const internal = ["top.pipe.lanes[0].flag", source, 1, 1, null, 1, "reg", []];
+  const direct = [...generated, [["top.sink.in", "input", source, 1]]];
+  const withPorts = await read(manifestFor([parameter], [internal, direct]));
+  const verified = await bind(withPorts, [], incomplete);
+  assert.deepEqual(await verified.portLinks(scope.fullname, "flag"), []);
+  const connection = {
+    from: { instance: scope.fullname, signal: "enable" },
+    to: { instance: "top.sink", signal: "in" }, file: source, line: 1,
+  };
+  assert.deepEqual(await verified.portLinks(scope.fullname, "enable"), [connection]);
+  assert.deepEqual(await verified.portLinks("top.sink", "in"), [connection]);
+  const changed = await bind(withPorts, [source], incomplete);
+  await assert.rejects(changed.portLinks(scope.fullname, "flag"), /KDB scope not found/);
+  assert.deepEqual(await changed.portLinks("top.sink", "in"), []);
+  const truncated = await bind(withPorts, [], {
+    ...incomplete, portLinks: async () => { throw Error("KDB port scan exceeded its relation budget."); },
+  });
+  await assert.rejects(truncated.portLinks(scope.fullname, "flag"), /budget/);
+  const alteredPort = structuredClone(withPorts);
+  alteredPort.runtime.vcsParameters.variables[1][7][0][1] = "output";
+  await assert.rejects(read(alteredPort));
+  const dirty = await bind(withVariables, [source], incomplete);
+  assert.equal(await dirty.resolve(ready[0]), existing);
+  assert.equal(await dirty.parent(scope.fullname), "");
+  assert.deepEqual(await dirty.children("top.pipe", true), []);
+  owner.definitionFile = executable;
+  assert.equal(await bound.resolve(generated[0]), undefined);
+  assert.deepEqual(await bound.children("top.pipe", true), []);
+  const alteredRange = structuredClone(measured);
+  alteredRange.runtime.vcsParameters.variables[0][4] = [1, 0];
+  const invalidWidth = [...ready];
+  invalidWidth[3] = 4;
+  const probe = path.join(directory, "probe.so");
+  await fs.writeFile(probe, "monitor");
+  const separate = await read({ ...measured, vcs_trace_library: { path: probe, sha256: await waveformHash(probe) } });
+  assert.ok(await bind(separate));
+  await fs.appendFile(probe, "changed");
+  assert.equal(await bind(separate), undefined);
+  const altered = structuredClone(recorded);
+  altered.runtime.vcsParameters.entries[0][3] = "10";
+  for (const invalid of [
+    alteredRange, manifestFor([parameter], [invalidWidth]),
+    manifestFor([parameter], [ready, ready]),
+    manifestFor([parameter], [], [buildLibraries[0], buildLibraries[0]]),
+    ...["../bad.so", "/tmp/bad.so", "dir\\..\\bad.so", "file.txt"].map(file =>
+      manifestFor([parameter], [], [[file, programHash]])),
+    altered, manifestFor([parameter, parameter]), manifestFor([[fullname, source, 1, "1?", false]]),
+    { ...recorded, waveformSha256: programHash }, { ...recorded, files_complete: false },
+    { ...recorded, vcs_trace_library: undefined },
+  ]) await assert.rejects(read(invalid), /Unsupported trace build manifest/);
+  await fs.appendFile(source, "// modified\n");
+  assert.equal(await (await bind(manifest)).resolve(fullname), declaration);
+  for (const file of [waveform, library, executable]) {
+    const original = await fs.readFile(file);
+    await fs.appendFile(file, "updated");
+    assert.equal(await bind(manifest), undefined);
+    await fs.writeFile(file, original);
+  }
+  await fs.unlink(executable);
+  assert.equal(await bind(manifest), undefined);
+});
 
 test("KDB selects the elaborated generate branch and specializes an array index slice", async () => {
   const file = "/fifo.sv";
@@ -1273,6 +2796,7 @@ test("KDB selects the elaborated generate branch and specializes an array index 
   const design = {
     kind: "kdb",
     async portLinks() { return []; },
+    async parent(scope) { return scope === "dut.many" ? "dut" : ""; },
     async resolve(fullname) {
       if (fullname === "dut.many") return { fullname, kind: "npiGenScope", file, line: 6 };
       if (fullname === "dut.Top") return {
@@ -1297,6 +2821,45 @@ test("KDB selects the elaborated generate branch and specializes an array index 
     bits: "1", signed: false,
   });
   assert.equal(result.signals.find(({ name }) => name === "Other").instanceParameterValue, undefined);
+  assert(!result.frontier.some(({ reason }) => reason === "unresolvedGenerateBranch"));
+});
+
+test("a KDB trace started inside a generate scope resolves nested branches from the module", async () => {
+  const file = "/arbiter.sv";
+  const uri = pathToFileURL(file).href;
+  const location = { uri, range: { start: { line: 5, character: 1 } } };
+  const outer = { uri, name: "tree", line: 4, byteColumn: 1 };
+  const locked = { uri, name: "locked", line: 6, byteColumn: 1 };
+  const unlocked = { uri, name: "unlocked", line: 9, byteColumn: 1 };
+  const trace = {
+    schemaVersion: 1, revision: "1", scope: "file", root: 0, diagnostics: [], frontier: [],
+    signals: ["request", "saved", "incoming"].map((name, id) => ({ id, name, declaration: location })),
+    assignments: [locked, unlocked].map((selected, index) => ({
+      kind: "continuous", location, targets: [0], hasUnresolvedOperands: false,
+      inputs: [{ kind: "data", signal: 1 + index, location }],
+      generateBranches: [
+        { selected: outer, alternatives: [] },
+        { selected, alternatives: [index ? locked : unlocked] },
+      ],
+    })),
+  };
+  const design = {
+    kind: "kdb",
+    async portLinks() { return []; },
+    async parent(scope) { return scope === "dut.tree" ? "dut" : ""; },
+    async resolve(fullname) {
+      if (fullname === "dut") return { kind: "npiModule", fullname };
+      if (fullname === "dut.tree" || fullname === "dut.tree.unlocked")
+        return { kind: "npiGenScope", instance: "dut", fullname, file, line: fullname === "dut.tree" ? 5 : 10 };
+    },
+  };
+  const result = await expandInstanceTrace(
+    trace, "dut.tree", design, "drivers", {}, source => pathToFileURL(source).href, async () => undefined,
+  );
+  assert.deepEqual(result.signals.map(s => s.name), ["request", "incoming"]);
+  assert.equal(result.assignments.length, 1);
+  assert.equal(result.assignments[0].instance, "dut.tree.unlocked");
+  assert.equal(result.signals[0].instance, "dut.tree");
   assert(!result.frontier.some(({ reason }) => reason === "unresolvedGenerateBranch"));
 });
 
@@ -1465,7 +3028,13 @@ test("an absent generate scope requires proof that no branch matched", async () 
     kind: "verilator",
     async resolve(fullname) {
       if (fullname === "dut") return { kind: "npiModule" };
+      if (fullname === scope.fullname) return { kind: "npiGenScope" };
+      if (fullname === "dut.COUNT" || fullname === "dut.UNKNOWN") {
+        return { kind: "npiParameter", instance: "dut", file, line: 2,
+          parameterValue: { bits: fullname === "dut.COUNT" ? "00" : "0x", signed: false } };
+      }
     },
+    async parent(fullname) { return fullname === scope.fullname ? "dut" : undefined; },
     async portLinks() { return []; },
     generateScopes(parent) { return parent === "dut" ? [scope] : []; },
   };
@@ -1491,10 +3060,24 @@ test("an absent generate scope requires proof that no branch matched", async () 
   const caseMatch = (labels) => ({
     caseWithoutDefault: { selector: lane, labels },
   });
+  const parameter = (name, declaration = location) => ({
+    loneIfCondition: { op: "signal", args: 0 },
+    conditionParameters: [{ name, declaration }],
+  });
   const branch = trace.assignments[0].generateBranches[1];
   for (const [description, evidence, inactive] of [
     ["false if", ifCondition("greaterEqual"), true],
     ["true if", ifCondition("less"), false],
+    ["false parameter in the enclosing module", parameter("COUNT"), true],
+    ["same name at a different declaration", parameter("COUNT", { ...location, uri: "file:///other.sv" }), false],
+    ["unknown parameter bits", parameter("UNKNOWN"), false],
+    ["disabled else-if with an unavailable packed operand", {
+      selectedIfCondition: { op: "binary", args: ["and", { op: "select", args: [1, 0, 0] }, { op: "signal", args: 0 }] },
+      conditionParameters: [{ name: "COUNT", declaration: location }, { name: "UNKNOWN", declaration: location }],
+    }, true],
+    ["parameter without a proven range", {
+      ...parameter("COUNT"), loneIfCondition: { op: "select", args: [0, 0, 0] },
+    }, false],
     ["no evidence", {}, false],
     ["no matching case label", caseMatch([literal(0), literal(1)]), true],
     ["later case label matches", caseMatch([literal(0), literal(-1)]), false],
@@ -1511,6 +3094,32 @@ test("an absent generate scope requires proof that no branch matched", async () 
     }, "dut", design, "drivers", {}, (source) => pathToFileURL(source).href, async () => undefined);
     assert.equal(result.assignments.length, inactive ? 0 : 1, description);
     assert.equal(result.frontier.some(({ reason }) => reason === "unresolvedGenerateBranch"), !inactive, description);
+  }
+  const [assignment] = trace.assignments;
+  const [loop] = assignment.generateBranches;
+  for (const [name, source, initial, empty] of [
+    ["COUNT", "vcs-vpi", 0, true],
+    ["COUNT", "vcs-vpi", 1, true],
+    ["COUNT", undefined, 0, false],
+    ["UNKNOWN", "vcs-vpi", 0, false],
+    ["COUNT", "vcs-vpi", 0x80000000, false],
+  ]) {
+    const kdb = { ...design, kind: "kdb", generateScopes: () => [],
+      async resolve(fullname) {
+        const record = await design.resolve(fullname);
+        if (record?.parameterValue) record.parameterValue.source = source;
+        return record;
+      },
+    };
+    const condition = { op: "binary", args: ["less", lane, { op: "signal", args: 0 }] };
+    const result = await expandInstanceTrace({
+      ...trace,
+      assignments: [{ ...assignment, generateBranches: [{
+        ...loop, loopTest: { initial, condition }, conditionParameters: [{ name, declaration: location }],
+      }] }],
+    }, "dut", kdb, "drivers", {}, source => pathToFileURL(source).href, async () => undefined);
+    assert.equal(result.assignments.length, empty ? 0 : 1, `${name} at ${initial} from ${source}`);
+    assert.equal(result.frontier.some(({ reason }) => reason === "unresolvedGenerateBranch"), !empty);
   }
 });
 
@@ -1576,6 +3185,34 @@ test("closing an isolated trace project invalidates its in-flight response", asy
     traceRtlPosition("drivers", uri, { line: 0, character: 0 }, {}, undefined, project),
     /trace project was closed/,
   );
+});
+
+test("VIDE compilation inventory reuse is scoped to a single project and revision", async () => {
+  const { createStaticAnalysis } = require("../dist/wave-analysis-static");
+  const { traceRtlPosition } = createStaticAnalysis({});
+  const compilation = { files: ["file:///top.sv"] };
+  const requests = [];
+  let revision = "12";
+  const project = {
+    closed: false,
+    async traceDrivers({ options }) {
+      requests.push(options.knownCompilation);
+      return {
+        schemaVersion: 1, revision, compilationKey: "12/profile/0",
+        compilation: options.knownCompilation ? undefined : compilation,
+      };
+    },
+  };
+  const trace = session => traceRtlPosition("drivers", new URL("file:///top.sv"),
+    { line: 0, character: 0 }, { includeCompilation: true }, undefined, session);
+  for (const session of [project, project, { ...project }]) {
+    const result = await trace(session);
+    assert.equal(result.compilation, compilation);
+    assert.equal(result.compilationKey, undefined);
+  }
+  assert.deepEqual(requests, [undefined, "12/profile/0", undefined]);
+  revision = "13";
+  await assert.rejects(trace(project), /unknown compilation snapshot/);
 });
 
 test("the VIDE Trace client checks the API, capability, and wire schema separately", async () => {
@@ -2505,6 +4142,118 @@ test("equal-width direct ports retain compatible same-tick samples", () => {
   assert.equal(buildTemporalTrace(trace, differentWidth).edges.length, 3);
 });
 
+test("a direct port matches both sides of a unique transition without inferring callback order", () => {
+  const port = { kind: "port", port: { direction: "input" }, targets: [0], inputs: [{ signal: 1, kind: "data" }] };
+  const trace = { root: 0, scope: "elaborated", assignments: [port] };
+  const observations = [0, 1].map(signal => ({
+    signal, width: 2, status: "observed", initial: { tick: "2", value: "01" },
+    history: [{ tick: "7", value: "10" }],
+  }));
+  const evidence = { tick: "7", historyStart: "3", observations };
+  const [edge] = buildTemporalTrace(trace, evidence).edges;
+  assert.equal(edge.portTransfer, "input");
+  assert.equal(edge.confidence, "consistentWithObservations");
+  assert.equal(edge.timing, "sameTickUnordered");
+  assert.equal(edge.continuousCause, undefined);
+  const uncertain = [
+    { assignments: [{ ...port, port: {} }] },
+    { assignments: [{ ...port, port: { direction: "inout" } }] },
+    { assignments: [{ ...port, port: { direction: "output", fromRange: [1, 0] } }] },
+    { assignments: [port, { ...port, kind: "continuous" }] },
+    { frontier: [{ signal: 0, reason: "unresolvedPort" }] },
+  ];
+  for (const change of uncertain)
+    assert(buildTemporalTrace({ ...trace, ...change }, evidence).edges.every(row => !row.portTransfer));
+  for (const change of [
+    { historyTruncated: true },
+    { initial: { tick: "2", value: "00" } },
+    { history: [{ tick: "6", value: "10" }] },
+    { history: [{ tick: "7", value: "00" }, { tick: "7", value: "10" }] },
+  ]) {
+    const points = [observations[0], { ...observations[1], ...change }];
+    assert(buildTemporalTrace(trace, { ...evidence, observations: points }).edges.every(row => !row.portTransfer));
+  }
+});
+
+test("a callback identifies an observed transition without supplying a writer", () => {
+  const trace = { root: 0, scope: "elaborated", assignments: [] };
+  const observations = [{
+    signal: 0, width: 1, status: "observed",
+    history: [{ tick: "0", value: "x" }, { tick: "4", value: "0" }, { tick: "4", value: "1" }],
+  }];
+  const changes = [{ ordinal: 2, value: "0" }, { ordinal: 4, value: "1" }];
+  const run = (callbacks, tick = "4") => buildTemporalTrace(trace, {
+    tick, historyStart: "0", observations, recordedValueCallbacks: () => callbacks,
+  }).nodes;
+  assert.deepEqual(run(changes).map(node => [node.orderAtTick, node.valueChangeOrdinal, node.recordedWriter]),
+    [[2, 4, undefined], [1, 2, undefined]]);
+  for (const rejected of [changes.slice(1), [...changes].reverse(), [changes[0], { ...changes[1], ordinal: 1 }]]) {
+    assert(run(rejected).every(node => node.valueChangeOrdinal === undefined));
+  }
+  const initial = run([{ ordinal: 0, value: "x" }], "0")[0];
+  assert.equal(initial.initialSample, true);
+  assert.equal(initial.initialCallbackOrdinal, 0);
+  assert.equal(initial.valueChangeOrdinal, undefined);
+  assert.equal(initial.recordedWriter, undefined);
+  for (const rejected of [
+    [{ ordinal: 0, value: "1" }],
+    [{ ordinal: 1, value: "0" }, { ordinal: 2, value: "x" }],
+  ]) assert.equal(run(rejected, "0")[0].initialCallbackOrdinal, undefined);
+});
+
+test("a delayed drive uses the enabling transition before masked inputs and rejects ambiguous schedules", () => {
+  const assignment = {
+    kind: "continuous", targets: [0], continuousDelayFs: ["3000", "4000", "3000"],
+    inputs: [1, 2].map(signal => ({ kind: "data", signal })),
+    value: { op: "binary", args: ["bitAnd", { op: "signal", args: 1 }, { op: "signal", args: 2 }] },
+  };
+  const trace = { root: 0, scope: "elaborated", assignments: [assignment] };
+  const observations = [
+    [[0, "x"], [4, "0"], [14, "1"], [21, "0"]],
+    [[0, "0"], [5, "1"], [6, "0"], [11, "1"], [18, "0"]],
+    [[0, "1"], [17, "0"]],
+  ].map((events, signal) => ({
+    signal, width: 1, status: "observed", history: events.map(([tick, value]) => ({ tick: String(tick), value })),
+  }));
+  const evidence = { tick: "21", scale: "1ps", historyStart: "0", observations };
+  const delayed = buildTemporalTrace(trace, evidence);
+  const matches = delayed.edges.filter(edge => edge.driveDelay);
+  assert.equal(matches.length, 1);
+  assert.deepEqual(matches[0].driveDelay, { evaluatedTick: "17", delayKind: "fall", delayFs: "4000" });
+  assert.equal(matches[0].timing, undefined);
+  assert.equal(matches[0].confidence, "consistentWithObservations");
+  assert.deepEqual(delayed.nodes.map(node => [node.signal, node.tick]), [[0, "21"], [1, "11"], [2, "17"]]);
+  const clipped = observations.map(point => ({
+    ...point,
+    initial: point.history.findLast(event => BigInt(event.tick) < 11n),
+    history: point.history.filter(event => BigInt(event.tick) >= 11n),
+  }));
+  const focused = buildTemporalTrace(trace, { ...evidence, historyStart: "11", observations: clipped });
+  const active = focused.edges.filter(edge => edge.driveDelay).map(edge => focused.nodes[edge.source]);
+  assert.deepEqual(active.map(node => [node.signal, node.tick, node.value, node.sampleOnly]),
+    [[2, "17", "0", undefined]]);
+  const simultaneous = structuredClone(observations);
+  simultaneous[1].history.at(-1).tick = "17";
+  const bouncing = structuredClone(observations);
+  bouncing[2].history.push({ tick: "18", value: "1" });
+  bouncing[1].history.at(-1).tick = "19";
+  const partial = structuredClone(observations);
+  partial[2].historyTruncated = true;
+  for (const rejected of [
+    { observations: simultaneous }, { observations: bouncing }, { observations: partial },
+    { scale: "3ps" }, { historyStart: "17" }, { verilator: true },
+  ]) {
+    assert(!buildTemporalTrace(trace, { ...evidence, ...rejected }).edges.some(edge => edge.driveDelay));
+  }
+  for (const uncertain of [
+    { ...trace, assignments: [assignment, assignment] },
+    { ...trace, compilation: { complete: false } },
+    { ...trace, assignments: [{ ...assignment, continuousDriveStrength: [64, 64] }] },
+  ]) {
+    assert(!buildTemporalTrace(uncertain, evidence).edges.some(edge => edge.driveDelay));
+  }
+});
+
 test("a single undelayed continuous driver narrows only compatible RHS samples", () => {
   const assignment = {
     kind: "continuous", delayFreeContinuous: true, targets: [0],
@@ -2580,6 +4329,40 @@ test("continuous RHS callback attribution is per output change and requires a un
   ]), []);
 });
 
+test("only independent gate pins can explain a bus callback via their enable", () => {
+  const assignment = {
+    kind: "primitive", primitive: { kind: "bufif1", name: "left" },
+    delayFreeContinuous: true, targets: [0], targetRange: [4, 4],
+    inputs: [{ signal: 1, kind: "control" }, { signal: 2, kind: "data" }],
+    value: { op: "conditional", args: [
+      { op: "signal", args: 1 }, { op: "unary", args: ["reduceOr", { op: "signal", args: 2 }] },
+      { op: "literal", args: ["z", false] },
+    ] },
+  };
+  const neighbor = {
+    ...assignment, primitive: { kind: "buf", name: "right" }, targetRange: [5, 5],
+    inputs: [], value: { op: "unary", args: ["reduceOr", { op: "literal", args: ["0", false] }] },
+  };
+  const observations = [
+    { signal: 0, width: 2, range: [4, 5], initial: { tick: "1", value: "x0" }, history: [{ tick: "4", value: "z0" }] },
+    { signal: 1, width: 1, initial: { tick: "1", value: "1" }, history: [{ tick: "4", value: "0" }] },
+    { signal: 2, width: 1, initial: { tick: "1", value: "z" }, history: [] },
+  ];
+  function causes(other, ordinal = 5) {
+    const trace = { scope: "elaborated", root: 0, assignments: [assignment, other] };
+    const { edges } = buildTemporalTrace(trace, {
+      tick: "4", observations,
+      recordedValueCallbacks: signal => [[{ ordinal: 6, value: "z0" }], [{ ordinal, value: "0" }], []][signal],
+    });
+    return edges.filter(edge => edge.continuousCause).map(edge => [edge.kind, edge.continuousCause]);
+  }
+  assert.deepEqual(causes(neighbor), [["control", { sourceOrdinal: 5, targetOrdinal: 6 }]]);
+  assert.deepEqual(causes(neighbor, 7), []);
+  for (const targetRange of [[4, 4], [4, 5], undefined])
+    assert.deepEqual(causes({ ...neighbor, targetRange }), []);
+  assert.deepEqual(causes({ ...neighbor, targetIndex: { op: "signal", args: 1 } }), []);
+});
+
 test("same-tick shift narrows only when all matching samples agree", () => {
   const assignment = {
     kind: "continuous", delayFreeContinuous: true, targets: [0],
@@ -2648,6 +4431,50 @@ test("packed mux paths retain the condition and the lanes used by four-state eva
     assert(sameTick.some(([id, bit]) => id === 3 && bit === 2));
     assert(!sameTick.some(([id, bit]) => (id === 2 || id === 3) && bit === undefined));
   }
+});
+
+test("initial delays select the scheduled input at the transition, independent of the cursor", () => {
+  const { formatFemtoseconds } = require("../dist/wave-time");
+  assert.deepEqual(["0", "5000", "1300000", "9007199254740993"].map(formatFemtoseconds),
+    ["0 fs", "5 ps", "1.3 ns", "9.007199254740993 s"]);
+  const trace = {
+    root: 0,
+    frontier: [],
+    assignments: ["3000000", "5000000"].map((initialOffsetFs, id) => ({
+      kind: "blocking",
+      targets: [0],
+      inputs: [{ kind: "data", signal: id + 1 }],
+      value: { op: "signal", args: id + 1 },
+      initialOffsetFs,
+      hasUnresolvedOperands: false,
+    })),
+  };
+  const evidence = {
+    scale: "1ps", tick: "4100",
+    observations: ["3000", "1000", "2000"].map((tick, signal) => ({
+      signal, width: 1, value: "1", initial: { tick: "0", value: "0" },
+      history: [{ tick, value: "1" }],
+      cursorSamples: { initial: { value: "1" }, events: [], truncated: false },
+    })),
+  };
+  const { candidates } = traceAssignmentCandidates(trace, evidence);
+  assert.deepEqual(candidates.map(row => row.initialSchedule), [
+    { tick: "3000", match: true }, { tick: "5000", match: false },
+  ]);
+  assert.deepEqual(candidates.map(row => row.status), [
+    "consistentWithObservations", "contradictedByObservations",
+  ]);
+  const graph = buildTemporalTrace(trace, evidence);
+  assert.deepEqual(graph.edges.map(edge => graph.nodes[edge.source].signal), [1]);
+  assert.equal(traceCursorWriters(trace, evidence).candidateStatus, "writersExcluded");
+  for (const scale of ["2ns", "unknown"]) {
+    const rows = traceAssignmentCandidates(trace, { ...evidence, scale }).candidates;
+    assert.ok(rows.every(row => !row.initialSchedule && row.status === "possible"));
+  }
+  trace.assignments[0].initialOffsetFs = "9007199254740993";
+  evidence.observations[0].history[0].tick = evidence.tick = "9007199254740993";
+  const precise = traceAssignmentCandidates(trace, { ...evidence, scale: "1fs" });
+  assert.deepEqual(precise.candidates[0].initialSchedule, { tick: evidence.tick, match: true });
 });
 
 test("temporal trace follows a matched mux arm and retains unresolved candidates", () => {
@@ -2750,6 +4577,44 @@ test("temporal trace follows a matched mux arm and retains unresolved candidates
   assert(!buildTemporalTrace(trace, evidence).gaps.some(({ signal, historyCutoff }) =>
     signal === 2 && historyCutoff !== undefined,
   ));
+});
+
+test("whole bus timing follows the changed slice of each ordered transition without a known RHS", () => {
+  for (const range of [[1, 3], [3, 1]]) {
+    const trace = {
+      root: 0,
+      assignments: [range[0], range[1]].map((bit, index) => ({
+        kind: "primitive",
+        targets: [0],
+        targetRange: [bit, bit],
+        inputs: [{ signal: index + 1, kind: "control" }],
+        hasUnresolvedOperands: true,
+      })),
+    };
+    const evidence = {
+      tick: "5",
+      observations: [
+        { signal: 0, width: 3, range, initial: { value: "01z" },
+          history: [{ tick: "5", value: "x1z" }, { tick: "5", value: "x1x" }] },
+        ...[1, 2].map(signal => ({
+          signal, width: 1, initial: { value: "0" }, history: [{ tick: "3", value: "x" }],
+        })),
+      ],
+    };
+    const graph = buildTemporalTrace(trace, evidence);
+    for (const assignment of [0, 1]) {
+      const target = graph.nodes.findIndex(node => node.signal === 0 && node.orderAtTick === assignment + 1);
+      assert.deepEqual(graph.nodes[target].unchangedTargets, [1 - assignment]);
+      assert.deepEqual(graph.edges.filter(edge => edge.target === target).map(edge => edge.assignment), [assignment]);
+    }
+    evidence.observations[0].history = [{ tick: "5", value: "x1x" }];
+    const together = buildTemporalTrace(trace, evidence);
+    assert.deepEqual(together.edges.map(edge => edge.assignment).sort(), [0, 1]);
+    assert.equal(together.nodes[0].unchangedTargets, undefined);
+    delete evidence.observations[0].range;
+    evidence.observations[0].history = [{ tick: "5", value: "x1z" }];
+    assert.equal(buildTemporalTrace(trace, evidence).edges.length, 2);
+  }
 });
 
 test("packed slice writers compare only their written bits", () => {
@@ -3174,6 +5039,31 @@ test("temporal gaps retain the candidate, consumer tick, and reason", () => {
     [undefined, "waveformMissing", undefined]);
   assert.match(temporalMermaid(classified, evidence, undefined, trace.signals),
     /tb\.hidden #64; 5 #183; No matching dumped signal/);
+  const hiddenDeclaration = { ...location, range: { start: { line: 2, character: 8 } } };
+  const withDrivers = {
+    ...trace,
+    signals: trace.signals.map(signal => signal.id === 2 ? { ...signal, declaration: hiddenDeclaration } : signal),
+    assignments: [
+      ...trace.assignments,
+      ...Array.from({ length: 35 }, (_, i) => ({
+        kind: "blocking", targets: [2], inputs: [],
+        location: { ...location, range: { start: { line: 10 + i, character: 0 } } },
+      })),
+    ],
+  };
+  const unseen = buildTemporalTrace(withDrivers, evidence);
+  const hint = unseen.gaps.find(gap => gap.signal === 2);
+  assert.deepEqual(hint.declaration, hiddenDeclaration);
+  assert.deepEqual(hint.staticDrivers.assignments, Array.from({ length: 32 }, (_, i) => i + 1));
+  assert.equal(hint.staticDrivers.total, 35);
+  assert.deepEqual(unseen.edges, []);
+  assert.deepEqual(unseen.nodes, graph.nodes);
+  assert.equal(unseen.coverage.status, "partial");
+  const candidateSources = temporalTraceReferences(withDrivers, unseen).assignmentSources;
+  assert.equal(Object.keys(candidateSources).length, 33);
+  assert.equal(candidateSources[32].location.range.start.line, 41);
+  assert.match(observationReport({ ...evidence, temporalTrace: unseen }, withDrivers),
+    /Declared at .*gaps\.sv.*L3.*Static RTL drivers .*L11.*L42.*\+3 more/);
   const enumTrace = {
     ...trace,
     signals: trace.signals.map(signal => signal.id === 2
@@ -3568,6 +5458,42 @@ test("trace continuation checkpoints track changes to the offline execution reco
   }
 });
 
+test("parallel KDB readers preserve trace continuations through lock churn and reject real database changes", async (t) => {
+  const { createWaveAnalysis } = require("../dist/wave-analysis");
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trace-db-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const design = { kind: "kdb", path: path.join(directory, "simv.daidir") };
+  const db = path.join(design.path, "kdb.elab++");
+  const lock = path.join(db, ".lock");
+  const map = path.join(db, "_libFileMap");
+  const library = path.join(db, "work.lib++", "libfile");
+  await fs.mkdir(path.dirname(library), { recursive: true });
+  await fs.writeFile(map, "initial");
+  await fs.writeFile(library, "index");
+  const analysis = createWaveAnalysis({
+    workspace: { getConfiguration: () => ({ get: () => undefined }), textDocuments: [] },
+  }, () => undefined, () => undefined);
+  const viewer = { uri: { fsPath: path.join(directory, "wave.fsdb") }, backend: {}, kdb: design };
+  const result = { design, trace: { compilation: { files: [] } } };
+  const guard = persist => analysis.createContinuationGuard(viewer, result, undefined, undefined, persist);
+  const current = await guard(false);
+  const saved = await guard(true);
+  await fs.writeFile(lock, "second viewer");
+  await current.assertCurrent();
+  const second = await guard(true);
+  assert.equal(saved.checkpoint.identity, second.checkpoint.identity);
+  await fs.unlink(lock);
+  await second.assertCurrent();
+  await current.assertCurrent();
+  await fs.appendFile(library, "changed");
+  await assert.rejects(saved.assertCurrent, TraceContextChanged);
+  await fs.appendFile(map, "changed");
+  await assert.rejects(current.assertCurrent, TraceContextChanged);
+  const next = await guard(false);
+  await fs.writeFile(path.join(db, "added"), "new");
+  await assert.rejects(next.assertCurrent, TraceContextChanged);
+});
+
 test("MCP continuations reject a changed design index without a persisted checkpoint", async (t) => {
   const { createWaveAnalysis } = require("../dist/wave-analysis");
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trace-design-"));
@@ -3655,6 +5581,12 @@ test("restored Trace Explorer gaps continue with the saved execution recording",
       },
       analyses: {
         traceWaveSignal: async () => ({ trace }),
+        focusWaveTrace: async (target, result, signal, direction) => {
+          assert.equal(target, viewer);
+          assert.equal(signal, "tb.q");
+          assert.equal(direction, "drivers");
+          return result;
+        },
         bindTraceObservations: async () => ({ bindings: [] }),
         bindStaticFrontier: async () => trace,
         verifyWaveTrace: async () => undefined,
@@ -3699,7 +5631,7 @@ test("Trace Explorer stops a temporal feedback path and shows unavailable eviden
         }
       },
       TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
-      Uri: { file: pathToFileURL },
+      Uri: { file: pathToFileURL, parse: value => new URL(value) },
       window: {
         createTreeView(id, {treeDataProvider}) {
           const view = { provider: treeDataProvider };
@@ -3991,6 +5923,25 @@ test("Trace Explorer stops a temporal feedback path and shows unavailable eviden
   commands.get(pendingAction.command)(...pendingAction.arguments);
   assert.equal(resumed, 3);
   assert.equal(batchRow(), undefined);
+  const unobserved = {
+    ...pendingGap, status: "unresolved", segment: 0,
+    evidence: {
+      reason: "unmapped", tick: "3", declaration: location,
+      use: { assignment: 0, target: 0, kind: "data" },
+      staticDrivers: { assignments: [1], total: 1 },
+    },
+  };
+  explorer.updateCombined({
+    ...combined, gaps: [unobserved], coverage: { status: "partial", reasons: ["missingObservations"] },
+    assignmentSources: [{ 0: { kind: "continuous", location }, 1: { kind: "blocking", location: packedSource } }],
+  });
+  const gapItem = { kind: "combinedGap", gap: unobserved };
+  const [use, driver] = provider.getChildren(gapItem);
+  assert.match(provider.getTreeItem(use).label, /Used by continuous/);
+  assert.match(provider.getTreeItem(driver).label, /Static driver · blocking/);
+  commands.get("waveWorkbench.traceOpenNodeSource")(gapItem);
+  commands.get("waveWorkbench.traceOpenNodeSource")(driver);
+  assert.deepEqual(opened.splice(0), [location, packedSource]);
   const largeGaps = Array.from({ length: 36_775 }, (_, index) => ({
     ...combined.gaps[0],
     signal: "tb.upstream" + index,
@@ -4396,6 +6347,87 @@ test("temporal candidates resolve multidimensional indexed part writes", () => {
   assert.deepEqual(candidate().targetIndex, { status: "unresolved" });
 });
 
+test("instance clog2 preserves the full unsigned input width and gives a signed int", () => {
+  const expr = { op: "unary", args: ["clog2", { op: "signal", args: 1 }] };
+  const evaluate = bits => evaluateTraceValue(expr, undefined, () =>
+    ({ bits, width: bits.length, signed: true }));
+  for (const [bits, expected] of [
+    ["0", 0], ["1", 0], ["100", 2], ["101", 3],
+    ["1".repeat(32), 32], ["1" + "0".repeat(63) + "1", 65],
+  ]) {
+    const value = evaluate(bits);
+    assert.equal(value.bits, expected.toString(2).padStart(32, "0"));
+    assert.equal(value.signed, true);
+  }
+  assert.equal(evaluate("x01"), undefined);
+  assert.equal(evaluate("1z0"), undefined);
+});
+
+test("undumped loop counters constrain the selected word and lane without recording an execution", () => {
+  const counter = (signal, endExclusive) => ({
+    kind: "data", signal, loopIndex: { start: 0, endExclusive },
+  });
+  const lane = {
+    kind: "nonblocking", targets: [0], inputs: [counter(2, 4)],
+    targetIndexedPart: { width: 8, ascendingIndices: true },
+    targetIndex: { op: "binary", args: [
+      "multiply", { op: "literal", args: ["1000", false] }, { op: "signal", args: 2 },
+    ] },
+    hasUnresolvedOperands: true,
+  };
+  const trace = {
+    root: 0,
+    signals: [{ id: 0, name: "mem", selectedElement: 38 }, { id: 1, name: "i" }, { id: 2, name: "b" }],
+    frontier: [{ signal: 0, reason: "unresolvedProceduralLoop" }],
+    assignments: [lane, {
+      kind: "blocking", targets: [0], inputs: [counter(1, 4096)],
+      targetElementIndex: { op: "signal", args: 1 },
+      elementValue: { op: "literal", args: [(19).toString(2).padStart(32, "0"), false] },
+      hasUnresolvedOperands: true,
+    }],
+  };
+  const word = {
+    signal: 0, waveformSignal: "tb.mem[38][9]", width: 1, range: [31, 0],
+    projected: true, bit: 9, history: [{ tick: "0", value: "1" }],
+  };
+  const evidence = { tick: "0", historyStart: "0", observations: [word] };
+  const run = () => buildTemporalTrace(trace, evidence);
+  const graph = run();
+  assert.deepEqual(graph.nodes.slice(1).map(node => [node.loopIndex?.selection, node.loopIndex?.index]), [
+    ["lane", 1], ["element", 38],
+  ]);
+  assert(graph.nodes.slice(1).every(node => node.sampleOnly && !node.recordedWriter));
+  assert(graph.edges.every(edge => edge.role === "index" && edge.confidence === "possible"));
+  assert.equal(graph.coverage.status, "partial");
+  assert.match(temporalMermaid(graph, evidence), /Possible lane iteration 1/);
+  word.bit = undefined;
+  word.width = 32;
+  word.projected = false;
+  word.history[0].value = "1".repeat(32);
+  assert.deepEqual(run().nodes.filter(node => node.signal === 2).map(node => node.loopIndex.index),
+    [0, 1, 2, 3]);
+  const limit = { id: 3, name: "LANES", instanceParameter: true };
+  trace.signals.push(limit);
+  lane.inputs[0].loopIndex = { start: 1, endParameter: limit.id };
+  lane.inputs.push({ signal: limit.id, kind: "control" });
+  const indices = () => run().nodes.filter(node => node.signal === 2).map(node => node.loopIndex.index);
+  assert.deepEqual(indices(), []);
+  for (const bits of ["0x01", "1111", "0110", "0001"]) {
+    limit.instanceParameterValue = { bits, signed: true };
+    assert.deepEqual(indices(), []);
+  }
+  limit.instanceParameterValue = { bits: "0011", signed: true };
+  assert.deepEqual(indices(), [1, 2]);
+  lane.inputs.pop();
+  assert.deepEqual(indices(), []);
+  lane.inputs[0] = counter(2, 4);
+  lane.targetIndex.args[1].args[0] = "100";
+  trace.signals[0].selectedElement = 4096;
+  const unsupported = run();
+  assert(!unsupported.nodes.some(node => node.loopIndex));
+  assert.deepEqual(unsupported.missing.sort(), [1, 2]);
+});
+
 test("word writes compare the array index before comparing the written lane", () => {
   const trace = {
     root: 0,
@@ -4538,6 +6570,56 @@ test("a projected array read maps the output bit to the compatible sampled word"
   assert(source >= 0);
   assert(graph.edges.some(edge => edge.target === 0 && edge.source === source &&
     edge.timing === "sameTickUnordered"));
+});
+
+test("a synchronous array read checks the complete output before linking a single bit", () => {
+  const location = { uri: "file:///read.sv", range: { start: { line: 8, character: 2 } } };
+  const trace = {
+    root: 0,
+    signals: ["q", "mem", "address", "clk"].map((name, id) => ({ id, name, instance: "tb" })),
+    assignments: [{
+      kind: "nonblocking", location, triggerResolved: true, targets: [0],
+      inputs: [
+        { kind: "data", signal: 1 }, { kind: "data", signal: 2 },
+        { kind: "trigger", signal: 3, edge: "rising" },
+      ],
+      wordRead: { signal: 1, index: { op: "select", args: [2, 3, 2] } },
+    }],
+  };
+  const sample = (signal, name, initial, tick, value) => ({
+    signal, width: initial.length, range: [initial.length - 1, 0], signed: false,
+    waveformSignal: "tb." + name, initial: { tick: "0", value: initial }, history: [{ tick, value }],
+  });
+  const evidence = {
+    tick: "9", historyStart: "0", historyEnd: "9", scale: "1ps",
+    wholeRoot: sample(0, "q[3:0]", "0000", "9", "1010"),
+    observations: [
+      { ...sample(0, "q[1]", "0", "9", "1"), projected: true, range: [3, 0], bit: 1, sourceWidth: 4 },
+      sample(2, "address", "0100", "9", "1000"),
+      sample(3, "clk", "0", "9", "1"),
+      sample(4, "mem[1][3:0]", "0000", "3", "1010"),
+      sample(5, "mem[2][3:0]", "0000", "4", "1110"),
+    ],
+  };
+  const words = [1, 2].map(index => ({
+    id: index + 3, array: 1, index: String(index), name: `mem[${index}]`, instance: "tb",
+  }));
+  const run = () => buildTemporalTrace(trace, evidence, undefined, false, undefined, undefined, words);
+  const graph = run();
+  assert.deepEqual(graph.wordReads.map(({ index, match }) => [index, match]), [["1", true], ["2", false]]);
+  assert(!graph.nodes.some(node => node.signal === 5 || (node.signal === 2 && node.value === "1000")));
+  assert(graph.edges.some(edge => graph.nodes[edge.source].signal === 4 &&
+    graph.nodes[edge.source].bit === 1 && edge.timing === "sameTickUnordered" && edge.confidence === "possible"));
+  assert(graph.edges.some(edge => edge.role === "index" && graph.nodes[edge.source].value === "0100"));
+  const report = observationReport({ ...evidence, temporalTrace: graph }, trace);
+  assert.match(report, /mem\[1\].*matches the full output word/);
+  assert.match(report, /mem\[2\].*excluded by the full output word/);
+  evidence.wholeRoot.history.push({ tick: "9", value: "1110" });
+  const ambiguous = run();
+  assert(ambiguous.wordReads.every(read => read.match === undefined));
+  assert(ambiguous.nodes.some(node => node.signal === 5));
+  evidence.observations[1].historyTruncated = true;
+  assert.equal(run().wordReads, undefined);
 });
 
 test("a recorded struct member supplies the corresponding continuous assignment operand", () => {

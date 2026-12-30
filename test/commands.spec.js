@@ -593,6 +593,15 @@ test('trace and schematic toolbar menus dispatch to the selected waveform signal
     await clickTool(page, '#schematicMenu [data-action=rtlSchematicTop]');
     await env.run('wvAddSignal {/tb/dut/clk}; wvSetCursor 20');
     await page.locator('.row').first().click();
+    await clickTool(page, '#traceMenu [data-action=traceSignalReport]');
+    await clickTool(page, '#traceMenu [data-action=traceRecordedReport]');
+    await clickTool(page, '#traceMenu [data-action=traceLiveReport]');
+    await clickTool(page, '#traceMenu [data-action=traceXCauses]');
+    await clickTool(page, '#traceMenu [data-action=traceLiveXCauses]');
+    await clickTool(page, '#traceMenu [data-action=traceContentionByTimeRange]');
+    await clickTool(page, '#traceMenu [data-action=exportSignalReport]');
+    await clickTool(page, '#traceMenu [data-action=exportReachableTrace]');
+    await clickTool(page, '#traceMenu [data-action=exportVcsWatches]');
     await clickTool(page, '#traceMenu [data-action=traceContext]');
     await clickTool(page, '#traceMenu [data-action=traceLoadContinuations]');
     await clickTool(page, '#schematicMenu [data-action=rtlTraceSchematic]');
@@ -600,6 +609,15 @@ test('trace and schematic toolbar menus dispatch to the selected waveform signal
     await clickTool(page, '#schematicMenu [data-action=rtlSchematicModule]');
     await expect.poll(() => env.rtlRequests).toMatchObject([
       {type: 'rtlModuleSchematic'},
+      {type: 'rtlTrace', mode: 'report', signal: 'tb.dut.clk', tick: '20'},
+      {type: 'rtlTrace', mode: 'recordedReport', signal: 'tb.dut.clk', tick: '20'},
+      {type: 'rtlTrace', mode: 'liveReport', signal: 'tb.dut.clk'},
+      {type: 'rtlTrace', mode: 'xCauses', signal: 'tb.dut.clk', tick: '20'},
+      {type: 'rtlTrace', mode: 'liveXCauses', signal: 'tb.dut.clk'},
+      {type: 'rtlTrace', mode: 'contentionRange', signal: 'tb.dut.clk'},
+      {type: 'rtlTrace', mode: 'exportReport', signal: 'tb.dut.clk', tick: '20'},
+      {type: 'rtlTrace', mode: 'exportReachable', signal: 'tb.dut.clk', tick: '20'},
+      {type: 'rtlTrace', mode: 'vcsWatches', signal: 'tb.dut.clk'},
       {type: 'rtlTrace', mode: 'context', signal: 'tb.dut.clk', tick: '20'},
       {type: 'rtlTrace', mode: 'loads', signal: 'tb.dut.clk', followContinuations: true},
       {type: 'rtlTraceSchematic'},
@@ -1827,6 +1845,46 @@ async function openSchematic(page, persistent = false) {
   await page.goto('http://schematic.test/');
 }
 
+test('trace node menu binds the clicked input to source and waveform across graph changes', async ({page}) => {
+  const messages = [];
+  await page.exposeFunction('bridge', message => messages.push(message));
+  await openSchematic(page);
+  const draw = revision => page.evaluate(revision => window.dispatchEvent(new MessageEvent('message', {data: {
+    type: 'schematic', traceSnapshot: true, title: 'Bus contention', revision,
+    graph: {
+      root: 'q', partial: false,
+      nodes: [
+        {id: 'q', label: 'q', detail: 'X', kind: 'signal', wave: true},
+        {id: 'driver', label: 'assign', detail: 'L6', kind: 'logic', source: true},
+        {id: 'input', label: 'data', detail: 'L14', kind: 'signal', source: true, wave: true},
+      ],
+      edges: [{from: 'input', to: 'driver'}, {from: 'driver', to: 'q'}],
+    },
+  }})), revision);
+  await draw(4);
+  const input = page.locator('.node[aria-label="data"]');
+  const menu = page.getByRole('menu');
+  await input.click({button: 'right'});
+  await expect(menu.getByRole('menuitem')).toHaveText(['查看源码', '加入波形']);
+  await menu.getByText('查看源码').click();
+  await expect.poll(() => messages.at(-1)).toEqual({type: 'source', id: 'input', revision: 4});
+  await expect(menu).toBeHidden();
+  await input.press('Shift+F10');
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await expect.poll(() => messages.at(-1)).toEqual({type: 'wave', id: 'input', revision: 4});
+  await page.locator('.node[aria-label="assign"]').click({button: 'right'});
+  await expect(menu.getByRole('menuitem')).toHaveText(['查看源码']);
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+  await page.locator('.node.root').click({button: 'right'});
+  await expect(menu.getByRole('menuitem')).toHaveText(['加入波形']);
+  await draw(5);
+  await expect(menu).toBeHidden();
+  await expect(page.locator('#selected')).toContainText('q');
+  expect(messages.filter(message => message.type !== 'ready')).toHaveLength(2);
+});
+
 test('local RTL schematic lays out data and control and dispatches cross-probe actions', async ({page}) => {
   const messages = [];
   await page.exposeFunction('bridge', async message => {
@@ -1841,7 +1899,8 @@ test('local RTL schematic lays out data and control and dispatches cross-probe a
             {id: 'dff', label: 'DFF', detail: '', kind: 'register'},
             {id: 'q', label: 'q', detail: 'tb · 1', kind: 'signal', wave: true},
           ],
-          edges: [{from: 'a', to: 'dff'}, {from: 'clk', to: 'dff', control: true}, {from: 'dff', to: 'q'}],
+          edges: [{from: 'a', to: 'dff'}, {from: 'clk', to: 'dff', control: true},
+            {from: 'dff', to: 'q', label: 'data · matching output port transition evidence · source callback before target'}],
         },
       }})), {action: message.type, revision: (message.revision ?? -1) + 1});
     }
@@ -1849,6 +1908,12 @@ test('local RTL schematic lays out data and control and dispatches cross-probe a
   await openSchematic(page);
   await expect(page.locator('svg .node')).toHaveCount(4);
   await expect(page.locator('svg .edge.control')).toHaveCount(1);
+  const label = page.locator('.wire-label');
+  await expect(label.locator('title')).toHaveText('data · matching output port transition evidence · source callback before target');
+  const lines = await label.locator('tspan').allTextContents();
+  expect(lines.length).toBeGreaterThan(1);
+  expect(lines.every(line => line.length <= 30)).toBe(true);
+  expect(lines).toContain('source callback before target');
   const scene = page.locator('#scene');
   const bounds = await scene.boundingBox();
   const viewBox = async () => (await page.locator('#diagram').getAttribute('viewBox')).split(' ').map(Number);
@@ -2144,6 +2209,16 @@ test('Partial FSM expands and cuts states independently of the full diagram', as
   const backend = new Backend(path.resolve(__dirname, '../bin/wave-backend'), {useVerdiLibraries: recording.endsWith('.fsdb')});
   const panels = [];
   const errors = [];
+  // VS Code hides a panel when switching editors. Finish any cursor update
+  // already sent to the old webview before Playwright destroys its frame.
+  const pending = new Set();
+  const frameFor = id => page.frames().find(frame => frame.url().endsWith('/' + id));
+  const navigate = async url => {
+    for (const panel of panels) panel.visible = false;
+    await Promise.all(pending);
+    await page.goto(url);
+    for (const [id, panel] of panels.entries()) panel.visible = !!frameFor(id);
+  };
   try {
     const meta = await backend.request('open', {path: recording});
     const viewer = {backend, meta, rtlCursor: {tick: Number(meta.start)}, panel: {reveal() {}}, document: {},
@@ -2156,11 +2231,15 @@ test('Partial FSM expands and cuts states independently of the full diagram', as
       showQuickPick: async items => items.filter(({label}) => label === 'HIGH'),
       createWebviewPanel: (_kind, title) => {
         const id = panels.length;
-        const panel = {title, visible: true, onDidDispose: callback => {panel.dispose = callback;},
+        const panel = {title, visible: false, onDidDispose: callback => {panel.dispose = callback;},
           webview: {
             onDidReceiveMessage: callback => {panel.receive = callback; return {dispose() {}};},
-            postMessage: data => page.frames().find(frame => frame.url().endsWith('/' + id))
-              ?.evaluate(message => window.dispatchEvent(new MessageEvent('message', {data: message})), data) ?? false,
+            postMessage: async data => {
+              if (!panel.visible) return false;
+              const sent = frameFor(id).evaluate(message => window.dispatchEvent(new MessageEvent('message', {data: message})), data);
+              pending.add(sent);
+              try { return await sent; } finally { pending.delete(sent); }
+            },
           }};
         panels.push(panel);
         return panel;
@@ -2176,7 +2255,7 @@ test('Partial FSM expands and cuts states independently of the full diagram', as
     await page.route('http://wave.test/fsm/*', route => route.fulfill({
       contentType: 'text/html', body: panels[Number(route.request().url().split('/').at(-1))].webview.html,
     }));
-    await page.goto('http://wave.test/fsm/0');
+    await navigate('http://wave.test/fsm/0');
     const partial = page.getByRole('button', {name: 'Partial FSM', exact: true});
     await expect(partial).toBeDisabled();
     await page.getByRole('searchbox', {name: 'Find State'}).fill('LOW');
@@ -2184,7 +2263,7 @@ test('Partial FSM expands and cuts states independently of the full diagram', as
     await partial.click();
     await expect.poll(() => panels.length).toBe(2);
     expect(panels[1].title).toBe('Partial FSM · ' + signal);
-    await page.goto('http://wave.test/fsm/1');
+    await navigate('http://wave.test/fsm/1');
     const states = page.locator('#state-labels > li:visible');
     const visibleLabels = () => states.locator('[data-state-edit]').allTextContents();
     expect(await visibleLabels()).toEqual(['LOW']);
@@ -2204,16 +2283,16 @@ test('Partial FSM expands and cuts states independently of the full diagram', as
     expect(await visibleLabels()).toEqual(['LOW']);
     await page.getByRole('button', {name: 'Duplicate Window'}).click();
     await expect.poll(() => panels.length).toBe(3);
-    await page.goto('http://wave.test/fsm/2');
+    await navigate('http://wave.test/fsm/2');
     expect(await visibleLabels()).toEqual(['LOW']);
-    await page.goto('http://wave.test/fsm/0');
+    await navigate('http://wave.test/fsm/0');
     expect(await visibleLabels()).toContain('HIGH');
     await page.route('http://wave.test/side-by-side', route => route.fulfill({
       contentType: 'text/html',
       body: '<iframe title="Full FSM" src="/fsm/0" width="47%" height="650"></iframe>' +
         '<iframe title="Partial FSM" src="/fsm/1" width="47%" height="650"></iframe>',
     }));
-    await page.goto('http://wave.test/side-by-side');
+    await navigate('http://wave.test/side-by-side');
     const fullFrame = page.frameLocator('iframe[title="Full FSM"]');
     const partialFrame = page.frameLocator('iframe[title="Partial FSM"]');
     const dropTarget = partialFrame.getByRole('region', {name: 'State diagram viewport'});
@@ -2578,7 +2657,8 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await analysis.getByRole('button', {name: '12', exact: true}).click();
     await expect.poll(() => viewer.rtlCursor.tick).toBe(12);
     await page.getByRole('button', {name: 'Save Analysis Report'}).click();
-    await expect.poll(() => fs.existsSync(analysisFile)).toBe(true);
+    // The workspace provider creates the file before the JSON write finishes.
+    await expect.poll(() => fs.existsSync(analysisFile) && fs.readFileSync(analysisFile, 'utf8').endsWith('\n')).toBe(true);
     expect(JSON.parse(fs.readFileSync(analysisFile, 'utf8'))).toMatchObject({
       mode: 'clock', first: {bits: '0', tick: '12'},
       states: [{bits: '0', count: '1', tick: '12'}, {bits: '1', count: '0'}, {bits: 'x', count: '0'}],
@@ -2631,6 +2711,10 @@ test('nState fits selected nodes, restores its viewport, and keeps the latest cu
     await page.route('http://wave.test/linked', route => route.fulfill({
       contentType: 'text/html', body: linkedPanel.webview.html,
     }));
+    // Both panels share one Playwright page. Stop the outgoing panel's
+    // cursor polling before navigation destroys its JavaScript context.
+    dispose();
+    dispose = undefined;
     await page.goto('http://wave.test/linked');
     const linkedRtl = page.getByRole('region', {name: 'RTL conditions'});
     await linkedRtl.getByText('tb.dut.clk', {exact: true}).click();

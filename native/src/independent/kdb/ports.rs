@@ -23,6 +23,8 @@ struct Endpoint {
     #[serde(skip)]
     shape: Option<PortShape>,
     #[serde(skip)]
+    selected_element: Option<(Vec<i64>, Option<String>)>,
+    #[serde(skip)]
     select_index: Option<SelectIndex>,
     #[serde(skip)]
     target_select_index: Option<expressions::TargetSelectIndex>,
@@ -37,6 +39,7 @@ impl Endpoint {
             bit: None,
             range: None,
             shape: None,
+            selected_element: None,
             select_index: None,
             target_select_index: None,
         }
@@ -63,6 +66,31 @@ impl Endpoint {
             two_state: shape.two_state,
         });
         Some(endpoint)
+    }
+
+    fn matches_port_name(&self, name: &str) -> bool {
+        let Some((indices, field)) = &self.selected_element else {
+            return name == self.signal && self.field.is_none() && self.range.is_none() && self.bit.is_none();
+        };
+        let Some(mut suffix) = name.strip_prefix(&self.signal) else { return false };
+        // NPI retains the source genvar/parameter spelling. Constant indices
+        // must agree on every axis with the independently elaborated selector.
+        for index in indices {
+            let Some((selector, tail)) = suffix.strip_prefix('[').and_then(|s| s.split_once(']')) else {
+                return false;
+            };
+            let mut chars = selector.chars();
+            let symbolic = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'));
+            if !symbolic && selector.parse::<i64>().ok() != Some(*index) {
+                return false;
+            }
+            suffix = tail;
+        }
+        match field {
+            Some(field) => suffix.strip_prefix('.') == Some(field),
+            None => suffix.is_empty(),
+        }
     }
 }
 
@@ -106,8 +134,12 @@ struct PortShape {
 
 impl PortShape {
     fn whole(value: &values::ResolvedValue) -> Option<Self> {
+        let bounds = match value.packed {
+            Some(bounds) => bounds,
+            None => packed_offsets(&value.packed_dimensions, &[])?,
+        };
         let shape = Self {
-            bounds: value.packed?,
+            bounds,
             two_state: value.two_state,
         };
         (shape.width() <= MAX_PORT_WIDTH).then_some(shape)
@@ -116,6 +148,33 @@ impl PortShape {
     fn width(self) -> u64 {
         self.bounds.0.abs_diff(self.bounds.1).saturating_add(1)
     }
+}
+
+// The rightmost declared index of every packed dimension is least
+// significant. A selection can leave trailing dimensions intact.
+fn packed_offsets(dimensions: &[[i32; 2]], selected: &[(i64, i64)]) -> Option<(i64, i64)> {
+    if !(2..=8).contains(&dimensions.len()) || selected.len() > dimensions.len() {
+        return None;
+    }
+    let mut stride = 1;
+    let (mut high, mut low) = (0, 0);
+    for (index, &[left, right]) in dimensions.iter().enumerate().rev() {
+        let (left, right) = (i64::from(left), i64::from(right));
+        let (first, last) = selected.get(index).copied().unwrap_or((left, right));
+        let valid = left.min(right)..=left.max(right);
+        if !valid.contains(&first) || !valid.contains(&last)
+            || first != last && (index + 1 < selected.len() || (first < last) != (left < right))
+        {
+            return None;
+        }
+        high += (first - right).abs() * stride;
+        low += (last - right).abs() * stride;
+        stride *= (left - right).abs() + 1;
+        if stride > MAX_PORT_WIDTH as i64 {
+            return None;
+        }
+    }
+    Some((high, low))
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Serialize)]
@@ -213,6 +272,13 @@ pub struct InputPortSite<'a> {
     pub width: u64,
 }
 
+pub struct SelectedPortSite<'a> {
+    pub from: (&'a str, &'a str),
+    pub to: (&'a str, &'a str),
+    pub file: &'a str,
+    pub line: u32,
+}
+
 struct Formal {
     name: String,
     ordinal: u64,
@@ -226,6 +292,61 @@ enum PortKey<'a> {
 }
 
 impl Session {
+    /// Match a named NPI element to exactly one elaborated, fixed-width
+    /// connection. Both endpoint scopes and the instantiation site must agree.
+    pub fn resolve_selected_ports(
+        &mut self,
+        query: &str,
+        sites: &[SelectedPortSite<'_>],
+    ) -> io::Result<Vec<Option<serde_json::Value>>> {
+        let scan = self.port_links(query)?;
+        if scan.truncated {
+            return Ok(vec![None; sites.len()]);
+        }
+        let mut candidates = HashMap::new();
+        for link in &scan.links {
+            let Some(from) = &link.from else { continue };
+            if from.selected_element.is_none() && link.to.selected_element.is_none()
+                || from.shape.is_none() || link.to.shape.is_none()
+                || link.select_index.is_some() || link.target_select_index.is_some()
+                || link.conversion.is_some()
+            {
+                continue;
+            }
+            let key = (link.file.as_str(), link.line, from.instance.as_str(), link.to.instance.as_str());
+            candidates.entry(key).or_insert_with(Vec::new).push((link, from));
+        }
+        Ok(sites.iter().map(|site| {
+            let key = (site.file, site.line, site.from.0, site.to.0);
+            let mut matches = candidates.get(&key)?.iter().filter(|(link, from)| {
+                from.matches_port_name(site.from.1) && link.to.matches_port_name(site.to.1)
+            });
+            let (link, _) = matches.next()?;
+            matches.next().is_none().then(|| serde_json::json!(link))
+        }).collect())
+    }
+
+    /// NPI can return `bus[1]` as the name of the parent of `[7:4]`.
+    /// Only combine these selectors when the base is a verified packed array.
+    pub fn packed_port_selection(
+        &mut self,
+        instance: &str,
+        signal: &str,
+        range: Option<[i32; 2]>,
+        file: &str,
+        line: u32,
+    ) -> Option<(String, [i32; 2])> {
+        let (name, indices) = values::indices(signal).ok()?;
+        let path = format!("{instance}.{name}");
+        let (_, dimensions, _) = self.checked_packed_declaration(&path, instance, file, line)?;
+        let mut selected: Vec<_> = indices.into_iter().map(|i| (i, i)).collect();
+        if let Some([left, right]) = range {
+            selected.push((i64::from(left), i64::from(right)));
+        }
+        let (left, right) = packed_offsets(&dimensions, &selected)?;
+        Some((name.to_owned(), [left as i32, right as i32]))
+    }
+
     pub fn resolve_port_gaps(
         &mut self,
         query: &str,
@@ -290,10 +411,14 @@ impl Session {
             let Some(shape) = link.to.shape else {
                 continue;
             };
+            // NPI can leave a parameterized part select unresolved even when
+            // the elaborated connection is a fixed slice of the same base.
+            let fixed_slice = link.from.as_ref().is_some_and(|from| from.range.is_some())
+                && link.conversion.is_none();
             if link.to.field.is_some()
                 || link.to.bit.is_some()
                 || link.to.range.is_some()
-                || (link.expression.is_none() && link.select_index.is_none())
+                || (link.expression.is_none() && link.select_index.is_none() && !fixed_slice)
             {
                 continue;
             }
@@ -782,6 +907,57 @@ impl Session {
         Ok(Some(endpoint))
     }
 
+    fn struct_port_member(
+        &mut self, view: &View, unit: u32, caller: usize, expression: u64,
+    ) -> io::Result<Option<Endpoint>> {
+        let declaration = view.pointer_required(expression + 48)?;
+        let Some((mut endpoint, owner)) = self.direct_actual(view, unit, caller, declaration)? else {
+            return Ok(None);
+        };
+        if view.string(view.pointer_required(expression + 24)?)? != endpoint.signal {
+            return Ok(None);
+        }
+        let reference = view.pointer_required(expression + 40)?;
+        if !matches!(view.uint(reference, 4)?, 0x2004013e | 0x2024013e)
+            || view.pointer(reference + 32)? != Some(expression)
+            || view.pointer(reference + 40)?.is_some()
+            || view.pointer(reference + 56)?.is_some()
+        {
+            return Ok(None);
+        }
+        let name = view.string(view.pointer_required(reference + 24)?)?;
+        let Some(field) = self.port_struct_member(owner, view, declaration, reference, name)? else {
+            return Ok(None);
+        };
+        let Some(key) = view.pointer(expression + 56)? else {
+            if view.uint(declaration + 28, 4)? & 0x4000 != 0 {
+                return Ok(None);
+            }
+            endpoint.field = Some(name.to_owned());
+            endpoint.shape = Some(PortShape { bounds: (field.0 - field.1, 0), two_state: false });
+            return Ok(Some(endpoint));
+        };
+        // `array[index].member` stores the selector on the base reference.
+        // Check both the reference and the layout before flattening it.
+        let Some((base, selector)) = Selection::read(view, key)? else { return Ok(None) };
+        if base != expression {
+            return Ok(None);
+        }
+        let value = self.resolve_value(owner, &endpoint.signal)?;
+        let &[[left, right], _] = value.packed_dimensions.as_slice() else { return Ok(None) };
+        let mut eval = |key| self.port_index(caller, view, unit, key);
+        let Some((first, last, true)) = selector.indices((left.into(), right.into()), &mut eval) else {
+            return Ok(None);
+        };
+        let Some(bounds) = packed_offsets(&value.packed_dimensions, &[(first, last), field]) else {
+            return Ok(None);
+        };
+        endpoint.range = Some([bounds.0 as i32, bounds.1 as i32]);
+        endpoint.selected_element = Some((vec![first], Some(name.to_owned())));
+        endpoint.shape = Some(PortShape { bounds, two_state: false });
+        Ok(Some(endpoint))
+    }
+
     fn struct_port_concat(
         &mut self, view: &View, unit: u32, caller: usize, expression: u64,
         internal: Endpoint, shape: PortShape,
@@ -805,25 +981,14 @@ impl Session {
             {
                 return Ok(None);
             }
-            let declaration = view.pointer_required(child + 48)?;
-            let Some((mut endpoint, owner)) = self.direct_actual(view, unit, caller, declaration)? else {
+            let Some(endpoint) = self.struct_port_member(view, unit, caller, child)? else {
                 return Ok(None);
             };
-            if view.string(view.pointer_required(child + 24)?)? != endpoint.signal {
-                return Ok(None);
-            }
-            let reference = view.pointer_required(child + 40)?;
-            if !matches!(view.uint(reference, 4)?, 0x2004013e | 0x2024013e)
-                || view.pointer(reference + 32)? != Some(child)
-            {
-                return Ok(None);
-            }
-            let name = view.string(view.pointer_required(reference + 24)?)?;
-            let Some((width, two_state)) = self.port_struct_member(owner, view, declaration, reference, name)? else {
+            let (Some(name), Some(member_shape)) = (&endpoint.field, endpoint.shape) else {
                 return Ok(None);
             };
             let first = consumed;
-            consumed += width;
+            consumed += member_shape.width();
             if consumed > shape.width() || !members.insert((endpoint.instance.clone(), endpoint.signal.clone(), name.to_owned())) {
                 return Ok(None);
             }
@@ -832,8 +997,6 @@ impl Session {
             let (Ok(start), Ok(end)) = (i32::try_from(start), i32::try_from(end)) else {
                 return Ok(None);
             };
-            endpoint.field = Some(name.to_owned());
-            endpoint.shape = Some(PortShape { bounds: (width as i64 - 1, 0), two_state });
             let mut slice = internal.clone();
             slice.range = Some([start, end]);
             slice.shape = Some(PortShape { bounds: (i64::from(start), i64::from(end)), two_state: shape.two_state });
@@ -966,6 +1129,9 @@ impl Session {
         expression: u64,
         writable: bool,
     ) -> io::Result<Option<Endpoint>> {
+        if view.uint(expression, 4)? == 0x31013e {
+            return self.struct_port_member(view, unit, caller, expression);
+        }
         if let Some((mut endpoint, owner)) = self.direct_actual(view, unit, caller, expression)? {
             endpoint.shape = self
                 .resolve_value(owner, &endpoint.signal)
@@ -974,7 +1140,7 @@ impl Session {
                 .and_then(PortShape::whole);
             return Ok(Some(endpoint));
         }
-        let Some((base, selection)) = Selection::read(view, expression)? else {
+        let Some((base, selectors)) = Selection::port_selectors(view, expression)? else {
             return Ok(None);
         };
         let Some((mut endpoint, owner)) = self.direct_actual(view, unit, caller, base)? else {
@@ -983,10 +1149,33 @@ impl Session {
         let Ok(actual) = self.resolve_value(owner, &endpoint.signal) else {
             return Ok(None);
         };
+        let mut eval = |key| self.port_index(caller, view, unit, key);
+        if !actual.packed_dimensions.is_empty() {
+            let dimensions = &actual.packed_dimensions;
+            let mut selected = Vec::new();
+            for (index, selector) in selectors.iter().enumerate() {
+                let Some(&[left, right]) = dimensions.get(index) else { return Ok(None) };
+                let bounds = (i64::from(left), i64::from(right));
+                let Some((first, last, bit)) = selector.indices(bounds, &mut eval) else {
+                    return Ok(None);
+                };
+                if !bit && index + 1 < selectors.len() {
+                    return Ok(None);
+                }
+                selected.push((first, last));
+            }
+            let Some(bounds) = packed_offsets(dimensions, &selected) else { return Ok(None) };
+            if selectors.iter().all(|s| matches!(s, Selection::Bit(_) | Selection::BitExpression(_))) {
+                endpoint.selected_element = Some((selected.iter().map(|&(first, _)| first).collect(), None));
+            }
+            endpoint.range = Some([bounds.0 as i32, bounds.1 as i32]);
+            endpoint.shape = Some(PortShape { bounds, two_state: actual.two_state });
+            return Ok(Some(endpoint));
+        }
+        let &[selection] = selectors.as_slice() else { return Ok(None) };
         let Some(bounds) = actual.packed else {
             return Ok(None);
         };
-        let mut eval = |key| self.port_index(caller, view, unit, key);
         let (left, right, bit) = match selection.indices(bounds, &mut eval) {
             Some(selection) => selection,
             None => {
@@ -1101,6 +1290,8 @@ impl Session {
                 }
                 0x0e0023..=0x220023 => values::operands(view, expression, 2)?,
                 0x270023 => values::operands(view, expression, 3)?,
+                // A static type cast reads its value operand, not the type name.
+                0x4f0023 => vec![values::operands(view, expression, 2)?[0]],
                 _ => return Ok(false),
             }
         };
@@ -1153,6 +1344,35 @@ pub(super) enum Selection {
 }
 
 impl Selection {
+    fn port_selectors(view: &View, key: u64) -> io::Result<Option<(u64, Vec<Self>)>> {
+        if view.uint(key, 4)? & 0xffff80ff != 0x370023 {
+            return Ok(Self::read(view, key)?.map(|(base, index)| (base, vec![index])));
+        }
+        // A multidimensional select stores the final selector first, then
+        // the declaration and the earlier coordinates in declaration order.
+        let operands = values::operand_list(view, key + 24, None)?;
+        let [last, base, prefix @ ..] = operands.as_slice() else { return Ok(None) };
+        if !(1..8).contains(&prefix.len()) || view.pointer(key + 48)? != Some(*base) {
+            return Ok(None);
+        }
+        let mut selectors = Vec::with_capacity(prefix.len() + 1);
+        for &part in prefix.iter().chain([last]) {
+            let Some((operand, selector)) = Self::read(view, part)? else { return Ok(None) };
+            // A compact coordinate links to its parent at +8. An expression
+            // has its own operand list with a placeholder for the outer base.
+            let linked = match view.uint(part, 1)? {
+                0x24 | 0x25 => view.pointer(part + 8)? == Some(key),
+                0x23 => view.pointer(part + 16)? == Some(key) && view.uint(operand, 4)? == 0x10023,
+                _ => false,
+            };
+            if !linked {
+                return Ok(None);
+            }
+            selectors.push(selector);
+        }
+        Ok(Some((*base, selectors)))
+    }
+
     pub(super) fn read(view: &View, key: u64) -> io::Result<Option<(u64, Self)>> {
         let header = view.uint(key, 4)?;
         let opcode = header & 0xffff80ff;

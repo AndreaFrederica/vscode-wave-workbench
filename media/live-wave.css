@@ -87,7 +87,7 @@ body.live-drop { outline: 2px solid var(--vscode-focusBorder); outline-offset: -
   padding: 0 6px;
   border-block-end: 1px solid var(--border);
 }
-.name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.name { flex: 1; direction: rtl; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .value {
   color: var(--vscode-charts-blue, var(--vscode-foreground));
   font: 12px var(--vscode-editor-font-family, monospace);

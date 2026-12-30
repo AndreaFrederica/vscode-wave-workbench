@@ -401,21 +401,17 @@ impl Templates {
     }
 
     pub(super) fn selected_atom(&self, name: String, key: u32) -> io::Result<Atom> {
-        if key == 0 {
-            return Ok(Atom {
-                name,
-                width: 1,
-                supported: true,
-                real: false,
-                std_logic: false,
-                aggregates: Vec::new(),
-            });
-        }
-        if !matches!(self.get(key)?, Template::Packed(_, _)) {
+        // Selected variables use the low byte directly for primitives, e.g.
+        // logic (0) and bit (4). Packed type IDs start at 0x100.
+        let value = if let Ok(dtype) = u8::try_from(key) {
+            ValueType::Primitive(dtype)
+        } else if matches!(self.get(key)?, Template::Packed(_, _)) {
+            ValueType::Template(key)
+        } else {
             return Err(invalid("Unsupported type in FSDB selected variable"));
-        }
+        };
         let mut atoms = Vec::new();
-        self.expand(&name, ValueType::Template(key), false, &mut Vec::new(), &mut atoms)?;
+        self.expand(&name, value, false, &mut Vec::new(), &mut atoms)?;
         atoms
             .pop()
             .ok_or_else(|| invalid("Missing FSDB selected variable type"))
@@ -479,20 +475,14 @@ impl Templates {
                 });
             }
             Template::Enum(value) => self.expand(name, *value, class_member, active, atoms)?,
-            Template::Aggregate(members, _) => {
-                for member in members {
-                    let path = if class_member {
-                        format!("{name}.{}", member.name)
-                    } else {
-                        member.name.clone()
-                    };
-                    self.expand(&path, member.value, class_member, active, atoms)?;
-                }
-            }
-            Template::Record(members) => {
+            Template::Aggregate(members, _) | Template::Record(members) => {
                 let start = atoms.len();
                 for member in members {
-                    let path = format!("{name}.{}", member.name);
+                    let path = if name.is_empty() {
+                        member.name.clone()
+                    } else {
+                        format!("{name}.{}", member.name)
+                    };
                     self.expand(&path, member.value, class_member, active, atoms)?;
                 }
                 for atom in &mut atoms[start..] {

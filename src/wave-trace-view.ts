@@ -5,9 +5,11 @@
 
 import type { WaveTick } from "./shared/wave-tick";
 import type { Viewer } from "./viewer";
-import type { Signal, WaveState } from "./shared/protocol";
+import type { Signal, SignalTraceMode, WaveState } from "./shared/protocol";
 import type * as vscode from "vscode";
 import * as path from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
+import type { TraceJobStatus } from "./wave-trace-jobs";
 
 import { type TraceProjectSelection } from "./project";
 import { findSignal } from "./signal-lookup";
@@ -26,6 +28,8 @@ import {
   observationReport,
   selectionText,
   traceSignalScope,
+  traceSignalName,
+  traceSignalPath,
   traceContinuationTimeout,
   temporalTraceReferences,
   temporalWaveformSignals,
@@ -69,6 +73,11 @@ import {
   type TraceContinuationState,
   type TraceSnapshot,
 } from "./wave-trace-continuation";
+import { signalDrivers, signalExplanation, type PresentSignalTrace } from "./wave-signal-report";
+import { traceableLiveSnapshot } from "./wave-live-tools";
+import { liveXCauses } from "./wave-live-x";
+import { previewXCauses, xDiagrams, type SignalXPreview } from "./wave-x-report";
+import type { WaveToolHandler } from "./wave-tools";
 
 type VSCodeApi = typeof vscode;
 export function createWaveTraceView(
@@ -76,6 +85,7 @@ export function createWaveTraceView(
   {
     context,
     getCurrent,
+    getAutomation,
     getLive,
     analyses,
     output,
@@ -86,6 +96,7 @@ export function createWaveTraceView(
   }: {
     context: vscode.ExtensionContext;
     getCurrent: GetViewer;
+    getAutomation: () => WaveToolHandler | undefined;
     getLive: () => LiveTraceSession | undefined;
     analyses: WaveAnalysis;
     output: vscode.OutputChannel;
@@ -110,6 +121,7 @@ export function createWaveTraceView(
     bindStaticFrontier,
     focusWaveTrace,
     traceWaveContext,
+    traceWaveX,
     verifyWaveTrace,
     traceExecutionComparisonReport,
     traceLiveContext,
@@ -203,7 +215,7 @@ export function createWaveTraceView(
       root &&
       [
         traceSignalScope(root),
-        root.name +
+        traceSignalName(root) +
           selectionText(trace.bitSelection?.range, trace.bitSelection?.bit),
       ]
         .filter(Boolean)
@@ -507,8 +519,8 @@ export function createWaveTraceView(
           dumpScope(viewer, scope) +
             "." +
             (bit === undefined
-              ? subject.name
-              : declaredSignalName(subject.name) +
+              ? traceSignalName(subject)
+              : declaredSignalName(traceSignalName(subject)) +
                 selectionText(undefined, bit));
         const backend = viewer.backend;
         const signal = await findSignal(backend, name, ".");
@@ -538,14 +550,11 @@ export function createWaveTraceView(
         report(error);
       }
     },
-    async ({ instance, name }) => {
-      await vscode.env.clipboard.writeText(
-        instance ? instance + "." + name : name,
-      );
-    },
+    async (subject) => vscode.env.clipboard.writeText(traceSignalPath(subject)),
     async (subject, direction, point, packedSelection, continuationSignal) => {
       try {
-        const { instance, name, declaration } = subject;
+        const { instance, declaration } = subject;
+        const name = traceSignalName(subject);
         const selectionAtStart = traceSelection;
         const snapshot = traceSnapshot;
         const viewer =
@@ -765,10 +774,148 @@ export function createWaveTraceView(
     ),
   );
 
+  const presentSignalTrace: PresentSignalTrace<Viewer> = async (
+    viewer, report, preview, graph, executionFile, previewMarkdown, indexFile,
+  ) => {
+    if (viewer?.disposed) return;
+    if (viewer && preview) {
+      resetTraceContext();
+      traceViewer = viewer;
+      liveTraceRecording = report.mode === "live" ? executionFile : undefined;
+      await showWaveEvidence(preview.result.trace, "drivers", preview.context, {
+        ...graph,
+        wave: { viewer, backend: viewer.backend, result: preview.result, fullname: report.signal },
+        executionFile: report.mode === "live" ? undefined : executionFile,
+      });
+    }
+    const document = indexFile
+      ? await vscode.workspace.openTextDocument(vscode.Uri.file(indexFile))
+      : await vscode.workspace.openTextDocument({
+          language: "markdown",
+          content: report.report,
+        });
+    await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
+    if (previewMarkdown) {
+      // Invoking the command activates VS Code's Markdown extension on first use.
+      try {
+        await vscode.commands.executeCommand("markdown.showPreview", document.uri);
+      } catch (error) {
+        void vscode.window.showWarningMessage(`Opened the trace source. Markdown preview failed. ${error}`);
+      }
+    }
+  };
+
+  async function watchTraversal(
+    run: WaveToolHandler,
+    state: TraceJobStatus,
+    progress: vscode.Progress<{ message?: string }>,
+    signal: AbortSignal,
+  ) {
+    const { jobId } = state;
+    const chinese = vscode.env.language.startsWith("zh");
+    const phases = chinese
+      ? { preparing: "准备工程", timing: "时间因果", upstream: "上游", downstream: "下游", report: "汇总证据", export: "导出报告" }
+      : { preparing: "Preparing", timing: "Timing", upstream: "Drivers", downstream: "Loads", report: "Summarizing", export: "Exporting" };
+    try {
+      while (state.status === "running" || state.status === "cancelling") {
+        const counts = (["timing", "upstream", "downstream"] as const).flatMap((direction) => {
+          const part = state.progress[direction];
+          if (!part) return [];
+          return [chinese
+            ? `${phases[direction]}已查 ${part.queried}，待查 ${part.remaining}`
+            : `${phases[direction]} ${part.queried} queried, ${part.remaining} pending`];
+        });
+        if (!Object.hasOwn(state.progress, state.phase)) counts.unshift(phases[state.phase]);
+        progress.report({ message: counts.join(" · ") });
+        await wait(500, undefined, { signal });
+        state = await run("wave_trace_job", { jobId }, signal) as TraceJobStatus;
+      }
+      if (state.status === "failed") throw Error(state.error);
+    } finally {
+      if (signal.aborted)
+        await run("wave_trace_job", { jobId, action: "cancel" }, new AbortController().signal);
+    }
+  }
+
+  async function showTraceReport(
+    viewer: Viewer,
+    fullname: string,
+    mode: "report" | "exportReport" | "exportReachable" | "recordedReport" | "liveReport" | "vcsWatches",
+    tick?: string,
+    executionFile?: string,
+    changeOrder?: number,
+  ) {
+    const live = mode === "liveReport" ? getLive() : undefined;
+    if (mode === "liveReport") {
+      if (!live) throw Error("Start a live simulation harness first.");
+      const snapshot = traceableLiveSnapshot(live);
+      if (!snapshot) throw Error("Pause at the end of a simulation time slot to trace a signal.");
+      tick = snapshot.tick;
+    }
+    const planWatches = mode === "vcsWatches";
+    if (!planWatches && tick === undefined) throw Error("Set cursor A before tracing a signal.");
+    if (mode === "recordedReport" || mode === "liveReport") {
+      const chinese = vscode.env.language.startsWith("zh");
+      const choice = await vscode.window.showQuickPick([
+        { mode: "report", label: chinese ? "预览追踪报告" : "Preview trace report" },
+        { mode: "exportReport", label: chinese ? "导出详细报告…" : "Export detailed report…" },
+        { mode: "exportReachable", label: chinese ? "追踪全部可达分支并导出…" : "Trace all reachable branches and export…" },
+      ] as const, { title: `${fullname} @ ${tick}` });
+      if (!choice || viewer.disposed) return;
+      mode = choice.mode;
+    }
+    await viewer.ready;
+    if (viewer.disposed) return;
+    if (!viewer.kdb) await viewer.attachKdb();
+    if (viewer.disposed || !viewer.kdb) return;
+    let reportDirectory: string | undefined;
+    if (mode !== "report") {
+      const selected = await vscode.window.showOpenDialog({
+        title: "Choose a folder for the RTL trace report",
+        canSelectFolders: true,
+        canSelectFiles: false,
+        canSelectMany: false,
+        defaultUri: vscode.Uri.file(path.dirname(viewer.uri.fsPath)),
+      });
+      if (viewer.disposed || !selected?.length) return;
+      reportDirectory = selected[0].fsPath;
+    }
+    const run = getAutomation() ?? analyses.tools(
+      path.dirname(viewer.uri.fsPath), () => viewer, undefined, presentSignalTrace,
+    );
+    const background = planWatches || mode === "exportReachable";
+    const title = planWatches
+      ? (vscode.env.language.startsWith("zh") ? "生成 VCS 采样清单 · " : "Planning VCS watches · ") + fullname
+      : `Tracing ${fullname} @ ${tick}`;
+    await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title, cancellable: true },
+      async (progress, token) => {
+        const operation = new AbortController();
+        const cancel = token.onCancellationRequested(() => operation.abort());
+        try {
+          if (token.isCancellationRequested) return;
+          const result = await run("wave_trace_signal", {
+            waveform: viewer.uri.fsPath, signal: fullname,
+            ...(planWatches ? { mode: "static", includeLoads: false, vcsWatch: {} } : { tick, changeOrder }),
+            liveSessionId: live?.id,
+            executionLog: executionFile, detail: "full", preview: true, reportDirectory,
+            background,
+          }, operation.signal);
+          if (background)
+            await watchTraversal(run, result as TraceJobStatus, progress, operation.signal);
+        } catch (error) {
+          if (!operation.signal.aborted) throw error;
+        } finally {
+          cancel.dispose();
+        }
+      },
+    );
+  }
+
   async function showSignalTrace(
     viewer: Viewer,
     fullname: string,
-    mode: TraceDirection | "context" | "recordedContext" | "execution" | "live",
+    mode: SignalTraceMode | "live",
     tick?: string,
     executionFile?: string,
     changeOrder?: number,
@@ -776,7 +923,7 @@ export function createWaveTraceView(
     openReport = true,
   ) {
     if (
-      (mode === "execution" || mode === "recordedContext") &&
+      (mode === "execution" || mode === "recordedContext" || mode === "recordedReport") &&
       !executionFile
     ) {
       if (tick === undefined)
@@ -790,6 +937,12 @@ export function createWaveTraceView(
       )?.[0];
       if (!filename || viewer.disposed) return;
       executionFile = filename.fsPath;
+    }
+    if (
+      mode === "report" || mode === "recordedReport" || mode === "liveReport" ||
+      mode === "exportReport" || mode === "exportReachable" || mode === "vcsWatches"
+    ) {
+      return showTraceReport(viewer, fullname, mode, tick, executionFile, changeOrder);
     }
     if (mode === "execution") {
       await viewer.ready;
@@ -907,7 +1060,10 @@ export function createWaveTraceView(
     const withContext = mode === "context" || mode === "recordedContext";
     const followStatic =
       followContinuations && (mode === "drivers" || mode === "loads");
-    const traceOptions = followContinuations ? continuationOptions : {};
+    const traceOptions = {
+      ...(followContinuations ? continuationOptions : {}),
+      ...((mode === "drivers" || mode === "loads") && { allowUndumped: true as const }),
+    };
     const request = resetTraceContext();
     const assertActive = () => {
       if (request !== traceSelection)
@@ -918,7 +1074,8 @@ export function createWaveTraceView(
     traceExplorer.setMessage(
       [
         "正在追踪 · " +
-          traceModeLabel(direction, withContext ? tick : undefined),
+          traceModeLabel(direction, live ? tick ?? live.status().snapshot?.tick : withContext ? tick : undefined,
+            undefined, !!live),
         fullname,
         "波形 " + path.basename(viewer.uri.fsPath),
       ].join("\n"),
@@ -943,13 +1100,11 @@ export function createWaveTraceView(
             token,
           );
           if (
-            !live &&
             !token.isCancellationRequested &&
-            (!withContext ||
-              followContinuations ||
-              result.trace.signals.some((signal) => signal.modportAlias))
+            (!live || /\[\s*-?\d+\s*:\s*-?\d+\s*\]$/.test(fullname))
           )
-            result = await focusWaveTrace(viewer, result, fullname, direction);
+            result = await focusWaveTrace(viewer, result, fullname, direction,
+              withContext ? "temporal" : "static");
           if (
             request !== traceSelection ||
             token.isCancellationRequested ||
@@ -963,7 +1118,7 @@ export function createWaveTraceView(
               : undefined;
           result = {
             ...result,
-            trace: await bindStaticFrontier(viewer, result, bindings?.bindings),
+            trace: await bindStaticFrontier(viewer, result, bindings),
           };
           const sampling = new AbortController();
           const cancelSampling = token.onCancellationRequested(() =>
@@ -975,6 +1130,7 @@ export function createWaveTraceView(
           let liveEvidence:
             | Awaited<ReturnType<typeof traceLiveContext>>
             | undefined;
+          let xPreview: SignalXPreview | undefined;
           let appendix: string | undefined;
           let combinedTemporal:
             | ReturnType<typeof mergeTemporalContinuationGraph>
@@ -985,7 +1141,8 @@ export function createWaveTraceView(
           let continuation: TraceContinuationState | undefined;
           let staticContinuation: StaticContinuationState | undefined;
           try {
-            if (live)
+            const limits = changeOrder === undefined ? undefined : { changeOrder };
+            if (live) {
               liveEvidence = await traceLiveContext(
                 viewer,
                 result,
@@ -994,22 +1151,34 @@ export function createWaveTraceView(
                 undefined,
                 executionFile,
                 undefined,
-                undefined,
+                limits,
                 tick,
               );
-            else if (bindings && tick !== undefined)
+              if (openReport) {
+                const x = await liveXCauses(result.trace, liveEvidence, live, sampling.signal);
+                if (x) xPreview = previewXCauses(x, 16, vscode, viewer,
+                  result.trace.simulationProject?.workingDirectory ?? path.dirname(viewer.uri.fsPath));
+              }
+            } else if (bindings && tick !== undefined) {
+              const verification = await verifyWaveTrace(viewer, result);
               evidence = await traceWaveContext(
                 viewer,
                 result,
                 tick,
                 "auto",
-                await verifyWaveTrace(viewer, result),
+                verification,
                 bindings,
                 sampling.signal,
                 executionFile,
                 undefined,
-                changeOrder === undefined ? undefined : { changeOrder },
+                limits,
               );
+              if (openReport) {
+                const x = await traceWaveX(viewer, result, evidence, sampling.signal, verification, executionFile, undefined, limits);
+                if (x) xPreview = previewXCauses(x, 16, vscode, viewer,
+                  result.trace.simulationProject?.workingDirectory ?? path.dirname(executionFile ?? viewer.uri.fsPath));
+              }
+            }
             const context = liveEvidence?.context ?? evidence?.context;
             if (followStatic && continuationDeadline) {
               const state = await createStaticWalk(
@@ -1130,6 +1299,15 @@ export function createWaveTraceView(
           liveTraceRecording = live ? executionFile : undefined;
           const baseReport =
             traceReport(result.trace, direction, fullname) +
+            (liveEvidence || evidence
+              ? "\n\n" + signalExplanation(fullname, signalDrivers({
+                  ...result.trace,
+                  signal: fullname,
+                  context: liveEvidence?.context ?? evidence?.context,
+                  execution: evidence?.execution,
+                }, liveEvidence ?? evidence, xPreview), vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+                  xPreview?.causes.length ? xDiagrams(fullname, xPreview) : []) + "\n"
+              : "") +
             (liveEvidence
               ? liveTraceReport(liveEvidence, result.trace)
               : (evidence
@@ -1230,6 +1408,11 @@ export function createWaveTraceView(
     ["traceWaveDrivers", "drivers"],
     ["traceWaveLoads", "loads"],
     ["traceWaveAtCursor", "context"],
+    ["traceSignalReport", "report"],
+    ["traceRecordedReport", "recordedReport"],
+    ["exportSignalReport", "exportReport"],
+    ["exportReachableTrace", "exportReachable"],
+    ["exportVcsWatches", "vcsWatches"],
   ] as const) {
     context.subscriptions.push(
       vscode.commands.registerCommand("waveWorkbench." + command, async () => {
@@ -1258,7 +1441,7 @@ export function createWaveTraceView(
           });
           const fullname = [selected.scope, name].filter(Boolean).join(".");
           let tick = viewer.rtlCursor?.tick;
-          if (mode === "context" && tick === undefined) {
+          if (mode !== "drivers" && mode !== "loads" && mode !== "vcsWatches" && tick === undefined) {
             const view: WaveState = await viewer.ui("snapshot");
             if (viewer.disposed) return;
             tick = view.cursorA;
@@ -1287,6 +1470,7 @@ export function createWaveTraceView(
 
   return {
     showSignalTrace,
+    presentSignalTrace,
     refreshTraceCursor,
     clearTraceContinuation,
     clearViewerTrace,

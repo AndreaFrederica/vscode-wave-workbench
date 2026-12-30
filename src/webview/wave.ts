@@ -5,6 +5,7 @@
 
 import { isAxiDecoder } from "../shared/axi-decoder";
 import { localize } from "../shared/localization";
+import { managedWaveMarkers, managedWaveRows, type ManagedWavePatch } from "../shared/managed-wave-view";
 import { getElement as $ } from "./dom";
 import { protocolWorkspace, type ProtocolLayout } from "./protocol-workspace";
 import { transactionView } from "./transaction-view";
@@ -45,6 +46,7 @@ import {
   type UartOptions,
 } from "../shared/uart";
 import * as WaveSignal from "../shared/signals";
+import type { SignalTraceMode, XTraceMode } from "../shared/protocol";
 import {
   decodeWord,
   normalizeAnnotation,
@@ -633,7 +635,9 @@ function applyTrackLayout() {
   const tracks = $("tracks");
   tracks.style.setProperty("--wave-row-height", rowHeight + "px");
   const namesWidth =
-    namesFraction === undefined ? "280px" : namesFraction * 100 + "%";
+    namesFraction === undefined
+      ? "var(--wave-default-names-width, 280px)"
+      : namesFraction * 100 + "%";
   tracks.style.setProperty("--wave-names-width", namesWidth);
   $("decoderTracks").style.setProperty("--wave-names-width", namesWidth);
   $("uvmSequenceTracks").style.setProperty("--wave-names-width", namesWidth);
@@ -946,11 +950,19 @@ function rowAtPixel(pixel: number) {
   }
   return low;
 }
+const managedCatalog = $("managedCatalog");
+managedCatalog.onclick = () => {
+  const show = managedCatalog.getAttribute("aria-expanded") !== "true";
+  managedCatalog.setAttribute("aria-expanded", String(show));
+  if (show) $("catalogPanel").open = true;
+};
 function rebuildRows() {
   displayRows = [];
   const groups = new Map(groupOrder.map((name) => [name, []])),
     loose = [];
+  let hasManagedRows = false;
   chosen.forEach((s, index) => {
+    if ("managedPath" in s) hasManagedRows = true;
     if (s.group) {
       if (!groups.has(s.group)) {
         groups.set(s.group, []);
@@ -959,6 +971,9 @@ function rebuildRows() {
       groups.get(s.group).push(index);
     } else loose.push(index);
   });
+  document.body.classList.toggle("managed-wave", hasManagedRows);
+  if (!hasManagedRows && managedCatalog.getAttribute("aria-expanded") === "true")
+    managedCatalog.setAttribute("aria-expanded", "false");
   function flatten(indices) {
     const set = new Set(indices.map((i) => key(chosen[i]))),
       children = new Map();
@@ -1564,9 +1579,9 @@ function add(signal) {
   selectedKeys = new Set([key(signal)]);
   request();
 }
-function request() {
+function request(transient = false) {
   rebuildRows();
-  persist();
+  persist(transient);
   render();
 }
 const liveFollow = $("liveFollow") as HTMLInputElement;
@@ -2108,8 +2123,11 @@ function updateValueSplit() {
   const width = signalNames.clientWidth;
   const minimum = 56;
   const maximum = Math.max(minimum, width - 76);
+  const defaultWidth = document.body.classList.contains("managed-wave")
+    ? Math.min(90, Math.round(width * 0.34))
+    : 90;
   const requested =
-    valueFraction === undefined ? 90 : Math.round(width * valueFraction);
+    valueFraction === undefined ? defaultWidth : Math.round(width * valueFraction);
   const valueWidth = Math.min(maximum, Math.max(minimum, requested));
   signalNames.style.setProperty("--wave-value-width", valueWidth + "px");
   valueSplit.setAttribute("aria-valuemin", String(minimum));
@@ -3017,7 +3035,7 @@ function source(target = "declaration") {
 }
 function postRtlTrace(
   signal: Signal | undefined,
-  mode: "drivers" | "loads" | "context" | "recordedContext" | "execution",
+  mode: SignalTraceMode | XTraceMode,
   followContinuations = false,
 ) {
   if (!signal || signal.definition)
@@ -3029,7 +3047,8 @@ function postRtlTrace(
       "." +
       WaveSignal.label({ ...signal, displayName: undefined }),
     mode,
-    tick: String(cursorA),
+    ...(mode === "liveReport" || mode === "liveXCauses" || mode === "contentionRange" || mode === "vcsWatches"
+      ? {} : { tick: String(cursorA) }),
     ...(followContinuations ? { followContinuations } : {}),
   });
 }
@@ -3232,6 +3251,22 @@ function action(name) {
       operation: name === "analogUnit" ? "unit" : "threshold",
       unit: signal.unit,
     });
+  } else if (name === "traceSignalReport") {
+    postRtlTrace(chosen[active], "report");
+  } else if (name === "traceRecordedReport") {
+    postRtlTrace(chosen[active], "recordedReport");
+  } else if (name === "traceLiveReport") {
+    postRtlTrace(chosen[active], "liveReport");
+  } else if (name === "traceXCauses" || name === "traceLiveXCauses") {
+    postRtlTrace(chosen[active], name === "traceXCauses" ? "xCauses" : "liveXCauses");
+  } else if (name === "traceContentionByTimeRange") {
+    postRtlTrace(chosen[active], "contentionRange");
+  } else if (name === "exportSignalReport") {
+    postRtlTrace(chosen[active], "exportReport");
+  } else if (name === "exportReachableTrace") {
+    postRtlTrace(chosen[active], "exportReachable");
+  } else if (name === "exportVcsWatches") {
+    postRtlTrace(chosen[active], "vcsWatches");
   } else if (
     name === "traceDrivers" ||
     name === "traceStaticContinuations" ||
@@ -4163,6 +4198,26 @@ async function uiAction(name, p) {
     addSignals(p.signals, p.clear);
     request();
     return 1;
+  }
+  if (name === "managedView") {
+    const patch: ManagedWavePatch = p;
+    const rows = managedWaveRows(chosen, patch);
+    if (rows.length > MAX_SIGNALS)
+      throw Error(localize("已达到 100000 个已添加信号的会话上限"));
+    // Send pending user edits first. A temporary analysis overlay may then be
+    // added or released without changing the document's saved/dirty status.
+    if (projectTimer !== undefined) publishProjectState();
+    const current = chosen[active] && key(chosen[active]);
+    const result = managedWaveMarkers(markers, patch);
+    chosen = rows;
+    markers = result.markers;
+    active = Math.max(0, chosen.findIndex(row => key(row) === current));
+    const keys = new Set(chosen.map(key));
+    selectedKeys = new Set([...selectedKeys].filter(id => keys.has(id)));
+    if (patch.cursor !== undefined) cursorA = patch.cursor;
+    if (patch.window) setAbsoluteWindow(BigInt(patch.window.start), BigInt(patch.window.end), false, false);
+    request(true);
+    return { markers: result.applied, omitted: result.omitted };
   }
   if (name === "clear") {
     expandedBuses.clear();

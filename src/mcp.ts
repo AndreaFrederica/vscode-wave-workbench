@@ -4,13 +4,20 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
-import { serveMcpStdio, socketDirectory, validateCall } from "./mcp-stdio";
+import { socketDirectory, validateCall } from "./mcp-stdio";
+import { runMcpTransport, waveServerOptions } from "./mcp-transport";
 
 import { toolDefinitions } from "./wave-tools";
 
 type Arguments = Record<string, unknown>;
 const maxMessage = 2 * 1024 * 1024;
 const pipePrefix = "\\\\.\\pipe\\wave-workbench-";
+const hostFields = new Map([
+  ["wave_trace_graph_page", "graphCursor"],
+  ["wave_trace_graph_path", "graphCursor"],
+  ["wave_trace_resume", "continuationCursor"],
+  ["wave_trace_job", "jobId"],
+]);
 export function serveWaveMcp(
   workspace: string,
   call: (
@@ -198,33 +205,57 @@ async function connectToWorkbench(
   const pattern = windows
     ? /^([1-9]\d*)(?:-([a-f0-9]{32}))?\.pipe$/
     : /^([1-9]\d*)\.sock$/;
-  const cursorField =
-    name === "wave_trace_graph_page" || name === "wave_trace_graph_path"
-      ? "graphCursor"
-      : name === "wave_trace_resume"
-        ? "continuationCursor"
-        : undefined;
+  const cursorField = hostFields.get(name);
   const cursorHost =
     cursorField &&
     /^([1-9]\d{0,9})\.[a-f0-9-]{36}$/.exec(String(args[cursorField]))?.[1];
   const cursorUnavailable =
-    cursorField === "graphCursor"
+    cursorField === "jobId"
+      ? "This trace job is unavailable in the current host."
+      : cursorField === "graphCursor"
       ? "This trace graph cursor is unavailable. Start a new trace."
       : "This trace continuation cursor is unavailable. Start a new trace.";
   if (cursorField && !cursorHost) throw Error(cursorUnavailable);
-  async function probe(file: string) {
+  function resolveEndpoint(file: string) {
     signal.throwIfAborted();
     const candidate = pattern.exec(file);
-    if (!candidate) return;
+    if (!candidate || (cursorHost && candidate[1] !== cursorHost)) return;
     const pid = Number(candidate[1]);
     if (pid > 0x7fffffff) return;
     const record = path.join(directory, file);
     try {
       process.kill(pid, 0);
-      const endpoint = windows
-        ? readPipeRegistration(record, pid, candidate[2])
-        : { filename: record, token: undefined };
-      if (!endpoint) return;
+    } catch (error) {
+      if (["ESRCH", "EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? ""))
+        return;
+      throw error;
+    }
+    return windows
+      ? readPipeRegistration(record, pid, candidate[2])
+      : { filename: record, token: undefined };
+  }
+  type Endpoint = NonNullable<ReturnType<typeof resolveEndpoint>>;
+  const invoke = (endpoint: Endpoint) =>
+    exchange(endpoint.filename, { name, args, token: endpoint.token }, signal);
+  const entries = fs.readdirSync(directory).map(resolveEndpoint)
+    .filter((entry): entry is Endpoint => !!entry);
+  // A cursor already selects its owning host. A busy host can exceed the
+  // discovery timeout while serializing a large trace. Send the request once,
+  // using the normal tool timeout and leaving cursor validation to the host.
+  if (cursorHost && entries.length === 1) {
+    try {
+      return await invoke(entries[0]);
+    } catch (error) {
+      if (["ENOENT", "ECONNREFUSED"].includes((error as NodeJS.ErrnoException).code ?? ""))
+        throw Error(cursorUnavailable);
+      throw error;
+    }
+  }
+  // Use the normal request timeout for a single host busy opening a report.
+  // Bound discovery across windows so one stalled host cannot block the others.
+  const probeTimeoutMs = entries.length === 1 ? undefined : 3_000;
+  async function probe(endpoint: Endpoint) {
+    try {
       const result = await exchange(
         endpoint.filename,
         {
@@ -233,7 +264,7 @@ async function connectToWorkbench(
           token: endpoint.token,
         },
         signal,
-        3000,
+        probeTimeoutMs,
       );
       if (
         result &&
@@ -243,6 +274,8 @@ async function connectToWorkbench(
       )
         return { ...endpoint, result };
     } catch (error) {
+      if (entries.length === 1 && (error as NodeJS.ErrnoException).code === "ETIMEDOUT")
+        throw error;
       if (
         !(error instanceof SyntaxError) &&
         ![
@@ -260,10 +293,6 @@ async function connectToWorkbench(
         throw error;
     }
   }
-  const entries = fs.readdirSync(directory).filter((file) => {
-    const endpoint = pattern.exec(file);
-    return endpoint && (!cursorHost || endpoint[1] === cursorHost);
-  });
   const active = [];
   for (let offset = 0; offset < entries.length; offset += 8) {
     const batch = await Promise.all(
@@ -287,24 +316,17 @@ async function connectToWorkbench(
     throw Error(
       "Select an open waveform by absolute path or use a single VS Code window for this workspace",
     );
-  return name === "wave_list"
-    ? matches[0].result
-    : exchange(
-        matches[0].filename,
-        { name, args, token: matches[0].token },
-        signal,
-      );
+  return name === "wave_list" ? matches[0].result : invoke(matches[0]);
 }
 
 if (require.main === module) {
   Promise.resolve()
     .then(() => {
-      const directory = socketDirectory(process.argv[2] ?? process.cwd());
-      return serveMcpStdio(
-        "wave-workbench",
-        toolDefinitions,
-        (name, args, signal) =>
-          connectToWorkbench(directory, name, args, signal),
+      const options = waveServerOptions();
+      if (!options) return;
+      const directory = socketDirectory(options.workspace);
+      return runMcpTransport("wave-workbench", options, (name, args, signal) =>
+        connectToWorkbench(directory, name, args, signal),
       );
     })
     .catch((error) => {

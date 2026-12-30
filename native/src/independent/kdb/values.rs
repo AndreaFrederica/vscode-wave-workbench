@@ -105,6 +105,7 @@ impl Declarations {
         let lexical = flags & 0x8000 != 0 && matches!(owner.kind, "npiGenScope" | "npiNamedBegin");
         let mut type_dimensions = Vec::new();
         let mut type_parameter = false;
+        let mut enumeration = None;
         let (mut kind, width) = if header & TYPE_PARAMETER_MASK == TYPE_PARAMETER {
             ("npiTypeParameter", 1)
         } else if matches!(tag, 57 | 58) {
@@ -148,10 +149,10 @@ impl Declarations {
                 return Err(invalid("Invalid KDB port direction"));
             }
             (if direction == 2 { "npiNet" } else { "npiReg" }, 1)
-        } else if tag == 56 && dtype == 2 && flags == 0x4200
+        } else if tag == 56 && dtype == 2 && matches!(flags, 0x200 | 0x4200)
             && view.uint(key + 64, 4)? == 0x830000
         {
-            // ANSI packed output reg. The net variant sets flag 0x10.
+            // ANSI output reg. A packed range adds 0x4000 to the scalar flags.
             let port = view.pointer_required(key + 56)?;
             if view.uint(port, 1)? != 47 || view.pointer(port + 24)? != Some(key) {
                 return Err(invalid("Invalid KDB port declaration"));
@@ -174,6 +175,9 @@ impl Declarations {
             let ty = view.pointer_required(key + slot)?;
             type_parameter = view.uint(ty, 4)? & TYPE_PARAMETER_MASK == TYPE_PARAMETER;
             let (kind, width, shape) = packed_type(&view, ty, 0, &mut environment)?;
+            if kind == "enum" && !type_parameter {
+                enumeration = enum_storage(&view, ty, width, &mut environment);
+            }
             type_dimensions = shape;
             let is_input = tag == 56 && view.uint(key + 64, 4)? == 0x820000;
             let kind = match (kind, is_input) {
@@ -239,10 +243,16 @@ impl Declarations {
                 &mut environment,
             )?;
         }
-        let aggregate = matches!(kind, "npiEnumVar" | "npiStructVar" | "npiUnionVar");
+        let structure = matches!(kind, "npiStructVar" | "npiStructNet");
+        let aggregate = structure || matches!(kind, "npiEnumVar" | "npiEnumNet" | "npiUnionVar");
         let boundary = unpacked.len() + packed.len() + type_dimensions.len();
         packed.extend(type_dimensions);
-        let packed_shape = if indices.is_empty()
+        let scalar_enum = enumeration.filter(|_| boundary == 0 && indices.is_empty());
+        let packed_shape = if let Some(storage) = scalar_enum {
+            Some(storage.bounds)
+        } else if structure && boundary == 0 && indices.is_empty() {
+            Some((width as i64 - 1, 0))
+        } else if indices.is_empty()
             && unpacked.is_empty()
             && !aggregate
             && matches!(
@@ -258,9 +268,13 @@ impl Declarations {
             None
         };
         if aggregate && indices.len() > boundary {
-            packed.push((width as i64 - 1, 0));
+            packed.push(enumeration.map_or((width as i64 - 1, 0), |storage| storage.bounds));
         } else if aggregate && !packed.is_empty() && indices.is_empty() && unpacked.is_empty() {
-            kind = "npiPackedArrayVar";
+            kind = if matches!(kind, "npiStructNet" | "npiEnumNet") {
+                "npiPackedArrayNet"
+            } else {
+                "npiPackedArrayVar"
+            };
         }
         if indices.len() > unpacked.len() + packed.len()
             || indices
@@ -285,7 +299,7 @@ impl Declarations {
             } else {
                 kind = "npiRegBit";
             }
-        } else if width == 1 && !packed.is_empty() && indices.len() == packed.len() + unpacked.len()
+        } else if !aggregate && width == 1 && !packed.is_empty() && indices.len() == packed.len() + unpacked.len()
         {
             kind = match kind {
                 "npiNet" => "npiNetBit",
@@ -296,7 +310,17 @@ impl Declarations {
         let position = objects
             .declaration_position(owner.unit, key, header, sources)?
             .ok_or_else(|| invalid("KDB declaration source is unavailable"))?;
-        let packed_dimensions = if !aggregate && indices.len() == unpacked.len() && packed.len() > 1 {
+        // Append the element's own dimension after the outer packed axes.
+        // Enum bases can be ascending or have a nonzero right bound.
+        if !packed.is_empty() && indices.is_empty() && unpacked.is_empty() {
+            if structure {
+                packed.push((width as i64 - 1, 0));
+            } else if let Some(storage) = enumeration {
+                packed.push(storage.bounds);
+            }
+        }
+        let packed_dimensions = if (!aggregate || structure || enumeration.is_some() && unpacked.is_empty())
+            && indices.len() == unpacked.len() && packed.len() > 1 {
             packed.iter().map(|&(left, right)| {
                 Some([i32::try_from(left).ok()?, i32::try_from(right).ok()?])
             }).collect::<Option<Vec<_>>>().unwrap_or_default()
@@ -309,63 +333,148 @@ impl Declarations {
             scope,
             packed: packed_shape,
             packed_dimensions,
-            two_state: kind == "npiBitVar",
+            two_state: kind == "npiBitVar" || enumeration.is_some_and(|storage| storage.two_state),
             // Simple packed net and logic declarations carry signedness in the header.
             packed_signed: (packed_shape.is_some()
                 && matches!(tag, 51..=56)
                 && matches!(dtype, 2 | 7 | 8))
-                .then_some(header & 0x1000_0000 != 0),
+                .then_some(header & 0x1000_0000 != 0)
+                .or_else(|| scalar_enum.map(|storage| storage.signed)),
         })
     }
 }
 
+fn struct_type_key(node: &Node, view: &View, declaration: u64) -> io::Result<Option<u64>> {
+    let tag = view.uint(declaration, 1)?;
+    let dtype = view.uint(declaration + 2, 1)?;
+    let flags = view.uint(declaration + 28, 4)?;
+    if !matches!(tag, 55 | 56) || dtype != 15 || flags & 0x3000 != 0x1000 {
+        return Ok(None);
+    }
+    let mut slot = if tag == 56 { 72 }
+        else if flags & 0x8000 != 0 && matches!(node.kind, "npiGenScope" | "npiNamedBegin") { 64 }
+        else { 56 };
+    if flags & 0x4000 != 0 {
+        slot += 8;
+    }
+    view.pointer(declaration + slot)
+}
+
 impl super::Session {
+    pub fn packed_struct(&mut self, query: &str) -> Option<Vec<(String, usize)>> {
+        Some(self.struct_leaves(query)?.into_iter().map(|field| (field.path, field.width)).collect())
+    }
+
+    pub(super) fn struct_member(&mut self, query: &str) -> Option<super::Location> {
+        let (mut parent, _) = query.rsplit_once('.')?;
+        for _ in 0..16 {
+            let (scope, name) = parent.rsplit_once('.')?;
+            if self.names.contains_key(scope) {
+                let base = name.split('[').next()?;
+                let root = &parent[..scope.len() + 1 + base.len()];
+                let suffix = &query[root.len()..];
+                let path = suffix.strip_prefix('.').unwrap_or(suffix);
+                let leaf = self.struct_leaves(root)?.into_iter().find(|field| field.path == path)?;
+                let (mut location, _) = self.value(root).ok()?;
+                let net = matches!(location.kind, "npiStructNet" | "npiPackedArrayNet");
+                location.fullname = query.to_owned();
+                location.kind = match (net, leaf.enumeration) {
+                    (true, true) => "npiEnumNet",
+                    (true, false) => "npiNet",
+                    (false, true) => "npiEnumVar",
+                    (false, false) => "npiReg",
+                };
+                location.packed_dimensions.clear();
+                location.packed_range = leaf.range;
+                location.packed_signed = Some(leaf.signed);
+                return Some(location);
+            }
+            parent = scope;
+        }
+        None
+    }
+
+    fn struct_leaves(&mut self, query: &str) -> Option<Vec<aggregates::Leaf>> {
+        let (scope, name) = query.rsplit_once('.')?;
+        let owner = self.node(scope).ok()?;
+        let value = self.resolve_value(owner, name).ok()?;
+        let (axes, width): (&[[i32; 2]], i64) = match (value.kind, value.packed_dimensions.as_slice()) {
+            ("npiStructVar" | "npiStructNet", []) => (&[], value.packed?.0 + 1),
+            ("npiPackedArrayVar" | "npiPackedArrayNet", [axes @ .., [left, 0]]) if !axes.is_empty() =>
+                (axes, i64::from(*left) + 1),
+            _ => return None,
+        };
+        let node = &self.nodes[owner];
+        let view = self.objects.view(node.unit).ok()?;
+        let &(declaration, _) = self.declarations.scope(&view, node).ok()?.get(name)?;
+        let ty = struct_type_key(node, &view, declaration).ok()??;
+        let mut fields = Vec::new();
+        self.in_port_context(owner, node.unit, |env| {
+            aggregates::leaves(&view, ty, env, "", 0, &mut fields)
+        }).ok()?;
+        if !(1..=4096).contains(&width)
+            || fields.iter().map(|field| field.width).sum::<usize>() != width as usize
+        {
+            return None;
+        }
+        if axes.is_empty() {
+            return Some(fields);
+        }
+        // Traverse in declaration order. The final dimension describes
+        // the structure's bits, not another array index in the dump.
+        let limit = (4096 / width as usize).min(256 / fields.len());
+        let mut prefixes = vec![String::new()];
+        for &[left, right] in axes {
+            let count = usize::try_from(left.abs_diff(right)).ok()?.checked_add(1)?;
+            if count > limit / prefixes.len() {
+                return None;
+            }
+            let step = if left < right { 1 } else { -1 };
+            let mut next = Vec::with_capacity(prefixes.len() * count);
+            for prefix in prefixes {
+                for position in 0..count as i32 {
+                    let index = left + position * step;
+                    next.push(format!("{prefix}[{index}]"));
+                }
+            }
+            prefixes = next;
+        }
+        let mut leaves = Vec::with_capacity(prefixes.len() * fields.len());
+        for prefix in prefixes {
+            for field in &fields {
+                leaves.push(aggregates::Leaf {
+                    path: format!("{prefix}.{}", field.path),
+                    ..field.clone()
+                });
+            }
+        }
+        Some(leaves)
+    }
+
     pub(super) fn port_struct_member(
         &mut self, owner: usize, view: &View, declaration: u64, reference: u64, name: &str,
-    ) -> io::Result<Option<(u64, bool)>> {
+    ) -> io::Result<Option<(i64, i64)>> {
         let node = &self.nodes[owner];
-        let tag = view.uint(declaration, 1)?;
-        let dtype = view.uint(declaration + 2, 1)?;
-        let flags = view.uint(declaration + 28, 4)?;
-        if !matches!(tag, 55 | 56) || dtype != 15 || flags & 0x7000 != 0x1000 {
-            return Ok(None);
-        }
-        let slot = if tag == 56 { 72 }
-            else if flags & 0x8000 != 0 && matches!(node.kind, "npiGenScope" | "npiNamedBegin") { 64 }
-            else { 56 };
-        let mut contexts = Vec::new();
-        let mut current = Some(owner);
-        while let Some(index) = current {
-            let node = &self.nodes[index];
-            contexts.push(node);
-            current = node.parent;
-        }
-        let mut env = Environment {
-            objects: &mut self.objects,
-            contexts: &contexts,
-            unit: node.unit,
-            packages: &self.packages,
-            defaults: false,
-            frames: Vec::new(),
-        };
-        let ty = view.pointer_required(declaration + slot)?;
-        let (type_view, ty, unit) = definition(view, ty, node.unit, &mut env)?;
-        env.unit = unit;
-        let Some(field_key) = view.pointer_into(reference + 48, &type_view)? else {
-            return Ok(None);
-        };
-        let fields = aggregates::layout(&type_view, ty, &mut env, false)?;
-        let Some(field) = fields.iter().find(|field| field.key == field_key) else {
-            return Ok(None);
-        };
-        if type_view.string(type_view.pointer_required(field.key + 32)?)? != name {
-            return Ok(None);
-        }
-        Ok(Some((field.width as u64, false)))
+        let Some(ty) = struct_type_key(node, view, declaration)? else { return Ok(None) };
+        self.in_port_context(owner, node.unit, |env| {
+            let (type_view, ty, unit) = definition(view, ty, env.unit, env)?;
+            env.unit = unit;
+            let Some(field_key) = view.pointer_into(reference + 48, &type_view)? else {
+                return Ok(None);
+            };
+            let fields = aggregates::layout(&type_view, ty, env, false)?;
+            let Some(field) = fields.iter().find(|field| field.key == field_key) else {
+                return Ok(None);
+            };
+            if type_view.string(type_view.pointer_required(field.key + 32)?)? != name {
+                return Ok(None);
+            }
+            Ok(Some(((field.offset + field.width - 1) as i64, field.offset as i64)))
+        })
     }
 }
 
-fn indices(name: &str) -> io::Result<(&str, Vec<i64>)> {
+pub(super) fn indices(name: &str) -> io::Result<(&str, Vec<i64>)> {
     let start = name
         .find('[')
         .ok_or_else(|| invalid(format!("KDB declaration not found: {name}")))?;
@@ -524,28 +633,12 @@ fn packed_type(
         return Err(invalid("Unrecognized KDB imported type source"));
     }
     if raw & TYPE_PARAMETER_MASK == TYPE_PARAMETER {
-        let name = view.string(view.pointer_required(key + 32)?)?;
-        if let Some(entry) = env.entry(view, key, name)? {
-            if entry.flags != 1 || entry.kind != 11 || entry.aux != 0 || entry.trailer == 0 {
-                return Err(invalid("Invalid KDB type parameter override"));
-            }
-            let ParameterValue::Integer(unit) = entry.value else {
-                return Err(invalid("Invalid KDB type parameter source unit"));
-            };
-            let unit = u32::try_from(unit)
-                .map_err(|_| invalid("Invalid KDB type parameter source unit"))?;
-            if !env.contexts.iter().any(|context| context.unit == unit) {
-                return Err(invalid(
-                    "KDB type parameter source is outside instance ancestry",
-                ));
-            }
-            let target_view = env.objects.view(unit)?;
-            let previous = std::mem::replace(&mut env.unit, unit);
-            let result = type_expression(&target_view, entry.trailer, depth + 1, env);
-            env.unit = previous;
-            return result;
-        }
-        return type_expression(view, view.pointer_required(key + 48)?, depth + 1, env);
+        let (unit, expression) = parameter_type(view, key, env)?;
+        let owner = env.objects.view(unit)?;
+        let previous = std::mem::replace(&mut env.unit, unit);
+        let result = type_expression(&owner, expression, depth + 1, env);
+        env.unit = previous;
+        return result;
     }
     match header {
         0x40000048 => {
@@ -615,6 +708,26 @@ fn packed_type(
             "Unrecognized KDB packed type tag {header:#x}"
         ))),
     }
+}
+
+// Width and field layout must follow the same instance substitution, even
+// when several specializations have equal widths but different member names.
+fn parameter_type(view: &View, key: u64, env: &mut Environment) -> io::Result<(u32, u64)> {
+    let name = view.string(view.pointer_required(key + 32)?)?;
+    let Some(entry) = env.entry(view, key, name)? else {
+        return Ok((env.unit, view.pointer_required(key + 48)?));
+    };
+    if entry.flags != 1 || entry.kind != 11 || entry.aux != 0 || entry.trailer == 0 {
+        return Err(invalid("Invalid KDB type parameter override"));
+    }
+    let ParameterValue::Integer(unit) = entry.value else {
+        return Err(invalid("Invalid KDB type parameter source unit"));
+    };
+    let unit = u32::try_from(unit).map_err(|_| invalid("Invalid KDB type parameter source unit"))?;
+    if !env.contexts.iter().any(|context| context.unit == unit) {
+        return Err(invalid("KDB type parameter source is outside instance ancestry"));
+    }
+    Ok((unit, entry.trailer))
 }
 
 fn type_expression(
@@ -718,6 +831,46 @@ fn enum_signed(view: &View, key: u64) -> io::Result<bool> {
     ))
 }
 
+#[derive(Clone, Copy)]
+struct EnumStorage {
+    bounds: (i64, i64),
+    signed: bool,
+    two_state: bool,
+}
+
+// Keep the enum's declared direction and base type. Its bit count alone
+// cannot establish the meaning of a selection or the treatment of X and Z.
+fn enum_storage(
+    view: &View,
+    ty: u64,
+    width: usize,
+    env: &mut Environment,
+) -> Option<EnumStorage> {
+    let (owner, key, unit) = definition(view, ty, env.unit, env).ok()?;
+    if owner.uint(key, 4).ok()? & TYPE_HEADER_MASK != 0x40000048 {
+        return None;
+    }
+    let base = owner.uint(key + 28, 4).ok()? >> 16;
+    let (signed, two_state) = match base {
+        7 => (false, false),
+        0x107 => (true, false),
+        8 => (false, true),
+        0x108 => (true, true),
+        _ => return None,
+    };
+    let range = match owner.pointer(key + 72).ok()? {
+        Some(range) => {
+            let previous = std::mem::replace(&mut env.unit, unit);
+            let result = bounds(&owner, range, env);
+            env.unit = previous;
+            result.ok()?
+        }
+        None => (0, 0),
+    };
+    (range.0.abs_diff(range.1).checked_add(1)? == width as u64)
+        .then_some(EnumStorage { bounds: range, signed, two_state })
+}
+
 fn definition(
     view: &View,
     key: u64,
@@ -731,10 +884,21 @@ fn definition(
         return Err(invalid("KDB definition source unit differs"));
     }
     for _ in 0..20 {
-        if !matches!(
-            target.uint(key, 4)? & TYPE_HEADER_MASK,
-            0x60000048 | 0x60200048
-        ) {
+        let header = target.uint(key, 4)?;
+        if header & TYPE_PARAMETER_MASK == TYPE_PARAMETER {
+            let previous = std::mem::replace(&mut env.unit, definition_unit);
+            let resolved = parameter_type(&target, key, env);
+            env.unit = previous;
+            let (unit, expression) = resolved?;
+            target = env.objects.view(unit)?;
+            if target.uint(expression, 4)? != 0x550123 || target.uint(expression + 8, 8)? != 0x0f000000 {
+                return Err(invalid("Expected named KDB type parameter substitution"));
+            }
+            key = operands(&target, expression, 1)?[0];
+            definition_unit = unit;
+            continue;
+        }
+        if !matches!(header & TYPE_HEADER_MASK, 0x60000048 | 0x60200048) {
             return Ok((target, key, definition_unit));
         }
         let flags = target.uint(key + 4, 4)?;
@@ -822,6 +986,58 @@ fn cast_width(value: i64, signed: bool, width: usize) -> i64 {
     }
 }
 
+// A concatenation uses each enum item's declared width, including when
+// identical items share a reference or the declaration lives in a package.
+fn enum_concat(
+    view: &View,
+    key: u64,
+    depth: usize,
+    env: &mut Environment,
+) -> io::Result<(i64, bool)> {
+    let mut items = operand_list(view, key + 24, None)?;
+    if !(1..=32).contains(&items.len()) {
+        return Err(invalid("KDB enum concatenation exceeds bounds"));
+    }
+    items.rotate_left(1);
+    let mut bits = 0;
+    let mut result = 0;
+    for item in items {
+        let (source, declaration, unit) = match expression_tag(view, item)? {
+            0x14a => (env.objects.view(env.unit)?, item, env.unit),
+            0x0004013c => {
+                let link = view.uint(item + 16, 8)?;
+                let unit = (link >> 48) as u32;
+                if !env.packages.contains_key(&unit) || link >> 32 & 0xffff != 0xffff {
+                    return Err(invalid("Invalid KDB enum package reference"));
+                }
+                let source = env.objects.view(unit)?;
+                let declaration = view.pointer_into(item + 48, &source)?
+                    .ok_or_else(|| invalid("Missing KDB enum item"))?;
+                if source.uint(declaration, 4)? != 0x14a
+                    || source.string(source.pointer_required(declaration + 32)?)?
+                        != view.string(view.pointer_required(item + 24)?)?
+                {
+                    return Err(invalid("KDB enum declaration mismatch"));
+                }
+                (source, declaration, unit)
+            }
+            _ => return Err(invalid("Unsupported KDB concatenation operand")),
+        };
+        let ty = source.pointer_required(declaration + 40)?;
+        let previous = std::mem::replace(&mut env.unit, unit);
+        let shape = packed_type(&source, ty, 0, env);
+        let value = enum_item(&source, declaration, depth + 1, env);
+        env.unit = previous;
+        let (_, size, _) = shape?;
+        bits += size;
+        if bits > 32 {
+            return Err(invalid("KDB enum concatenation is wider than 32 bits"));
+        }
+        result = (result << size) | cast_width(value?.0, false, size);
+    }
+    Ok((result, false))
+}
+
 impl super::Session {
     pub(super) fn integer_parameter(
         &mut self,
@@ -862,6 +1078,23 @@ impl super::Session {
         }
         self.in_port_context(scope, unit, |env| parameter_integer(view, key, tag, 0, env))
             .ok()
+    }
+
+    pub(super) fn port_enum_cast(
+        &mut self,
+        scope: usize,
+        view: &View,
+        unit: u32,
+        ty: u64,
+    ) -> Option<(u64, bool, bool)> {
+        self.in_port_context(scope, unit, |env| {
+            let (kind, width, dimensions) = packed_type(view, ty, 0, env).ok()?;
+            if kind != "enum" || !dimensions.is_empty() {
+                return None;
+            }
+            let storage = enum_storage(view, ty, width, env)?;
+            Some((width as u64, storage.signed, storage.two_state))
+        })
     }
 
     fn in_port_context<T>(
@@ -1065,6 +1298,7 @@ fn integer(view: &View, key: u64, depth: usize, env: &mut Environment) -> io::Re
             result
         }
         0x14a => enum_item(view, key, depth + 1, env),
+        0x290123 => enum_concat(view, key, depth, env),
         0x240123 => {
             let args = operands(view, key, 2)?;
             let target = args[1];

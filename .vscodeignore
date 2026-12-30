@@ -35,4 +35,11 @@ type-tests/**
 .github/**
 **/__pycache__/**
 bin/.tcl-*/**
-flex*.log
+**/*.log
+**/*.key
+**/*.pem
+**/.env
+**/.env.*
+**/*.fsdb
+**/*.kdb
+**/*.daidir/**

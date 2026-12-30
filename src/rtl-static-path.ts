@@ -3,17 +3,51 @@
 import { dependencyPaths, type TracePathMode } from "./rtl-trace-path";
 import {
   selectionText,
+  traceAssignmentLabel,
+  traceSignalName,
   traceSignalScope,
   type TraceDirection,
 } from "./rtl-trace";
 import type { mergeStaticContinuationGraph } from "./rtl-static-continuations";
 import { mermaidMarkdown } from "./trace-mermaid";
+import { sourcePosition } from "./trace-markdown";
 
 export type StaticPathGraph = ReturnType<typeof mergeStaticContinuationGraph>;
+type StaticAssignment = StaticPathGraph["assignments"][number];
 
-function signalPath(signal: StaticPathGraph["signals"][number]) {
+export function writtenSelection(assignment: StaticAssignment) {
+  const { port, targetRange, writtenBits } = assignment;
+  return writtenBits?.length
+    ? "[" + writtenBits.join(", ") + "]"
+    : selectionText(port?.toRange ?? targetRange, port?.toBit);
+}
+
+export function readSelection(
+  assignment: StaticAssignment,
+  input: StaticAssignment["inputs"][number],
+) {
+  const { port } = assignment;
+  return input.readBits?.length
+    ? "[" + input.readBits.join(", ") + "]"
+    : selectionText(input.interfaceRange ?? port?.fromRange, port?.fromBit);
+}
+
+export function staticSignalPath(signal: StaticPathGraph["signals"][number]) {
   const scope = traceSignalScope(signal);
-  return scope ? scope + "." + signal.name : signal.name;
+  const name = traceSignalName(signal);
+  return scope ? scope + "." + name : name;
+}
+
+export function matchesStaticPath(
+  signal: StaticPathGraph["signals"][number],
+  name: string,
+  selector: string,
+) {
+  return (
+    name === selector ||
+    (signal.selectedElement !== undefined &&
+      name === `${selector}[${signal.selectedElement}]`)
+  );
 }
 
 export function staticTracePaths(
@@ -26,7 +60,7 @@ export function staticTracePaths(
 ) {
   const signals = new Map(graph.signals.map((signal) => [signal.id, signal]));
   const names = new Map(
-    graph.signals.map((signal) => [signal.id, signalPath(signal)]),
+    graph.signals.map((signal) => [signal.id, staticSignalPath(signal)]),
   );
   const requested = new Set(nodeIds);
   const matches = selectors.map((entry) => {
@@ -42,7 +76,7 @@ export function staticTracePaths(
       throw Error("Select a static graph signal by its full declaration path.");
     const nodeIds: number[] = [];
     for (const [id, name] of names) {
-      if (name !== selector.signal) continue;
+      if (!matchesStaticPath(signals.get(id)!, name, selector.signal)) continue;
       nodeIds.push(id);
       requested.add(id);
       if (requested.size > 16)
@@ -161,19 +195,12 @@ export function staticTracePaths(
 export function staticPathReport(
   result: ReturnType<typeof staticTracePaths>,
   direction: TraceDirection,
-  pages: readonly string[],
+  pages: Iterable<string>,
+  workspace?: string,
 ) {
   const code = (value: string) => "`" + value.replace(/[`\r\n]/g, " ") + "`";
   const { graph, names, paths } = result;
   const name = (id: number) => names.get(id) ?? "Signal " + id;
-  const location = (
-    source: StaticPathGraph["assignments"][number]["location"],
-  ) =>
-    code(source.uri) +
-    " L" +
-    (source.range.start.line + 1) +
-    ":" +
-    (source.range.start.character + 1);
   return [
     "# Static RTL dependency paths",
     "",
@@ -197,35 +224,29 @@ export function staticPathReport(
     "## RTL assignments",
     "",
     ...graph.assignments.flatMap((assignment) => {
-      const port = assignment.port;
-      const written = assignment.writtenBits?.length
-        ? "[" + assignment.writtenBits.join(", ") + "]"
-        : selectionText(port?.toRange ?? assignment.targetRange, port?.toBit);
+      const written = writtenSelection(assignment);
       return [
         "- Assignment " +
           assignment.id +
           " · " +
-          assignment.kind +
+          (assignment.primitive
+            ? code(traceAssignmentLabel(assignment))
+            : assignment.kind) +
           " · " +
-          location(assignment.location) +
+          sourcePosition(assignment.location, workspace) +
           (assignment.hasUnresolvedOperands ? " · Unresolved operands" : ""),
         ...assignment.targets.map(
           (id) => "  - Writes " + code(name(id) + written),
         ),
         ...assignment.inputs.map((input) => {
-          const bits = input.readBits?.length
-            ? "[" + input.readBits.join(", ") + "]"
-            : selectionText(
-                input.interfaceRange ?? port?.fromRange,
-                port?.fromBit,
-              );
+          const bits = readSelection(assignment, input);
           return (
             "  - " +
             (input.edge ?? input.kind) +
             " · " +
             code(name(input.signal) + bits) +
             " · " +
-            location(input.location)
+            sourcePosition(input.location, workspace)
           );
         }),
       ];

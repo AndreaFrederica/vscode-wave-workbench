@@ -3,7 +3,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-import { observationReport, selectionText, type VideTrace } from "./rtl-trace";
+import { observationReport, selectionText, type TraceSourceLink, type VideTrace } from "./rtl-trace";
 import {
   executionAssignmentReport,
   executionMermaidPages,
@@ -88,10 +88,10 @@ export function traceExecutionGraph(
   });
 }
 
-export function liveTraceReport(evidence: LiveContext, trace: VideTrace) {
+export function liveTraceReport(evidence: LiveContext, trace: VideTrace, link?: TraceSourceLink) {
   const { context, replayMatch, executionCoverage, execution, liveWriterCount } = evidence;
   const report = [
-    observationReport(context, trace),
+    observationReport(context, trace, link),
     ...(replayMatch
       ? [
           "## Live event replay verification",
@@ -108,6 +108,10 @@ export function liveTraceReport(evidence: LiveContext, trace: VideTrace) {
     "## Live execution coverage",
     "",
     "- Live session · " + context.provider.liveSessionId,
+    ...(context.heldSample ? [
+      `- Held from snapshot ${context.heldSample.fromTick} through tick ${context.tick}. ` +
+      `Ordered callbacks cover this interval. Next snapshot at ${context.heldSample.nextSnapshotTick}.`,
+    ] : []),
     ...(liveWriterCount === undefined
       ? []
       : ["- Transitions attributed from this session · " + liveWriterCount]),
@@ -118,6 +122,9 @@ export function liveTraceReport(evidence: LiveContext, trace: VideTrace) {
       executionCoverage.missingOrdinals,
     "- Events omitted from this response · " +
       executionCoverage.responseOmitted,
+    ...(executionCoverage.driverChangeMask
+      ? ["- Driver change callbacks, leftmost bit first · `" + executionCoverage.driverChangeMask + "`"]
+      : []),
     ...(executionCoverage.olderEventsDiscarded
       ? ["- The retained event buffer omits part of the requested window."]
       : []),

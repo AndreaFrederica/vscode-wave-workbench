@@ -99,6 +99,64 @@ pub(super) fn layout(
     Ok(fields)
 }
 
+#[derive(Clone)]
+pub(super) struct Leaf {
+    pub path: String,
+    pub width: usize,
+    pub range: Option<[i32; 2]>,
+    pub signed: bool,
+    pub enumeration: bool,
+}
+
+pub(super) fn leaves(
+    view: &View, ty: u64, env: &mut Environment, prefix: &str, depth: usize,
+    result: &mut Vec<Leaf>,
+) -> io::Result<()> {
+    if depth >= 16 {
+        return Err(invalid("KDB packed structure nesting exceeds bounds"));
+    }
+    let (owner, key, unit) = definition(view, ty, env.unit, env)?;
+    let previous = std::mem::replace(&mut env.unit, unit);
+    for field in layout(&owner, key, env, false)? {
+        if result.len() >= 256 {
+            return Err(invalid("KDB packed structure has too many leaves"));
+        }
+        let name = owner.string(owner.pointer_required(field.key + 32)?)?;
+        if name.is_empty() || name.contains(['.', '[', ']']) {
+            return Err(invalid("Ambiguous KDB packed member name"));
+        }
+        let path = format!("{prefix}{name}");
+        let mut enumeration = false;
+        let range = if owner.uint(field.key + 2, 1)? == 15 {
+            let child = owner.pointer_required(field.key + 48)?;
+            let (kind, size, shape) = packed_type(&owner, child, 0, env)?;
+            if kind == "struct" && shape.is_empty() {
+                leaves(&owner, child, env, &(path + "."), depth + 1, result)?;
+                continue;
+            }
+            if matches!(kind, "struct" | "union") {
+                return Err(invalid("Unsupported nested KDB aggregate member"));
+            }
+            enumeration = kind == "enum";
+            match (kind, shape.as_slice()) {
+                ("enum", []) => super::enum_storage(&owner, child, size, env).map(|s| s.bounds),
+                ("", [bounds]) if size == 1 => Some(*bounds),
+                _ => None,
+            }
+        } else if owner.uint(field.key, 4)? & 0x02000000 != 0 {
+            Some(bounds(&owner, owner.pointer_required(field.key + 48)?, env)?)
+        } else {
+            Some((field.width as i64 - 1, 0))
+        };
+        let range = range.and_then(|(left, right)| {
+            Some([i32::try_from(left).ok()?, i32::try_from(right).ok()?])
+        });
+        result.push(Leaf { path, width: field.width, range, signed: field.signed, enumeration });
+    }
+    env.unit = previous;
+    Ok(())
+}
+
 fn pattern(view: &View, key: u64) -> io::Result<Vec<u64>> {
     if expression_tag(view, key)? != 0x9b0123 {
         return Err(invalid("Invalid KDB structure assignment pattern"));

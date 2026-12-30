@@ -4,11 +4,30 @@ import type { Backend } from "./backend";
 import type { Metadata, QueryResult, Signal } from "./shared/protocol";
 import { label, project } from "./shared/signals";
 import { normalizeBits } from "./rtl-trace-values";
-import { packedBitCoverage } from "./wave-compare-project";
+import { MAX_DENSE_DRIVE_SIGNALS } from "./rtl-trace-delay";
+import { MAX_DRIVE_EVENTS } from "./wave-clock-drive-delay";
+import { coordinateEndpoint, packedBitCoverage, packedCoordinatesAtOffset } from "./wave-compare-project";
+import { femtosecondsPerTick } from "./wave-time";
+
+// Leave two extra ticks for a boundary change and its predecessor.
+export function automaticTraceSpan(scale: string, minimumTicks = 0n) {
+  let span: bigint;
+  try {
+    span = 64_000_000n / femtosecondsPerTick(scale) + 2n;
+  } catch {
+    span = 256n;
+  }
+  return minimumTicks > span ? minimumTicks : span;
+}
 
 interface CursorSamples {
   initial?: { tick: string; value: string | undefined };
-  events: { tick: string; value: string | undefined; recordedEvent?: { id: string; sequence: number } }[];
+  events: {
+    tick: string;
+    value: string | undefined;
+    recordedEvent?: { id: string; sequence: number };
+    unorderedMembers?: true;
+  }[];
   truncated: boolean;
 }
 
@@ -19,6 +38,20 @@ export type PackedTraceBinding = {
   pieces: { offset: number; signal: Signal }[];
   struct?: true;
 };
+
+export function packedBitBinding(binding: PackedTraceBinding, bit: number) {
+  const piece = binding.pieces.find(({ offset, signal }) =>
+    bit >= offset && bit < offset + signal.width);
+  if (!piece) return;
+  const fragment = piece.signal;
+  const name = binding.struct && fragment.width === 1 ? fragment.name :
+    label({ ...fragment, bitOffset: bit - piece.offset, displayName: undefined });
+  return {
+    waveform: [fragment.scope, name].filter(Boolean).join("."),
+    coordinate: binding.struct ? undefined : coordinateEndpoint(
+      binding.name, binding.dimensions, [packedCoordinatesAtOffset(binding.dimensions, bit)]),
+  };
+}
 
 function packedSamples(binding: PackedTraceBinding, blocks: QueryResult, keepMissing = false) {
   const pieces = binding.pieces;
@@ -77,8 +110,9 @@ function packedSamples(binding: PackedTraceBinding, blocks: QueryResult, keepMis
     }
     // A dump orders records within a fragment. Coincident changes on distinct
     // fragments identify the final sample but leave the aggregate order open.
-    if (changed.size > 1 && !hasSequence) events.push({ tick, value: undefined }, { tick, value: sample() });
-    else events.push(...samples);
+    if (changed.size > 1 && !hasSequence) {
+      events.push({ tick, value: undefined }, { tick, value: sample(), unorderedMembers: true });
+    } else events.push(...samples);
     index = end;
   }
   return { events, truncated };
@@ -86,6 +120,10 @@ function packedSamples(binding: PackedTraceBinding, blocks: QueryResult, keepMis
 
 function traceSample(raw: string | undefined, signal: Signal) {
   if (signal.real) return raw;
+  if (signal.traceSliceOffset !== undefined && signal.sourceWidth !== undefined) {
+    const end = signal.sourceWidth - signal.traceSliceOffset;
+    return normalizeBits(raw, signal.sourceWidth)?.slice(end - signal.width, end);
+  }
   const value = project(raw, signal);
   return normalizeBits(value, signal.width) ?? value;
 }
@@ -106,6 +144,25 @@ export function tracePackedSelection(binding?: Signal) {
       ? range[1] + (range[0] < range[1] ? -1 : 1) * offset
       : undefined;
   return { range, bit, projected: Number.isInteger(offset) };
+}
+
+// Explicit part selects use HDL indices, including ascending declarations.
+// The complete declaration suffix is also the canonical name of a bus.
+export function tracePartSelection(fullname: string, binding: Signal,
+  displayedRange?: readonly [number, number]): [number, number] | undefined {
+  const match = /\[\s*(-?\d+)\s*:\s*(-?\d+)\s*\]$/.exec(fullname);
+  if (!match || binding.bitOffset !== undefined) return;
+  const { range } = tracePackedSelection(binding);
+  const displayed = displayedRange ?? range;
+  const left = Number(match[1]);
+  const right = Number(match[2]);
+  if (!range || !displayed || Math.abs(range[0] - range[1]) + 1 !== binding.width ||
+      !Number.isSafeInteger(left) || !Number.isSafeInteger(right) ||
+      left < Math.min(...displayed) || left > Math.max(...displayed) ||
+      right < Math.min(...displayed) || right > Math.max(...displayed) ||
+      (left - right) * (displayed[0] - displayed[1]) < 0)
+    throw Error("Packed selection does not match the dumped range for " + fullname);
+  if (left !== displayed[0] || right !== displayed[1]) return [left, right];
 }
 
 async function findProjectedHistoryAnchor(
@@ -176,6 +233,7 @@ export async function readTraceObservations(
   historyAnchor?: string,
   packedBindings?: ReadonlyMap<number, PackedTraceBinding>,
   includeDirectEventSequence = false,
+  driveHistory?: { minimumTicks: bigint; signalIds: ReadonlySet<string> },
 ) {
   operation?.throwIfAborted();
   const isTick = (value: string) => /^\d{1,20}$/.test(value);
@@ -217,20 +275,8 @@ export async function readTraceObservations(
       BigInt(timestamp) <= position
     )
       historyEnd = BigInt(timestamp);
-    const units = {
-      fs: 1n,
-      ps: 1000n,
-      ns: 1_000_000n,
-      us: 1_000_000_000n,
-      ms: 1_000_000_000_000n,
-      s: 1_000_000_000_000_000n,
-    };
-    const scale = /^(\d+)\s*(fs|ps|ns|us|ms|s)$/i.exec(metadata.scale);
-    const tickFs =
-      scale &&
-      BigInt(scale[1]) * units[scale[2].toLowerCase() as keyof typeof units];
-    const span = tickFs ? 64_000_000n / tickFs + 2n : 256n;
-    if (historyAnchor === undefined && rootBinding.bitOffset !== undefined) {
+    const span = automaticTraceSpan(metadata.scale, driveHistory?.minimumTicks);
+    if (historyAnchor === undefined && (rootBinding.bitOffset !== undefined || rootBinding.traceSliceOffset !== undefined)) {
       const fallback = await findProjectedHistoryAnchor(
         backend,
         rootBinding,
@@ -287,6 +333,18 @@ export async function readTraceObservations(
         }),
       );
   }
+  if (driveHistory) {
+    // Retry just the clipped scalar pins. Bound the extra batch to 64K
+    // events plus one seed per pin even on a very wide combinational cone.
+    const dense = [...driveHistory.signalIds].filter(id => blocks[id]?.truncated).slice(0, MAX_DENSE_DRIVE_SIGNALS);
+    if (dense.length) {
+      operation?.throwIfAborted();
+      Object.assign(blocks, await backend.request("query", {
+        signals: dense, start: queryStart.toString(), end: historyEnd.toString(),
+        limit: MAX_DRIVE_EVENTS + 1, preserveSameTick: true, includeEventSequence,
+      }));
+    }
+  }
   let focusedRoot: QueryResult[string] | undefined;
   if (
     rootBinding &&
@@ -339,11 +397,14 @@ export async function readTraceObservations(
       real: binding.real || undefined,
       signed: signedness?.get(signal),
       ...tracePackedSelection(binding),
-      waveformSignal:
-        binding.scope + "." + label({ ...binding, displayName: undefined }),
+      waveformSignal: binding.scope + "." + (binding.traceSliceOffset !== undefined
+        ? binding.name.replace(/\[\s*-?\d+\s*:\s*-?\d+\s*\]$/, "") +
+          `[${binding.traceSliceOffset + binding.width - 1}:${binding.traceSliceOffset}]`
+        : label({ ...binding, displayName: undefined })),
       recordedSignal: {
         id: binding.id, scope: binding.scope, name: binding.name, supported: binding.supported,
         width: binding.width, sourceWidth: binding.sourceWidth, bitOffset: binding.bitOffset,
+        traceSliceOffset: binding.traceSliceOffset,
         real: binding.real, text: binding.text, packedRange: binding.packedRange,
       } satisfies Signal as Signal | undefined,
       value,
@@ -365,16 +426,22 @@ export async function readTraceObservations(
   }
   const observations = Array.from(signals, ([signal, binding]) =>
     observe(signal, binding, signal === root),
-  ).filter(({ signal }) => !packedBindings?.has(signal));
+  ).filter(({ signal }) => signal === root || !packedBindings?.has(signal));
   const packedFragments = new Map<number, typeof observations>();
   const packedWaveformCoverage = [];
   let partialPackedRoot: CursorSamples | undefined;
   for (const [signal, binding] of packedBindings ?? []) {
+    packedFragments.set(signal, binding.pieces.map(({ offset, signal: record }) => observe(signal, {
+      ...record, packedRange: [offset + record.width - 1, offset],
+    })));
     const { coveredBits, missingOffsets } = packedBitCoverage(binding.pieces.map(({ offset, signal }) =>
       [offset, offset + signal.width]), binding.width);
     if (missingOffsets.length) packedWaveformCoverage.push({
       signal, dimensions: binding.dimensions, totalBits: binding.width, coveredBits, missingOffsets,
     });
+    // Keep the selected row's value, history and change order at the root.
+    // The other rows are used only when a dependency addresses their bits.
+    if (signal === root && rootBinding) continue;
     if (signal === root && coveredBits && missingOffsets.length) {
       const partial = packedSamples(binding, cursorBlocks, true);
       partialPackedRoot = {
@@ -401,9 +468,6 @@ export async function readTraceObservations(
         truncated: cursor.truncated,
       },
     });
-    packedFragments.set(signal, binding.pieces.map(({ offset, signal: record }) => observe(signal, {
-      ...record, packedRange: [offset + record.width - 1, offset],
-    })));
   }
   const wholeRoot =
     root !== undefined &&

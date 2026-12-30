@@ -5,9 +5,10 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { VerilatorArtifacts } from "./kdb";
-import { waveformHash } from "./rtl-execution";
+import { traceSourceHash, waveformHash } from "./rtl-execution";
 import { normalizeRtlTimescale, scaleSeconds } from "./shared/time";
 import type { VideTrace } from "./rtl-trace";
+import { validVcsParameters, type VcsParameterSnapshot } from "./vcs-build-identity";
 
 export interface TraceRuntimeInputs {
   workingDirectory: string;
@@ -53,6 +54,7 @@ interface BuildManifestData {
     workingDirectory: string;
     plusargs?: string[];
     files?: { path: string; sha256: string }[];
+    vcsParameters?: VcsParameterSnapshot;
   };
 }
 
@@ -173,6 +175,9 @@ function isManifest(value: unknown): value is BuildManifestData {
         (manifest.runtime.plusargs === undefined ||
           (validStrings(manifest.runtime.plusargs) &&
             manifest.runtime.plusargs.every((arg) => arg.startsWith("+")))) &&
+        (manifest.runtime.vcsParameters === undefined ||
+          (manifest.files_complete === true && !!manifest.vcs_trace_library?.sha256 &&
+            validVcsParameters(manifest.runtime.vcsParameters, manifest.harnessSha256, manifest.waveformSha256))) &&
         (manifest.runtime.files === undefined ||
           validFiles(manifest.runtime.files))))
   );
@@ -289,7 +294,7 @@ export async function readVerilatorLiveBuildManifest(filename: string) {
   };
 }
 
-async function verifyVcsLibraryFile(
+export async function verifyVcsLibraryFile(
   file: PliFile,
 ): Promise<VcsPliVerification["table"]> {
   let identity: VcsPliVerification["table"]["identity"] = "unverified";
@@ -345,8 +350,17 @@ export async function verifyTraceBuild(
   const same = (left: string[], right: string[]) =>
     left.length === right.length &&
     left.every((entry, index) => entry === right[index]);
-  const canonical = (name: string) =>
-    realpath(name).catch(() => path.resolve(name));
+  // Compilation units, roots and the hash inventory often name the same
+  // files. Resolve aliases once per check so a later check sees new links.
+  const paths = new Map<string, Promise<string>>();
+  const canonical = (name: string) => {
+    let resolved = paths.get(name);
+    if (!resolved) {
+      resolved = realpath(name).catch(() => path.resolve(name));
+      paths.set(name, resolved);
+    }
+    return resolved;
+  };
 
   if ((await waveformHash(waveform)) !== manifest.waveformSha256)
     mismatches.push("Waveform SHA-256");
@@ -482,24 +496,29 @@ export async function verifyTraceBuild(
     }
   }
 
-  for (const file of manifest.files) {
-    const filename = file.path;
-    const current =
-      openDocuments.get(filename) ??
-      openDocuments.get(await canonical(filename));
+  async function checkSource(file: TraceBuildManifest["files"][number]) {
+    const filename = await canonical(file.path);
+    const current = openDocuments.get(file.path) ?? openDocuments.get(filename);
     try {
-      const attributes = await stat(filename);
-      if (!attributes.isFile() || attributes.size > 16 * 1024 * 1024) {
-        limitations.push("Source exceeds verification limit " + filename);
-        continue;
-      }
-      const contents = current ?? (await readFile(filename));
-      const currentHash = createHash("sha256").update(contents).digest("hex");
+      const attributes = await stat(filename, { bigint: true });
+      if (!attributes.isFile() || attributes.size > 16n * 1024n * 1024n)
+        return { limitation: "Source exceeds verification limit " + file.path };
+      const currentHash = current === undefined
+        ? await traceSourceHash(filename, attributes)
+        : createHash("sha256").update(current).digest("hex");
       if (currentHash !== file.sha256)
-        mismatches.push("Changed source " + filename);
+        return { mismatch: "Changed source " + file.path };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      mismatches.push("Missing source " + filename);
+      return { mismatch: "Missing source " + file.path };
+    }
+  }
+  // Bound open files and preserve the manifest's diagnostic order.
+  for (let i = 0; i < manifest.files.length; i += 16) {
+    const checks = await Promise.all(manifest.files.slice(i, i + 16).map(checkSource));
+    for (const check of checks) {
+      if (check?.limitation) limitations.push(check.limitation);
+      if (check?.mismatch) mismatches.push(check.mismatch);
     }
   }
   const vcsPli = await verifyVcsPli(manifest.vcs_pli ?? []);
@@ -523,6 +542,21 @@ export async function verifyTraceBuild(
     ...(vcsPli.length ? { vcsPli } : {}),
     ...(vcsTraceLibrary ? { vcsTraceLibrary } : {}),
   };
+}
+
+// Matching the capture and its inputs permits checking the recorded subset
+// even when the execution of external PLI callbacks remains unverified.
+export function verifiedPliCapture(
+  manifest: TraceBuildManifest | undefined,
+  build: Awaited<ReturnType<typeof verifyTraceBuild>> | undefined,
+) {
+  return !!manifest?.runtime?.plusargs && !!manifest.runtime.files &&
+    build?.vcsTraceLibrary?.identity === "matched" &&
+    !!build.vcsPli?.length &&
+    build.vcsPli.every(({ table, library }) =>
+      table.identity === "matched" && library?.identity === "matched") &&
+    !build.mismatches.length && build.limitations.length === 1 &&
+    build.limitations[0] === vcsPliExecutionGap;
 }
 
 export function verifyLiveTraceBuild(
@@ -565,19 +599,7 @@ export function verifyLiveTraceBuild(
       "Cannot compare the live harness and waveform tick units.",
     );
   }
-  // An instrumented subset can be compared event by event even when other
-  // PLI callbacks remain outside the capture scope.
-  const scopedPliReplay =
-    !!manifest?.runtime?.plusargs &&
-    !!manifest.runtime.files &&
-    build?.vcsTraceLibrary?.identity === "matched" &&
-    !!build.vcsPli?.length &&
-    build.vcsPli.every(
-      ({ table, library }) =>
-        table.identity === "matched" && library?.identity === "matched",
-    ) &&
-    limitations.length === 1 &&
-    limitations[0] === vcsPliExecutionGap;
+  const scopedPliReplay = limitations.length === 1 && verifiedPliCapture(manifest, build);
   return {
     status: mismatches.length
       ? ("mismatched" as const)

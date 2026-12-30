@@ -112,6 +112,22 @@ export function resolveBoundSource(
   return matches[0] ?? resolved;
 }
 
+// A VPI file name can be relative to the compiler's working directory,
+// while a copied execution log and waveform live in a separate run folder.
+export function resolveCallbackSource(
+  file: string,
+  directory: string,
+  database: string | undefined,
+  binding?: RtlProjectBinding,
+  mappings?: Record<string, string>,
+) {
+  const source = resolveBoundSource(file, directory, binding, mappings);
+  if (isFile(source)) return source;
+  if (!database || path.isAbsolute(file) || source !== path.resolve(directory, file)) return;
+  const adjacent = resolveBoundSource(file, path.dirname(database), binding, mappings);
+  if (isFile(adjacent)) return adjacent;
+}
+
 function isFile(filename: string) {
   return fs.statSync(filename, { throwIfNoEntry: false })?.isFile() ?? false;
 }

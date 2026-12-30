@@ -24,6 +24,8 @@ struct Binding {
     value: Option<i64>,
     signed: bool,
     shape: Option<(i64, i64)>,
+    element_width: usize,
+    element_signed: bool,
     written: u32,
 }
 
@@ -33,13 +35,49 @@ impl Binding {
             value: None,
             signed,
             shape: None,
+            element_width: 1,
+            element_signed: false,
             written: 0,
         }
     }
 
     fn length(&self) -> usize {
-        self.shape
-            .map_or(32, |(left, right)| left.abs_diff(right) as usize + 1)
+        self.shape.map_or(32, |(left, right)| {
+            (left.abs_diff(right) as usize + 1) * self.element_width
+        })
+    }
+
+    fn configure_packed(
+        &mut self,
+        view: &View,
+        ty: u64,
+        kind: &str,
+        size: usize,
+        shape: &[(i64, i64)],
+        env: &mut Environment,
+    ) -> io::Result<()> {
+        let length = size * width(shape)?;
+        if !(1..=32).contains(&length) {
+            return Err(invalid("KDB constant function vector width exceeds bounds"));
+        }
+        self.signed = false;
+        match (kind, shape) {
+            ("", [range]) if size == 1 => self.shape = Some(*range),
+            ("enum", []) => {
+                let (target, key, _) = definition(view, ty, env.unit, env)?;
+                self.signed = enum_signed(&target, key)?;
+                self.shape = Some(super::enum_storage(view, ty, size, env)
+                    .map_or((size as i64 - 1, 0), |storage| storage.bounds));
+            }
+            ("enum", [range]) => {
+                let (target, key, _) = definition(view, ty, env.unit, env)?;
+                self.element_signed = enum_signed(&target, key)?;
+                self.element_width = size;
+                self.shape = Some(*range);
+            }
+            _ => return Err(invalid("Unsupported KDB constant function vector type")),
+        }
+        Ok(())
     }
 
     fn set(&mut self, value: i64) {
@@ -61,7 +99,7 @@ impl Binding {
         if !(left.min(right)..=left.max(right)).contains(&index) {
             return Err(invalid("KDB constant function bit outside packed bounds"));
         }
-        Ok(index.abs_diff(right) as u32)
+        Ok(index.abs_diff(right) as u32 * self.element_width as u32)
     }
 }
 
@@ -98,10 +136,14 @@ pub(super) fn argument(
             let (index, _) = integer(view, args[0], depth + 1, env)?;
             let value = &env.frames.last().unwrap().values[&args[1]];
             let bit = value.bit(index)?;
-            if value.written & (1 << bit) == 0 {
-                return Err(invalid("Uninitialized KDB constant function bit"));
+            let mask = (u32::MAX >> (32 - value.element_width)) << bit;
+            if value.written & mask != mask {
+                return Err(invalid("Uninitialized KDB constant function element"));
             }
-            return Ok(Some(((value.value.unwrap_or(0) >> bit) & 1, false)));
+            let selected = cast_width(
+                value.value.unwrap_or(0) >> bit, value.element_signed, value.element_width,
+            );
+            return Ok(Some((selected, value.element_signed)));
         }
     }
     Ok(None)
@@ -252,30 +294,7 @@ fn evaluate(
                         0x020f0038 => {
                             let ty = view.pointer_required(declaration + 80)?;
                             let (kind, size, shape) = packed_type(view, ty, 0, env)?;
-                            let length = size * width(&shape)?;
-                            if !(1..=32).contains(&length) {
-                                return Err(invalid(
-                                    "KDB constant function formal width exceeds bounds",
-                                ));
-                            }
-                            let [range] = shape.as_slice() else {
-                                if kind != "enum" {
-                                    return Err(invalid(
-                                        "Unsupported KDB constant function argument type",
-                                    ));
-                                }
-                                let (target, ty, _) = definition(view, ty, env.unit, env)?;
-                                binding.signed = enum_signed(&target, ty)?;
-                                binding.set(cast_width(value, binding.signed, length));
-                                env.frames
-                                    .last_mut()
-                                    .unwrap()
-                                    .values
-                                    .insert(declaration, binding);
-                                continue;
-                            };
-                            binding.signed = false;
-                            binding.shape = Some(*range);
+                            binding.configure_packed(view, ty, kind, size, &shape, env)?;
                             binding.set(value);
                         }
                         _ => return Err(invalid("Unsupported KDB constant function formal type")),
@@ -309,14 +328,7 @@ fn evaluate(
                             );
                             continue;
                         }
-                        let [range] = shape.as_slice() else {
-                            return Err(invalid("Unsupported KDB constant function return shape"));
-                        };
-                        if !kind.is_empty() || size != 1 || width(&shape)? > 32 {
-                            return Err(invalid("Unsupported KDB constant function vector type"));
-                        }
-                        binding.shape = Some(*range);
-                        binding.signed = false;
+                        binding.configure_packed(view, ty, kind, size, &shape, env)?;
                     } else if !result {
                         let property = declaration + 64;
                         let initial = if view.uint(property, 8)? == 11 {
@@ -511,10 +523,11 @@ fn statement(
                     .values
                     .get_mut(&parts[1])
                     .ok_or_else(|| invalid("Unknown KDB constant function bit target"))?;
-                let mask = 1u32 << binding.bit(index)?;
+                let bit = binding.bit(index)?;
+                let mask = (u32::MAX >> (32 - binding.element_width)) << bit;
                 binding.value = Some(
                     (binding.value.unwrap_or(0) & !i64::from(mask))
-                        | (if value & 1 != 0 { i64::from(mask) } else { 0 }),
+                        | ((value << bit) & i64::from(mask)),
                 );
                 binding.written |= mask;
             } else {

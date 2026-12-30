@@ -14,9 +14,15 @@ import type {
   TraceOptions,
   VideTrace,
 } from "./rtl-trace";
-import { convertTracePortValue, evaluateTraceValue, traceInteger } from "./rtl-trace-values";
-import { packedCoordinateRange } from "./wave-compare-project";
+import { isTraceBlockLocal, matchesSignalDeclaration, sameTraceSource, traceSignalScope, traceUriKey } from "./rtl-trace";
+import { hasPackedSelection } from "./rtl-trace-bits";
 import {
+  convertTracePortValue, evaluateTraceValue, resolvePackedPartSelection,
+  resolvePackedSelection, traceInteger, type TraceOperand,
+} from "./rtl-trace-values";
+import { packedCoordinateRange, packedCoordinateSelectionWidth } from "./wave-compare-project";
+import {
+  isParameterKind,
   portSources,
   type DesignPortEndpoint as Port,
   type Location,
@@ -106,7 +112,8 @@ export async function seedModportAlias(
       const signal = entry?.signals.find(({ id }) => id === entry.root);
       if (
         signal?.name !== name ||
-        signal.declaration?.uri !== sourceUri(member.file) ||
+        !signal.declaration ||
+        !sameTraceSource(signal.declaration.uri, sourceUri(member.file)) ||
         signal.declaration.range.start.line !== member.line - 1
       )
         throw Error(
@@ -151,13 +158,15 @@ export async function seedModportAlias(
   return trace;
 }
 
-type BoundSelection = Extract<AssignmentValue, { op: "boundSelect" | "packedBoundSelect" }>;
+type BoundSelection = Extract<AssignmentValue, { op: "boundSelect" | "packedBoundSelect" | "boundRepeat" }>;
 type BoundSelectionTransform = (selection: BoundSelection) => AssignmentValue;
+type ScopedBinding = { id: number; range?: [number, number] };
+type ScopedBindings = ReadonlyMap<number | string, ScopedBinding>;
 
 function remap(
   expression: GuardExpression,
   ids: Map<number, number>,
-  scopedIds?: ReadonlyMap<number | string, number>,
+  scopedIds?: ScopedBindings,
   generateIndices?: ReadonlyMap<string, number>,
   packedDimensions?: ReadonlyMap<number, [number, number][]>,
   transformBounds?: BoundSelectionTransform,
@@ -201,7 +210,7 @@ function remapVariableDelay(
 function remapDelayExpression(
   delay: VideTrace["assignments"][number]["continuousDelayExpression"],
   ids: ReadonlyMap<number, number>,
-  scopedIds?: ReadonlyMap<number | string, number>,
+  scopedIds?: ScopedBindings,
   generateIndices?: ReadonlyMap<string, number>,
 ): VideTrace["assignments"][number]["continuousDelayExpression"] {
   if (!delay) return;
@@ -212,7 +221,7 @@ function remapDelayExpression(
 function remapDelayTuple(
   delay: VideTrace["assignments"][number]["continuousDelayTuple"],
   ids: ReadonlyMap<number, number>,
-  scopedIds?: ReadonlyMap<number | string, number>,
+  scopedIds?: ScopedBindings,
   generateIndices?: ReadonlyMap<string, number>,
 ): VideTrace["assignments"][number]["continuousDelayTuple"] {
   if (!delay) return;
@@ -224,10 +233,15 @@ function componentKey(offset: number, component: number) {
   return offset + ":" + component;
 }
 
+function scopedValue(member?: ScopedBinding, range = member?.range): AssignmentValue | undefined {
+  if (!member) return;
+  return range ? { op: "select", args: [member.id, ...range] } : { op: "signal", args: member.id };
+}
+
 export function remapValue(
   node: AssignmentValue,
   ids: Pick<ReadonlyMap<number, number>, "get">,
-  scopedIds?: ReadonlyMap<number | string, number>,
+  scopedIds?: ScopedBindings,
   generateIndices?: ReadonlyMap<string, number>,
   packedDimensions?: ReadonlyMap<number, [number, number][]>,
   transformBounds?: BoundSelectionTransform,
@@ -239,15 +253,19 @@ export function remapValue(
       const id = ids.get(node.args);
       return id === undefined ? undefined : { op: "signal", args: id };
     }
+    case "unsignedLookup": {
+      const [selector, first, values] = node.args;
+      const id = ids.get(selector);
+      return id === undefined ? undefined : { op: node.op, args: [id, first, values] };
+    }
     case "scopedSignal": {
-      const id = scopedIds?.get(node.args[1]);
       if (!scopedIds && (generateIndices || transformBounds)) {
         const signal = ids.get(node.args[0]);
         return signal === undefined
           ? undefined
           : { op: "scopedSignal", args: [signal, node.args[1]] };
       }
-      return id === undefined ? undefined : { op: "signal", args: id };
+      return scopedValue(scopedIds?.get(node.args[1]));
     }
     case "scopedSelect": {
       const [signal, offset, left, right] = node.args;
@@ -257,10 +275,7 @@ export function remapValue(
           ? undefined
           : { op: "scopedSelect", args: [id, offset, left, right] };
       }
-      const id = scopedIds?.get(offset);
-      return id === undefined
-        ? undefined
-        : { op: "select", args: [id, left, right] };
+      return scopedValue(scopedIds?.get(offset), [left, right]);
     }
     case "scopedComponent": {
       const [signal, offset, component, range] = node.args;
@@ -270,11 +285,7 @@ export function remapValue(
           ? undefined
           : { op: "scopedComponent", args: [id, offset, component, range] };
       }
-      const id = scopedIds?.get(componentKey(offset, component));
-      if (id === undefined) return;
-      return range
-        ? { op: "select", args: [id, ...range] }
-        : { op: "signal", args: id };
+      return scopedValue(scopedIds?.get(componentKey(offset, component)), range ?? undefined);
     }
     case "slice": {
       const [value, left, right] = node.args;
@@ -302,7 +313,7 @@ export function remapValue(
       const id = ids.get(old);
       if (id === undefined) return;
       if (!packedDimensions) return { op: node.op, args: [id, coordinates] };
-      const range = packedCoordinateRange(packedDimensions.get(id), coordinates);
+      const range = packedSignalRange(packedDimensions.get(id), coordinates);
       return range && { op: "select", args: [id, ...range] };
     }
     case "packedIndexedSelect": {
@@ -312,6 +323,8 @@ export function remapValue(
       if (id === undefined || coordinates.some(item => !item)) return;
       const dimensions = packedDimensions?.get(id) ?? shape;
       if (packedDimensions && !dimensions) return;
+      if (dimensions?.length === 1)
+        return coordinates.length === 1 ? { op: "bitSelect", args: [id, coordinates[0]!] } : undefined;
       return { op: node.op, args: [id, coordinates as AssignmentValue[], dimensions] };
     }
     case "packedPartSelect": {
@@ -322,6 +335,8 @@ export function remapValue(
       if (id === undefined || !index || coordinates.some(item => !item)) return;
       const dimensions = packedDimensions?.get(id) ?? shape;
       if (packedDimensions && !dimensions) return;
+      if (dimensions?.length === 1)
+        return coordinates.length ? undefined : { op: "indexedPartSelect", args: [id, index, part] };
       return { op: node.op, args: [id, coordinates as AssignmentValue[], dimensions, index, part] };
     }
     case "packedBoundSelect": {
@@ -384,6 +399,13 @@ export function remapValue(
       const value = remapChild(part);
       return value && { op: "repeat", args: [count, value] };
     }
+    case "boundRepeat": {
+      const count = remapChild(node.args[0]);
+      const part = remapChild(node.args[1]);
+      if (!count || !part) return;
+      const repeat: BoundSelection = { op: "boundRepeat", args: [count, part] };
+      return transformBounds ? transformBounds(repeat) : repeat;
+    }
     case "typeShape":
       return node;
     case "caseMatch":
@@ -412,24 +434,51 @@ export function remapValue(
   }
 }
 
+function packedSignalRange(dimensions: [number, number][] | undefined, coordinates: number[]) {
+  const offsets = packedCoordinateRange(dimensions, coordinates);
+  // Single vectors retain HDL indices, including ascending and nonzero ranges.
+  if (offsets && dimensions?.length === 1) return [coordinates[0], coordinates[0]] as [number, number];
+  return offsets;
+}
+
+function fixedPackedTarget(index: AssignmentValue, parameters: ReadonlyMap<number, TraceOperand>) {
+  const constant = (value: AssignmentValue) => evaluateTraceValue(value, undefined, id => parameters.get(id));
+  if (index?.op === "packedIndexedSelect")
+    return resolvePackedSelection(index, constant)?.range;
+  if (index?.op === "packedPartSelect") {
+    const part = resolvePackedPartSelection(index, constant);
+    // A clipped assignment still needs the original RHS alignment.
+    if (part && !part.empty && !part.before && !part.after) return part.range;
+  }
+}
+
 export function specializePackedCoordinates(
   trace: VideTrace,
   packedDimensions: ReadonlyMap<number, [number, number][]>,
 ): VideTrace {
   const ids = new Map(trace.signals.map(({ id }) => [id, id]));
+  // A generated destination can depend on both genvars and the instance's
+  // parameter overrides, e.g. a leaf offset of 2**Levels - 1 + lane.
+  const parameters = new Map<number, TraceOperand>();
+  for (const signal of trace.signals) {
+    const parameter = signal.instanceParameterValue ?? signal.parameterValue ??
+      signal.packageParameterValue ?? signal.enumValue;
+    if (parameter) parameters.set(signal.id, { ...parameter, width: parameter.bits.length });
+  }
   const specialize = (value?: AssignmentValue | null) =>
     value ? remapValue(value, ids, undefined, undefined, packedDimensions) : value;
   return {
     ...trace,
     frontier: [
       ...trace.frontier,
-      ...trace.signals.flatMap(({ id, packedDimensionCount }) =>
-        packedDimensionCount !== undefined && !packedDimensions.has(id)
+      ...trace.signals.flatMap(({ id, namedPackedArray, packedDimensionCount }) =>
+        (namedPackedArray || packedDimensionCount !== undefined) && !packedDimensions.has(id)
           ? [{ signal: id, reason: "packedCoordinateShapeUnavailable" }]
           : []),
     ],
     signals: trace.signals.map(signal => {
       const dimensions = packedDimensions.get(signal.id);
+      if (dimensions?.length === 1) return { ...signal, packedRange: dimensions[0] };
       const width = dimensions?.reduce((width, [left, right]) => width * (Math.abs(left - right) + 1), 1);
       return dimensions && width && Number.isSafeInteger(width)
         ? { ...signal, packedDimensions: dimensions, packedRange: [width - 1, 0] }
@@ -437,19 +486,29 @@ export function specializePackedCoordinates(
     }),
     assignments: trace.assignments.map(assignment => {
       const { targetCoordinates, targets, targetRange } = assignment;
+      const index = specialize(assignment.targetIndex);
+      const fixed = index && fixedPackedTarget(index, parameters);
       const range = targetCoordinates
-        ? packedCoordinateRange(packedDimensions.get(targets[0]), targetCoordinates)
-        : targetRange;
-      const value = targetCoordinates && !range ? undefined : specialize(assignment.value);
+        ? packedSignalRange(packedDimensions.get(targets[0]), targetCoordinates)
+        : fixed ?? targetRange;
+      const missingTarget = (targetCoordinates && !range) || (assignment.targetIndex && !index);
+      const value = missingTarget ? undefined : specialize(assignment.value);
+      const vectorTarget = (assignment.targetIndex?.op === "packedIndexedSelect" && index?.op === "bitSelect") ||
+        (assignment.targetIndex?.op === "packedPartSelect" && index?.op === "indexedPartSelect");
       return {
         ...assignment,
         targetRange: range,
         value,
+        // A packed row can also look like a memory word in a split FSDB.
+        // Use the specialized select so the row's offset survives the next port.
+        wordRead: value && assignment.wordRead && packedDimensions.has(assignment.wordRead.signal)
+          ? undefined : assignment.wordRead,
         hasUnresolvedOperands: assignment.hasUnresolvedOperands ||
-          (!!assignment.value && !value) || (!!targetCoordinates && !range),
+          (!!assignment.value && !value) || !!missingTarget,
         fieldValue: specialize(assignment.fieldValue),
         elementValue: specialize(assignment.elementValue),
-        targetIndex: specialize(assignment.targetIndex),
+        targetIndex: fixed ? undefined : vectorTarget ? index.args[1] : index,
+        targetIndexedPart: vectorTarget && index.op === "indexedPartSelect" ? index.args[2] : assignment.targetIndexedPart,
         targetElementIndex: specialize(assignment.targetElementIndex),
         guards: assignment.guards?.map(guard => ({
           ...guard,
@@ -528,7 +587,7 @@ export async function expandInstanceTrace(
   const kdbModules = new Map<string, Promise<VideTrace | undefined>>();
   const sourceModules = new Map<string, Promise<VideTrace | undefined>>();
   const siteKey = (signal: number, location: TraceLocation, write: boolean) =>
-    JSON.stringify([signal, location.uri, location.range.start, write]);
+    JSON.stringify([signal, traceUriKey(location.uri), location.range.start, write]);
   const pending: {
     trace: VideTrace;
     instance: string;
@@ -537,6 +596,25 @@ export async function expandInstanceTrace(
   }[] = [{ trace: initial, instance, depth: options.maxDepth ?? 32 }];
   const links: { local: number; link: DesignPortLink }[] = [];
   const key = (port: Port) => port.instance + "\0" + port.signal;
+  const portDirections = new Map<string, Map<string, "input" | "output" | "inout">>();
+  async function declaredPortDirection({ from, to }: DesignPortLink) {
+    if (!from || !design.scanPorts) return;
+    const input = to.instance.startsWith(from.instance + ".");
+    if (!input && !from.instance.startsWith(to.instance + ".")) return;
+    const formal = input ? to : from;
+    let directions = portDirections.get(formal.instance);
+    if (!directions) {
+      directions = new Map();
+      portDirections.set(formal.instance, directions);
+      const scan = await design.scanPorts(formal.instance).catch(() => undefined);
+      if (!scan || scan.truncated) return;
+      for (const port of scan.ports ?? []) {
+        if (port.instance === formal.instance) directions.set(port.signal, port.direction);
+      }
+    }
+    const direction = directions.get(formal.signal);
+    if (direction === "inout" || direction === (input ? "input" : "output")) return direction;
+  }
   const portLocation = ({
     file,
     line,
@@ -549,17 +627,16 @@ export async function expandInstanceTrace(
   });
   async function portDeclaration(
     { instance, signal }: Port,
-    declaration: VideTrace["signals"][number]["declaration"],
+    candidate: VideTrace["signals"][number],
   ) {
-    if (!declaration) return;
+    if (!candidate.declaration) return;
     const object = await design
       .resolve(instance + "." + signal)
       .catch(() => undefined);
     if (
       object?.file &&
       object.instance === instance &&
-      object.line === declaration.range.start.line + 1 &&
-      sourceUri(object.file) === declaration.uri
+      matchesSignalDeclaration(candidate, sourceUri(object.file), object.line - 1)
     )
       return object;
   }
@@ -570,7 +647,7 @@ export async function expandInstanceTrace(
   ) {
     const start = assignment.location.range.start;
     const key = JSON.stringify([
-      assignment.location.uri,
+      traceUriKey(assignment.location.uri),
       start,
       assignment.instance,
       assignment.targets,
@@ -596,7 +673,7 @@ export async function expandInstanceTrace(
     frontier: number,
   ) {
     const identity = JSON.stringify([
-      signal.instance ?? instance,
+      traceSignalScope(signal, instance),
       signal.name,
       signal.declaration,
     ]);
@@ -630,6 +707,7 @@ export async function expandInstanceTrace(
 
   for (let index = 0; index < pending.length; index++) {
     const { instance, depth, trace: local, bound } = pending[index];
+    const blockLocals = new Set<number>();
     const generated = bound
       ? local
       : await bindGenerateAssignments(
@@ -638,6 +716,7 @@ export async function expandInstanceTrace(
           design,
           direction,
           sourceUri,
+          blockLocals,
         );
     const selected = bound
       ? local
@@ -674,6 +753,7 @@ export async function expandInstanceTrace(
       throw Error("RTL changed during the instance trace.");
     if (
       options.includeCompilation &&
+      trace.compilation !== initial.compilation &&
       JSON.stringify(trace.compilation) !== JSON.stringify(initial.compilation)
     ) {
       result.compilation = undefined;
@@ -706,6 +786,7 @@ export async function expandInstanceTrace(
       const inputs = assignment.inputs.flatMap((input) =>
         mapping.has(input.signal)
           ? [{ ...input, signal: mapping.get(input.signal)!,
+              loopIndex: remapLoopIndex(input.loopIndex, mapping),
               triggerQualifier: input.triggerQualifier ? remap(input.triggerQualifier, mapping) ?? null : input.triggerQualifier }]
           : [],
       );
@@ -782,7 +863,7 @@ export async function expandInstanceTrace(
             .some(
               (access) =>
                 access.write === write &&
-                sourceUri(access.file) === uri &&
+                sameTraceSource(sourceUri(access.file), uri) &&
                 access.line === start.line + 1 &&
                 access.column === (item.byteColumn ?? start.character) + 1,
             )
@@ -797,10 +878,10 @@ export async function expandInstanceTrace(
     for (const [signal, distance] of traceDistances(trace, direction)) {
       const id = mapping.get(signal);
       if (id === undefined) continue;
-      if (result.signals[id].modportAlias) continue;
+      if (result.signals[id].modportAlias || result.signals[id].proceduralLoopVariable) continue;
       const remainingDepth = depth - distance;
       const scoped = trace.signals.find(({ id }) => id === signal)?.instance;
-      if (scoped && (!bound || signal !== trace.root)) {
+      if (scoped && !blockLocals.has(signal) && (!bound || signal !== trace.root)) {
         const remote = { instance: scoped, signal: result.signals[id].name };
         const identity = key(remote);
         if ((queried.get(identity) ?? -1) >= remainingDepth) continue;
@@ -847,7 +928,7 @@ export async function expandInstanceTrace(
             for (const location of instances) {
               if (
                 location.definitionFile &&
-                sourceUri(location.definitionFile) === module.declaration.uri &&
+                sameTraceSource(sourceUri(location.definitionFile), module.declaration.uri) &&
                 location.definitionLine ===
                   module.declaration.range.start.line + 1
               )
@@ -956,7 +1037,7 @@ export async function expandInstanceTrace(
               if (
                 !member?.file ||
                 member.line !== declaration.range.start.line + 1 ||
-                sourceUri(member.file) !== declaration.uri
+                !sameTraceSource(sourceUri(member.file), declaration.uri)
               ) {
                 matchingSites.add(site);
                 continue;
@@ -1270,7 +1351,7 @@ export async function expandInstanceTrace(
           direction === "drivers" ? [link.to] : portSources(link);
         return endpoints.some((endpoint) => key(endpoint) === key(here));
       });
-      const object = await portDeclaration(here, declaration);
+      const object = await portDeclaration(here, result.signals[id]);
       if (!object) {
         for (const link of relevantLinks)
           result.frontier.push({
@@ -1364,7 +1445,7 @@ export async function expandInstanceTrace(
           throw Error("RTL changed during the instance trace.");
         const root = trace?.signals.find(({ id }) => id === trace.root);
         if (!root) continue;
-        const object = await portDeclaration(operand, root.declaration);
+        const object = await portDeclaration(operand, root);
         if (!object) continue;
         const packedRange =
           root.packedRange ??
@@ -1446,6 +1527,7 @@ export async function expandInstanceTrace(
         targetIndex,
         targetIndexedPart: link.targetSelectIndex?.part,
         port: {
+          direction: await declaredPortDirection(link),
           fromField: link.from?.field,
           toField: link.to.field,
           fromBit: link.from?.bit,
@@ -1484,7 +1566,7 @@ export async function expandInstanceTrace(
           .catch(() => []);
         const matching = users.filter(
           (user) =>
-            sourceUri(user.file) === formal.uri &&
+            sameTraceSource(sourceUri(user.file), formal.uri) &&
             user.line === formal.range.start.line + 1 &&
             user.interfacePath.startsWith(formalName + "["),
         );
@@ -1583,11 +1665,18 @@ function generateSourceLineMatches(
   record: Location | undefined,
   sourceUri: (file: string) => string,
 ) {
+  if (record?.vcsScopeWitness) {
+    // A variable identifies a named block by its path and a declaration
+    // strictly inside the block. Its line is not the generate header.
+    return !!label.name && !!label.blockEnd &&
+      record.line - 1 > label.line && record.line - 1 < label.blockEnd[0] &&
+      sameTraceSource(sourceUri(record.file), label.uri);
+  }
   return (
     record?.kind === "npiGenScope" &&
     record.line === label.line + 1 &&
     !!record.file &&
-    sourceUri(record.file) === label.uri
+    sameTraceSource(sourceUri(record.file), label.uri)
   );
 }
 
@@ -1600,7 +1689,7 @@ function generateSourcePositionMatches(
     !position?.file ||
     !position.line ||
     !position.column ||
-    sourceUri(position.file) !== label.uri
+    !sameTraceSource(sourceUri(position.file), label.uri)
   )
     return false;
   const line = position.line - 1;
@@ -1615,12 +1704,108 @@ function generateSourcePositionMatches(
   );
 }
 
+type GenerateBranch = NonNullable<VideTrace["assignments"][number]["generateBranches"]>[number];
+
+function namedBlockParent(scope: string, subject: Location | undefined) {
+  if (subject?.kind !== "npiNamedBegin" || subject.fullname !== scope ||
+      !scope.startsWith(subject.instance + ".")) return;
+  // Some KDBs give the module as the parent even for a nested begin block.
+  return scope.slice(0, scope.lastIndexOf("."));
+}
+
+async function enclosingGenerateModule(instance: string, design: DesignSession) {
+  let scope = instance;
+  for (;;) {
+    const subject = await design.resolve(scope).catch(() => undefined);
+    if (!subject) return;
+    const block = namedBlockParent(scope, subject);
+    if (block) {
+      scope = block;
+      continue;
+    }
+    if (subject.kind !== "npiGenScope") return scope;
+    const parent = design.kind === "kdb"
+      ? subject.instance
+      : await design.parent(scope).catch(() => "");
+    if (!parent || !scope.startsWith(parent + ".")) return;
+    scope = parent;
+  }
+}
+
+async function branchIsInactive(
+  branch: GenerateBranch,
+  indices: ReadonlyMap<string, number>,
+  scope: string,
+  design: DesignSession,
+  sourceUri: (file: string) => string,
+) {
+  // Missing scopes alone cannot distinguish an empty loop from an incomplete
+  // index. Test its first iteration with the actual instance parameters.
+  const iteration = new Map(indices);
+  if (branch.loopScope) {
+    const start = branch.loopTest?.initial;
+    if (!branch.loopVariable || start === undefined || !Number.isInteger(start) ||
+        start < -0x80000000 || start > 0x7fffffff) return false;
+    iteration.set(branch.loopVariable, start);
+  }
+  const parameters = branch.conditionParameters ?? [];
+  if (parameters.length > 32) return false;
+  const operands = new Map<number, TraceOperand>();
+  const dimensions = new Map<number, [number, number][]>();
+  const ids = new Map<number, number>();
+  for (const [id, parameter] of parameters.entries()) {
+    const value = await resolveInstanceParameter(design, sourceUri, scope, parameter);
+    if (!value || !/^[01]+$/.test(value.bits)) continue;
+    // A KDB may supply the default even when VCS elaborated an override.
+    if (branch.loopScope && design.kind === "kdb" && value.source !== "vcs-vpi") continue;
+    const width = value.bits.length;
+    const layout = parameter.packedDimensions;
+    const operand: TraceOperand = { ...value, width };
+    if (layout?.length && packedCoordinateSelectionWidth(layout, 0) === width &&
+        (design.kind !== "kdb" || value.source === "vcs-vpi")) {
+      dimensions.set(id, layout);
+      // A multidimensional selection is evaluated as a slice of the flat word.
+      operand.range = layout.length === 1 ? layout[0] : [width - 1, 0];
+    }
+    operands.set(id, operand);
+    ids.set(id, id);
+  }
+  function bits(expression: AssignmentValue) {
+    // Never infer the bit order of a mask or the element width of an enum
+    // array from its flattened parameter payload.
+    const selections = parameters.length > 0 && hasPackedSelection(expression);
+    const proven = selections ? { get: (id: number) => dimensions.has(id) ? id : undefined } : ids;
+    const value = remapValue(expression, proven, undefined, iteration, dimensions);
+    return value && evaluateTraceValue(value, undefined, id => operands.get(id))?.bits;
+  }
+  function isFalse(expression: AssignmentValue): boolean {
+    // Each side of a logical conjunction is self-determined. An unavailable
+    // packed operand cannot change a proven zero on the other side.
+    if (expression.op === "binary" && expression.args[0] === "and")
+      return isFalse(expression.args[1]) || isFalse(expression.args[2]);
+    const condition = bits(expression);
+    return condition !== undefined && /^0+$/.test(condition);
+  }
+  const predicate = branch.loopTest?.condition ?? branch.loneIfCondition ?? branch.selectedIfCondition;
+  if (predicate) return isFalse(predicate);
+  const match = branch.caseWithoutDefault;
+  if (!match?.labels.length || match.labels.length > 32) return false;
+  const selector = bits(match.selector);
+  if (!selector) return false;
+  // The width of any case item can affect all comparisons.
+  return match.labels.every((expression) => {
+    const label = bits(expression);
+    return label?.length === selector.length && label !== selector;
+  });
+}
+
 async function bindGenerateAssignments(
   trace: VideTrace,
   instance: string,
   design: DesignSession,
   direction: TraceDirection,
   sourceUri: (file: string) => string,
+  blockLocals?: Set<number>,
 ): Promise<VideTrace> {
   if (
     (design.kind !== "kdb" && !design.generateScopes) ||
@@ -1632,18 +1817,8 @@ async function bindGenerateAssignments(
   )
     return trace;
 
-  let module = instance;
-  for (;;) {
-    const subject = await design.resolve(module).catch(() => undefined);
-    if (!subject) return trace;
-    if (subject.kind !== "npiGenScope") break;
-    const parent =
-      design.kind === "kdb"
-        ? subject.instance
-        : await design.parent(module).catch(() => "");
-    if (!parent || !module.startsWith(parent + ".")) return trace;
-    module = parent;
-  }
+  const module = await enclosingGenerateModule(instance, design);
+  if (!module) return trace;
 
   const signals = new Map(trace.signals.map((signal) => [signal.id, signal]));
   const bindings = new Map<string, number | null>();
@@ -1658,34 +1833,6 @@ async function bindGenerateAssignments(
     Promise<readonly (Location | DesignGenerateScope)[]>
   >();
   let scanBudget = 4096;
-
-  function branchIsInactive(
-    branch: NonNullable<
-      VideTrace["assignments"][number]["generateBranches"]
-    >[number],
-    indices: ReadonlyMap<string, number>,
-  ) {
-    const noSignals = new Map<number, number>();
-    function bits(expression: AssignmentValue) {
-      const value = remapValue(expression, noSignals, undefined, indices);
-      return (
-        value && evaluateTraceValue(value, undefined, () => undefined)?.bits
-      );
-    }
-    if (branch.loneIfCondition) {
-      const condition = bits(branch.loneIfCondition);
-      return condition !== undefined && /^0+$/.test(condition);
-    }
-    const match = branch.caseWithoutDefault;
-    if (!match?.labels.length || match.labels.length > 32) return false;
-    const selector = bits(match.selector);
-    if (!selector) return false;
-    // The width of any case item can affect all comparisons.
-    return match.labels.every((expression) => {
-      const label = bits(expression);
-      return label?.length === selector.length && label !== selector;
-    });
-  }
 
   async function owners(
     branches: NonNullable<VideTrace["assignments"][number]["generateBranches"]>,
@@ -1776,7 +1923,7 @@ async function bindGenerateAssignments(
         }
         if (
           Boolean(seen.size) === alternative &&
-          (seen.size || !branchIsInactive(branch, indices))
+          (seen.size || !(await branchIsInactive(branch, indices, parent, design, sourceUri)))
         )
           return;
       }
@@ -1788,9 +1935,13 @@ async function bindGenerateAssignments(
   async function bind(id: number, owner: string) {
     const signal = signals.get(id);
     if (!signal?.declaration) return;
-    if (signal.instance) return id;
+    if (signal.instance || signal.enumValue || signal.packageParameterValue) return id;
+    // A named procedural block can be nested inside a generated instance.
+    // KDB reports its variable under the module, with the iteration and
+    // block present only in the full name.
+    const lexical = traceSignalScope(signal, owner);
     for (
-      let scope = owner;
+      let scope = lexical;
       scope.length >= module.length;
       scope = scope.slice(0, scope.lastIndexOf("."))
     ) {
@@ -1799,22 +1950,34 @@ async function bindGenerateAssignments(
       if (cached !== null) {
         if (cached !== undefined) return cached;
         if (--scanBudget < 0) return;
-        const record = await design
-          .resolve(scope + "." + signal.name)
-          .catch(() => undefined);
-        if (
-          record?.instance === scope &&
-          record.file &&
-          sourceUri(record.file) === signal.declaration.uri &&
-          record.line === signal.declaration.range.start.line + 1
-        ) {
-          const bound = instance === scope ? id : nextSignal++;
+        const path = scope + "." + signal.name;
+        // A procedural for declaration belongs to the RTL loop, even when
+        // its block is unnamed and the simulator has no object for it.
+        const loopLocal = signal.proceduralLoopVariable;
+        const record = loopLocal ? undefined : await design.resolve(path).catch(() => undefined);
+        const namedLocal = scope === lexical && record && isTraceBlockLocal(signal, scope, record);
+        const declaredHere = record?.file && (record.instance === scope || namedLocal) &&
+          matchesSignalDeclaration(signal, sourceUri(record.file), record.line - 1);
+        if (loopLocal || declaredHere) {
+          // A loop can write a bus in its enclosing named block. Its reader
+          // outside the loop already uses the original declaration ID.
+          const shared = scope === instance || scope === traceSignalScope(signal, instance);
+          const bound = shared ? id : nextSignal++;
+          // These local reads and writes have already been unrolled. A
+          // remote query would bind the surrounding constants a second
+          // time under the procedural block instead of the module.
+          if (namedLocal && !signal.instanceParameter) blockLocals?.add(bound);
           bindings.set(key, bound);
+          const parameter = signal.instanceParameter && record && isParameterKind(record.kind)
+            ? record.parameterValue : undefined;
+          const resolved = parameter ? { ...signal, instanceParameterValue: parameter } : signal;
           if (bound !== id) {
-            signals.set(bound, { ...signal, id: bound, instance: scope });
+            signals.set(bound, { ...resolved, id: bound, instance: scope });
             const items = copies.get(id) ?? [];
             items.push(bound);
             copies.set(id, items);
+          } else if (parameter) {
+            signals.set(id, resolved);
           }
           return bound;
         }
@@ -1856,9 +2019,15 @@ async function bindGenerateAssignments(
       const targetIndex =
         assignment.targetIndex &&
         remapValue(assignment.targetIndex, ids, undefined, indices);
-      const constant =
-        targetIndex && targetIndex.op !== "packedIndexedSelect" && targetIndex.op !== "packedPartSelect" &&
-        evaluateTraceValue(targetIndex, undefined, () => undefined);
+      // A packed selector denotes a whole subarray or part of one. Keep its
+      // coordinates until the instance's packed dimensions are available.
+      const constant = targetIndex && targetIndex.op !== "packedIndexedSelect" &&
+        targetIndex.op !== "packedPartSelect" && targetIndex.op !== "packedBoundSelect"
+        ? evaluateTraceValue(targetIndex, undefined, id => {
+            const parameter = signals.get(id)?.instanceParameterValue;
+            return parameter && { ...parameter, width: parameter.bits.length };
+          })
+        : undefined;
       const fixedBit = constant && traceInteger(constant.bits, constant.signed);
       const bit =
         !assignment.targetIndexedPart &&
@@ -1886,6 +2055,7 @@ async function bindGenerateAssignments(
         inputs: assignment.inputs.map((input) => ({
           ...input,
           signal: ids.get(input.signal)!,
+          loopIndex: remapLoopIndex(input.loopIndex, ids),
           triggerQualifier: input.triggerQualifier
             ? remap(input.triggerQualifier, ids, undefined, indices) ?? null : input.triggerQualifier,
           hierarchicalIndices: input.hierarchicalIndices?.map(
@@ -1975,10 +2145,19 @@ async function bindGenerateAssignments(
   };
 }
 
+export function remapLoopIndex(
+  bounds: VideTrace["assignments"][number]["inputs"][number]["loopIndex"],
+  ids: ReadonlyMap<number, number>,
+) {
+  if (!bounds || "endExclusive" in bounds) return bounds;
+  const endParameter = ids.get(bounds.endParameter);
+  if (endParameter !== undefined) return { start: bounds.start, endParameter };
+}
+
 function remapWordRead(
   read: VideTrace["assignments"][number]["wordRead"],
   ids: Pick<ReadonlyMap<number, number>, "get">,
-  scopedIds?: ReadonlyMap<number | string, number>,
+  scopedIds?: ScopedBindings,
   generateIndices?: ReadonlyMap<string, number>,
 ) {
   if (!read) return undefined;
@@ -2047,6 +2226,11 @@ async function bindGenerateScope(
   for (;;) {
     const scope = ancestors[ancestors.length - 1];
     const resolved = await design.resolve(scope).catch(() => undefined);
+    const block = namedBlockParent(scope, resolved);
+    if (block) {
+      ancestors.push(block);
+      continue;
+    }
     if (resolved?.kind !== "npiGenScope") break;
     const parent = await design.parent(scope).catch(() => "");
     if (!parent || !scope.startsWith(parent + ".")) break;
@@ -2063,8 +2247,7 @@ async function bindGenerateScope(
       if (
         record?.instance !== scope ||
         !record.file ||
-        sourceUri(record.file) !== signal.declaration.uri ||
-        record.line !== signal.declaration.range.start.line + 1
+        !matchesSignalDeclaration(signal, sourceUri(record.file), record.line - 1)
       )
         continue;
       if (scope !== instance) inherited.set(signal.id, scope);
@@ -2115,6 +2298,7 @@ async function resolveInterfacePaths(
   }
 
   function selectionBounds(value: BoundSelection) {
+    if (value.op === "boundRepeat") return [value.args[0]];
     return value.op === "packedBoundSelect" ? [value.args[3], value.args[4]] : [value.args[1], value.args[2]];
   }
 
@@ -2122,8 +2306,6 @@ async function resolveInterfacePaths(
     value: BoundSelection,
     values: ReadonlyMap<number, VideTrace["signals"][number]["parameterValue"]>,
   ): AssignmentValue {
-    const packed = value.op === "packedBoundSelect" ? value.args : undefined;
-    const signal = value.args[0];
     const bounds = selectionBounds(value).map((bound) => {
       const result = evaluateTraceValue(bound, undefined, (id) => {
         const parameter = values.get(id);
@@ -2132,6 +2314,13 @@ async function resolveInterfacePaths(
       return result && traceInteger(result.bits, result.signed);
     });
     const [first, last] = bounds;
+    if (value.op === "boundRepeat") {
+      return first !== undefined && first > 0n && first <= 4096n
+        ? { op: "repeat", args: [Number(first), value.args[1]] }
+        : value;
+    }
+    const packed = value.op === "packedBoundSelect" ? value.args : undefined;
+    const signal = value.args[0];
     if (
       first === undefined ||
       last === undefined ||
@@ -2187,7 +2376,8 @@ async function resolveInterfacePaths(
     if (!hasBounds) return;
     const values = new Map(await Promise.all([...parameterIds].map(async id => {
       const declaration = declarations.get(id);
-      const value = declaration?.packageParameterValue ?? declaration?.enumValue ?? await parameter(id, owner);
+      const value = declaration?.packageParameterValue ?? declaration?.enumValue ??
+        declaration?.instanceParameterValue ?? await parameter(id, owner);
       return [id, value] as const;
     })));
     const result = mapAssignmentSelections(assignment, selection => resolveBoundSelection(selection, values));
@@ -2279,7 +2469,7 @@ async function resolveInterfacePaths(
   );
   await Promise.all(
     [...declarations.values()].map(async (signal) => {
-      if (signal.instanceParameter && !signal.parameterValue) {
+      if (signal.instanceParameter && !signal.parameterValue && !signal.instanceParameterValue) {
         const value = await parameter(signal.id, instance);
         if (value) signal.instanceParameterValue = value;
       }
@@ -2328,8 +2518,24 @@ type OperandBinding = Pick<
   uri: string;
   owner: string;
   component?: number;
+  range?: [number, number];
   shape?: { width: number; twoState: boolean };
 };
+
+function matchesInterfaceRange(
+  operand: { interfaceRange?: [number, number]; interfaceRangeRequired?: boolean },
+  member: { packedRange?: [number, number]; interfaceRange?: [number, number] },
+) {
+  const range = member.interfaceRange;
+  if (!operand.interfaceRangeRequired)
+    return range?.[0] === operand.interfaceRange?.[0] && range?.[1] === operand.interfaceRange?.[1];
+  // VIDE retains the member declaration. Only the bound interface knows
+  // its overridden parameters and packed direction.
+  const bounds = member.packedRange;
+  if (!range || !bounds || operand.interfaceRange) return false;
+  return range.every(bit => Number.isSafeInteger(bit) && bit >= Math.min(...bounds) && bit <= Math.max(...bounds)) &&
+    (range[0] === range[1] || Math.sign(range[0] - range[1]) === Math.sign(bounds[0] - bounds[1]));
+}
 
 async function operandBindings(
   trace: VideTrace,
@@ -2392,11 +2598,9 @@ async function operandBindings(
             (!Number.isInteger(member.interfaceWidth) ||
               member.interfaceWidth! < 1 ||
               member.interfaceTwoState === undefined)) ||
-          member.interfaceRange?.[0] !== operand.interfaceRange?.[0] ||
-          member.interfaceRange?.[1] !== operand.interfaceRange?.[1] ||
+          !matchesInterfaceRange(operand, member) ||
           member.fullname !== member.instance + "." + signal.name ||
-          sourceUri(member.file) !== signal.declaration.uri ||
-          member.line !== signal.declaration.range.start.line + 1
+          !matchesSignalDeclaration(signal, sourceUri(member.file), member.line - 1)
         )
           continue;
         const {
@@ -2412,6 +2616,7 @@ async function operandBindings(
           signal: signal.name,
           write,
           component: part?.[0],
+          range: member.interfaceRange,
           shape: part && {
             width: member.interfaceWidth!,
             twoState: member.interfaceTwoState!,
@@ -2427,29 +2632,37 @@ async function resolveInstanceParameter(
   design: DesignSession,
   sourceUri: (file: string) => string,
   owner: string,
-  signal: VideTrace["signals"][number],
+  signal: Pick<VideTrace["signals"][number], "name" | "declaration" | "instance" | "lexicalScope">,
 ) {
   const declaration = signal.declaration;
   if (!declaration) return;
-  for (let scope = signal.instance ?? owner; scope; ) {
+  const origin = signal.instance ?? owner;
+  const lexical = traceSignalScope(signal, owner);
+  for (let scope = lexical; scope; ) {
     const record = await design
       .resolve(scope + "." + signal.name)
       .catch(() => undefined);
     if (record) {
       if (
-        record.kind === "npiParameter" &&
+        isParameterKind(record.kind) &&
         record.instance === scope &&
         record.parameterValue &&
-        sourceUri(record.file) === declaration.uri &&
+        sameTraceSource(sourceUri(record.file), declaration.uri) &&
         record.line === declaration.range.start.line + 1
       )
         return record.parameterValue;
       return;
     }
+    if (scope === lexical && scope !== origin) {
+      scope = origin;
+      continue;
+    }
     if (signal.instance) return;
     const node = await design.resolve(scope).catch(() => undefined);
     if (node?.kind !== "npiGenScope") return;
-    scope = await design.parent(scope).catch(() => "");
+    const parent = await design.parent(scope).catch(() => "");
+    if (!parent || !scope.startsWith(parent + ".")) return;
+    scope = parent;
   }
 }
 
@@ -2542,12 +2755,18 @@ async function resolveKdbOperand(
     if (member?.fullname === fullname && member.instance === instance)
       return member;
   }
-  const local = await memberAt([owner, ...scopes].join("."));
-  if (local) return local;
   const [qualifier, ...children] = scopes;
   const ancestors = owner.split(".");
   while (ancestors.length) {
     const scope = ancestors.join(".");
+    // A short upward reference (e.g. u_leaf.middle) can start in the
+    // enclosing module. Stop at the nearest binding, even if the requested
+    // member is missing, to avoid connecting a shadowed outer instance.
+    const child = scope + "." + qualifier;
+    const local = await memberAt([scope, ...scopes].join("."));
+    if (local) return local;
+    if ((await design.resolve(child).catch(() => undefined))?.fullname === child)
+      return;
     const location = await design.resolve(scope).catch(() => undefined);
     // A module type can qualify an upward scope even when each instance
     // has a different name. Match the nearest elaborated scope.
@@ -2590,7 +2809,7 @@ async function hierarchicalLoad(
       (input) =>
         input.signal === source.id &&
         input.hierarchical &&
-        input.location.uri === uri &&
+        sameTraceSource(input.location.uri, uri) &&
         input.location.range.start.line === read.line - 1 &&
         (input.byteColumn ?? input.location.range.start.character) ===
           read.column - 1,
@@ -2636,10 +2855,10 @@ function bindHierarchicalOperands(
     signal: string,
     write: boolean,
     component?: number,
-  ) => JSON.stringify([owner, uri, line, column, signal, write, component]);
+  ) => JSON.stringify([owner, traceUriKey(uri), line, column, signal, write, component]);
   const references = new Map<
     string,
-    Pick<OperandBinding, "instance" | "shape"> | null
+    Pick<OperandBinding, "instance" | "shape" | "range"> | null
   >();
   const elaboratedReferences = design.hierarchicalAccesses?.(instance) ?? [];
   for (const read of [
@@ -2661,13 +2880,16 @@ function bindHierarchicalOperands(
     );
     const previous = references.get(location);
     const shape = "shape" in read ? read.shape : undefined;
+    const range = "range" in read ? read.range : undefined;
     references.set(
       location,
       previous === undefined ||
         (previous?.instance === read.instance &&
+          previous.range?.[0] === range?.[0] &&
+          previous.range?.[1] === range?.[1] &&
           previous.shape?.width === shape?.width &&
           previous.shape?.twoState === shape?.twoState)
-        ? { instance: read.instance, shape }
+        ? { instance: read.instance, shape, range }
         : null,
     );
   }
@@ -2682,6 +2904,7 @@ function bindHierarchicalOperands(
       location: VideTrace["assignments"][number]["location"];
       byteColumn?: number;
       interfaceComponent?: [number, number];
+      interfaceRangeRequired?: boolean;
     },
     write: boolean,
     owner: string,
@@ -2700,17 +2923,17 @@ function bindHierarchicalOperands(
         operand.interfaceComponent?.[0],
       ),
     );
-    if (!member) return undefined;
+    if (!member || (operand.interfaceRangeRequired && !member.range)) return undefined;
     const scope = member.instance;
     const identity = JSON.stringify([signal.id, scope]);
     const id = scoped.get(identity) ?? next++;
     scoped.set(identity, id);
     signals.set(id, { ...signal, id, instance: scope });
-    return { id, shape: member.shape };
+    return { id, shape: member.shape, range: member.range };
   };
   const assignments = trace.assignments.flatMap((assignment) => {
     const owner = assignment.instance ?? instance;
-    const scopedIds = new Map<number | string, number>();
+    const scopedIds = new Map<number | string, ScopedBinding>();
     let unresolved = false;
     const inputs = assignment.inputs.flatMap((input) => {
       if (!input.hierarchical) return [input];
@@ -2723,11 +2946,11 @@ function bindHierarchicalOperands(
         const part = input.interfaceComponent;
         scopedIds.set(
           part ? componentKey(input.sourceOffset, part[0]) : input.sourceOffset,
-          member.id,
+          member,
         );
       }
-      const { hierarchicalPath, hierarchicalIndices, ...bound } = input;
-      return [{ ...bound, signal: member.id }];
+      const { hierarchicalPath, hierarchicalIndices, interfaceRangeRequired, ...bound } = input;
+      return [{ ...bound, signal: member.id, interfaceRange: member.range ?? input.interfaceRange }];
     });
     const originalTargets = new Set(
       assignment.hierarchicalTargets?.map(({ signal }) => signal),
@@ -2739,8 +2962,8 @@ function bindHierarchicalOperands(
         if (member) {
           if (target.interfaceComponent && member.shape)
             shapes.set(target.interfaceComponent[0], member.shape);
-          const { hierarchicalPath, hierarchicalIndices, ...bound } = target;
-          return [{ ...bound, signal: member.id }];
+          const { hierarchicalPath, hierarchicalIndices, interfaceRangeRequired, ...bound } = target;
+          return [{ ...bound, signal: member.id, interfaceRange: member.range ?? target.interfaceRange }];
         }
         for (const input of inputs)
           frontier.push({
@@ -2763,6 +2986,8 @@ function bindHierarchicalOperands(
       inputs,
       targets,
       hierarchicalTargets,
+      targetRange: assignment.targetRange ?? (hierarchicalTargets?.length === 1
+        ? hierarchicalTargets[0].interfaceRange : undefined),
       hasUnresolvedOperands: unresolved || assignment.hasUnresolvedOperands,
       continuousVariableDelay: unresolved ? undefined : remapVariableDelay(assignment.continuousVariableDelay, localIds),
       continuousDelayExpression: unresolved ? undefined :
@@ -2927,7 +3152,7 @@ async function applyGenerateBranches(
   if (!trace.assignments.some((item) => item.generateBranches?.length))
     return trace;
   const labelKey = ({ uri, name, line, byteColumn }: GenerateLabel) =>
-    JSON.stringify([uri, name, line, byteColumn]);
+    JSON.stringify([traceUriKey(uri), name, line, byteColumn]);
   const sites = design.generateLabels?.(instance) ?? [];
   const elaborated = new Set(
     sites
@@ -2962,7 +3187,7 @@ async function applyGenerateBranches(
       const [endLine, endColumn] = blockEnd;
       const matches = unnamedSites.filter(
         ({ uri, line, column }) =>
-          uri === label.uri &&
+          sameTraceSource(uri, label.uri) &&
           (line > label.line ||
             (line === label.line && column >= label.byteColumn)) &&
           (line < endLine || (line === endLine && column < endColumn)),
@@ -3014,8 +3239,13 @@ async function applyGenerateBranches(
     }
     return resolved;
   }
+  // VIDE's branch list starts at the module even when the requested signal
+  // is itself declared in a nested generate block.
+  const startScope = design.kind === "kdb"
+    ? await enclosingGenerateModule(instance, design) ?? instance
+    : instance;
   for (const assignment of trace.assignments) {
-    let scope = instance;
+    let scope = startScope;
     let resolved = true;
     let excluded = false;
     for (const branch of assignment.generateBranches ?? []) {
@@ -3031,9 +3261,10 @@ async function applyGenerateBranches(
           alternative = true;
           break;
         }
-      // Absence alone gives no proof. An elaborated sibling proves exclusion
-      // only when both alternatives have source locations.
-      if (branch.selected && !selected && alternative) {
+      if (branch.selected && !selected && (
+        alternative ||
+        (resolved && await branchIsInactive(branch, new Map(), scope, design, sourceUri))
+      )) {
         excluded = true;
         break;
       }
@@ -3044,16 +3275,15 @@ async function applyGenerateBranches(
       }
     }
     if (excluded) continue;
-    if (!resolved) uncertain.add(assignment);
-    if (trace.scope === "module") {
-      if (resolved)
-        assignments.push({
-          ...assignment,
-          instance: assignment.instance ?? scope,
-        });
-    } else {
-      assignments.push(assignment);
+    if (!resolved) {
+      uncertain.add(assignment);
+      if (trace.scope === "module") continue;
     }
+    // The statement belongs to its elaborated block, even when it drives a
+    // signal declared in the parent module. Keep the signal's own identity.
+    const bindScope = resolved && !assignment.instance &&
+      (trace.scope === "module" || scope !== startScope);
+    assignments.push(bindScope ? { ...assignment, instance: scope } : assignment);
   }
   if (trace.scope === "module")
     return {
@@ -3064,7 +3294,7 @@ async function applyGenerateBranches(
         : trace.diagnostics,
     };
   if (assignments.length === trace.assignments.length && !uncertain.size)
-    return trace;
+    return { ...trace, assignments };
   const distances = traceDistances({ ...trace, assignments }, direction);
   const retainedSignals = new Set(distances.keys());
   const frontier = trace.frontier.filter((item) => distances.has(item.signal));

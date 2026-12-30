@@ -6,6 +6,29 @@ const maxEdges = 500;
 const labelBudget = Math.floor(maxText / 8);
 const groupEnd = "  end";
 
+// Keep just enough hierarchy to identify each signal in a local diagram.
+// Dots in an escaped identifier need not be hierarchy separators.
+export function compactSignalLabels(names: readonly string[]) {
+  const suffixes = new Map<string, string[]>();
+  const counts = new Map<string, number>();
+  for (const name of new Set(names)) {
+    const choices = [name];
+    if (!name.includes("\\")) {
+      for (
+        let dot = name.indexOf(".");
+        dot >= 0;
+        dot = name.indexOf(".", dot + 1)
+      )
+        choices.push(name.slice(dot + 1));
+    }
+    for (const suffix of choices)
+      counts.set(suffix, (counts.get(suffix) ?? 0) + 1);
+    suffixes.set(name, choices.reverse());
+  }
+  return (name: string) =>
+    suffixes.get(name)?.find((suffix) => counts.get(suffix) === 1) ?? name;
+}
+
 export function mermaidLabel(text: string) {
   return text.replace(
     /[^A-Za-z0-9 _.$:/-]/g,
@@ -26,13 +49,24 @@ export function mermaidOutput<K extends string>(field: K, pages: string[]) {
   } as Record<K, string> & Partial<Record<`${K}Pages`, string[]>>;
 }
 
-export function mermaidMarkdown(pages: readonly string[]) {
-  return pages.map((page) => "```mermaid\n" + page + "\n```").join("\n\n");
+export function* mermaidMarkdownParts(pages: Iterable<string>) {
+  let separator = "";
+  for (const page of pages) {
+    yield separator + "```mermaid\n" + page + "\n```";
+    separator = "\n\n";
+  }
 }
 
-export function createMermaidFlowchart(classes: Record<string, string> = {}) {
+export function mermaidMarkdown(pages: Iterable<string>) {
+  return Array.from(mermaidMarkdownParts(pages)).join("");
+}
+
+export function createMermaidFlowchart(
+  classes: Record<string, string> = {},
+  direction: "LR" | "TB" = "LR",
+) {
   const header = [
-    "flowchart LR",
+    "flowchart " + direction,
     ...Object.entries(classes).map(
       ([name, style]) => "  classDef " + name + " " + style,
     ),
@@ -107,7 +141,7 @@ export function createMermaidFlowchart(classes: Record<string, string> = {}) {
     },
     node(
       id: string,
-      label: string,
+      label: string | [string, string] | [string, string, string],
       options: { group?: string; style?: string } = {},
     ) {
       const { group, style } = options;
@@ -115,7 +149,9 @@ export function createMermaidFlowchart(classes: Record<string, string> = {}) {
         "  " +
         id +
         '["' +
-        flowLabel(label) +
+        (typeof label === "string"
+          ? flowLabel(label)
+          : label.map(flowLabel).join("<br/>")) +
         '"]' +
         (style ? "\n  class " + id + " " + style : "");
       nodes.set(id, { line, group });
@@ -132,6 +168,15 @@ export function createMermaidFlowchart(classes: Record<string, string> = {}) {
           " " +
           target,
       );
+    },
+    // A gap belongs only to its own incident edges. Once emitted, its line
+    // lives in the current page and need not stay in the node catalogue.
+    releaseNode(id: string) {
+      if (rendered.delete(id)) nodes.delete(id);
+    },
+    takeCompletedPages(breakPage = false) {
+      if (breakPage && pageNodes.size) flush();
+      return pages.splice(0);
     },
     pages() {
       for (const id of nodes.keys()) if (!rendered.has(id)) append([id]);

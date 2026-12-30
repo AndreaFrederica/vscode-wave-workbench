@@ -18,8 +18,9 @@
 #endif
 
 enum {
-    MAX_WATCHES = 64, MAX_PACKED_WIDTH = 4096, MAX_PACKED_DIMENSIONS = 8,
-    MAX_STATEMENT_SCOPES = 16, MAX_STATEMENTS = 1024, MAX_STATEMENT_DEPTH = 64,
+    MAX_WATCHES = 4096, MAX_PACKED_WIDTH = 4096, MAX_PACKED_DIMENSIONS = 8,
+    MAX_STATEMENT_SCOPES = 16, MAX_STATEMENTS = 8192, MAX_STATEMENT_DEPTH = 64,
+    MAX_INTERFACE_ACCESSES = 32,
 };
 
 struct PackedRange {
@@ -42,8 +43,8 @@ struct Watch {
     uint64_t driver_value_tick;
     char driver_value;
     struct WatchedDriverBit *driver_bits;
+    int driver_mask_reported;
     int driver_sample_pending;
-    int driver_forced;
     size_t dimension_count;
     struct PackedRange dimensions[MAX_PACKED_DIMENSIONS];
     size_t unpacked_count;
@@ -66,6 +67,7 @@ struct WatchedDriverBit {
     uint64_t net_change_tick;
     char value;
     int registered;
+    int forced;
     int pending;
     int switch_network;
     char *settled_drivers;
@@ -73,6 +75,16 @@ struct WatchedDriverBit {
     size_t slot_driver_count;
     struct WatchedDelayedSwitch *delayed_switches;
 };
+
+// cbForce/cbRelease can name the whole net even for a bit select. Accept
+// the range only from the immediately corresponding statement callback.
+static struct {
+    const struct Watch *watch;
+    int reason;
+    int first, last;
+    uint64_t time, ordinal;
+    int value_changed;
+} pending_driver_override;
 
 struct SwitchDelays;
 
@@ -345,7 +357,10 @@ static int write_probe(FILE *stream, const struct Probe *probe, const char *kind
         fprintf(stream, ",\"attemptedTargetRange\":[%d,%d]",
                 attempted_range[0], attempted_range[1]);
     if (value) fprintf(stream, ",\"value\":\"%s\"", value);
-    if (evaluation) fprintf(stream, ",\"evaluationOrdinal\":%" PRIu64, evaluation - 1);
+    if (evaluation) {
+        const char *field = !strcmp(kind, "nba-tag-observed") ? "taggedEvaluationOrdinal" : "evaluationOrdinal";
+        fprintf(stream, ",\"%s\":%" PRIu64, field, evaluation - 1);
+    }
     if (value_change) fprintf(stream, ",\"valueChangeOrdinal\":%" PRIu64, value_change - 1);
     if (timing) fprintf(stream, ",\"timing\":\"%s\"", timing);
     if (timing && target->selected) {
@@ -590,10 +605,14 @@ void wave_workbench_blocking_write_part(
     const int too_wide = errno == ERANGE;
     const int unknown = index[0] && !index[1] && strchr("xXzZ", index[0]);
     const int uncertain_layout = selection->selected == 3 && !strcmp(index, "?");
-    const int valid_layout = selection->selected == 2 ||
+    const int fixed = selection->selected == 1;
+    const int64_t delta = fixed ? (int64_t)selection->left - selection->right : selection->left;
+    const int valid_layout = (fixed && base == selection->right && !unknown && !too_wide &&
+        selection->left >= low && selection->left <= high && base >= low && base <= high &&
+        (!delta || (delta < 0) == (left < right))) || selection->selected == 2 ||
         (selection->selected == 3 && right == 0 && left == selection->right - 1);
     if (!valid_layout || strcmp(probe->kind, "blocking") ||
-        width != (size_t)llabs(selection->left) + 1 || value[width] ||
+        width != (size_t)llabs(delta) + 1 || value[width] ||
         width > MAX_PACKED_WIDTH ||
         (!uncertain_layout && !unknown && (end == index || *end))) {
         recording_failed("invalid blocking part selection for", probe->signal);
@@ -604,7 +623,7 @@ void wave_workbench_blocking_write_part(
     // Bound the base before computing the other endpoint.
     const int distant = too_wide || base < low - MAX_PACKED_WIDTH ||
                         base > high + MAX_PACKED_WIDTH;
-    const int64_t other = distant ? base : base + selection->left;
+    const int64_t other = distant ? base : base + delta;
     const int64_t first = base < other ? base : other;
     const int64_t last = base < other ? other : base;
     if (uncertain_layout || unknown || distant || first > high || last < low ||
@@ -669,6 +688,8 @@ struct ModportTarget {
     int tracked;
     int uncertain;
     char prior[MAX_PACKED_WIDTH + 1];
+    uint64_t deferred_tick;
+    unsigned char deferred_values[MAX_PACKED_WIDTH];
 };
 
 static struct ModportWrite modport_writes[MAX_MODPORT_COMPONENTS];
@@ -681,8 +702,6 @@ static int modport_deferred;
 static int modport_read_only_pending;
 static uint64_t modport_tick;
 static size_t modport_covered;
-static uint64_t ambiguous_modport_tick[MAX_WATCHES];
-static int ambiguous_modport_watch[MAX_WATCHES];
 static const size_t modport_widths[sizeof(probes) / sizeof(*probes)] =
     WAVE_WORKBENCH_VCS_MODPORT_WIDTHS;
 
@@ -704,8 +723,6 @@ static void arm_modport_write(struct ModportWrite *write) {
             strcmp(watch->signal, probe->signal))
             continue;
         struct ModportTarget *target = &modport_targets[index];
-        if (ambiguous_modport_watch[index] && ambiguous_modport_tick[index] == tick())
-            target->uncertain = 1;
         if (!target->tracked) {
             const char *bits = packed_value(watch);
             if (!bits) return;
@@ -713,9 +730,10 @@ static void arm_modport_write(struct ModportWrite *write) {
             target->tracked = 1;
         }
         write->watch = (int)index;
-        write->offset = 0;
+        write->offset = SIZE_MAX;
         if (!selection->selected) {
             if (write->width != (size_t)watch->width) target->uncertain = 1;
+            else write->offset = 0;
             return;
         }
         vpiHandle left = vpi_handle(vpiLeftRange, watch->object);
@@ -740,11 +758,47 @@ static void arm_modport_write(struct ModportWrite *write) {
     }
 }
 
+static unsigned char modport_value_mask(char bit) {
+    switch (tolower((unsigned char)bit)) {
+        case '0': return 1;
+        case '1': return 2;
+        case 'x': return 4;
+        case 'z': return 8;
+        default: return 15;
+    }
+}
+
+// An earlier, deferred writer may still cause a callback during the next
+// assignment. Only its actual targets and evaluated four-state bits compete.
+static void remember_deferred_modport(const struct ModportWrite *write) {
+    struct ModportTarget *target = &modport_targets[write->watch];
+    if (target->deferred_tick != modport_tick) {
+        target->deferred_tick = modport_tick;
+        memset(target->deferred_values, 0, sizeof(target->deferred_values));
+    }
+    if (write->offset == SIZE_MAX) {
+        memset(target->deferred_values, 15, sizeof(target->deferred_values));
+        return;
+    }
+    for (size_t bit = 0; bit < write->width; ++bit)
+        target->deferred_values[write->offset + bit] |= modport_value_mask(write->value[bit]);
+}
+
 static void observe_modport_change(const struct Watch *watch, const char *bits) {
     if (!modport_active || tick() != modport_tick) return;
     const int index = (int)(watch - watches);
     struct ModportTarget *target = &modport_targets[index];
     if (!target->tracked || target->uncertain || !strcasecmp(target->prior, bits)) return;
+    if (target->deferred_tick == modport_tick) {
+        for (int bit = 0; bit < watch->width; ++bit) {
+            const unsigned char value = modport_value_mask(bits[bit]);
+            if (modport_value_mask(target->prior[bit]) != value &&
+                (target->deferred_values[bit] & value)) {
+                target->uncertain = 1;
+                return;
+            }
+        }
+    }
     size_t match = modport_count;
     for (size_t item = 0; item < modport_count; ++item) {
         const struct ModportWrite *write = &modport_writes[item];
@@ -811,10 +865,7 @@ static void finish_deferred_modport(int competing_write) {
         const struct ModportWrite *write = &modport_writes[item];
         uint64_t *pending = &pending_blocking[write->probe];
         if (!*pending) continue;
-        if (competing_write && write->watch >= 0) {
-            ambiguous_modport_watch[write->watch] = 1;
-            ambiguous_modport_tick[write->watch] = tick();
-        }
+        if (competing_write && write->watch >= 0) remember_deferred_modport(write);
         emit_probe(&probes[write->probe], "assignment-unobserved", NULL, *pending, NULL);
         *pending = 0;
     }
@@ -1024,17 +1075,55 @@ static uint64_t coalesced_nba_change(const struct NbaTarget *target,
     return watch->last_change;
 }
 
-static PLI_INT32 on_nba_tag(p_cb_data callback) {
-    if (failed || !ready) return 0;
-    struct NbaTarget *target = (struct NbaTarget *)callback->user_data;
+static uint64_t read_nba_tag(p_cb_data callback, const struct Probe *probe) {
     s_vpi_value value = { .format = vpiBinStrVal };
     vpi_get_value(callback->obj, &value);
     const char *bits = value.value.str;
     if (!bits || strlen(bits) != 64 || bits[strspn(bits, "01")]) {
-        recording_failed("invalid NBA observation tag for", target->probe->signal);
+        recording_failed("invalid NBA observation tag for", probe->signal);
         return 0;
     }
     const uint64_t encoded = (uint64_t)strtoull(bits, NULL, 2);
+    if (!encoded) recording_failed("empty NBA observation tag for", probe->signal);
+    return encoded;
+}
+
+#ifdef WAVE_WORKBENCH_NBA_SCHEDULE_TAGS
+// A per-site tag and the shared commit tag may fire in either order.
+// Sample the actual destination at this callback without consuming a pending
+// evaluation or manufacturing a value change from the scheduled RHS.
+static PLI_INT32 on_nba_schedule(p_cb_data callback) {
+    if (failed || !ready) return 0;
+    const struct Probe *probe = (const struct Probe *)callback->user_data;
+    const size_t index = (size_t)(probe - probes);
+    const struct ProbeTarget *selection = &probe_targets[index];
+    const struct NbaTarget *target = nba_by_probe[index];
+    const uint64_t token = read_nba_tag(callback, probe);
+    if (!token) return 0;
+    s_vpi_value value = { .format = vpiBinStrVal };
+    vpi_get_value(target->target, &value);
+    const size_t start = selection->selected
+        ? (size_t)llabs((int64_t)selection->left - target->left) : 0;
+    const size_t width = selection->selected
+        ? (size_t)llabs((int64_t)selection->left - selection->right) + 1 : (size_t)target->width;
+    if (token > ordinal || width > MAX_PACKED_WIDTH || !width || !value.value.str ||
+        strlen(value.value.str) != (size_t)target->width || start + width > (size_t)target->width) {
+        recording_failed("invalid NBA schedule readback for", probe->signal);
+        return 0;
+    }
+    char sampled[MAX_PACKED_WIDTH + 1];
+    memcpy(sampled, value.value.str + start, width);
+    sampled[width] = '\0';
+    emit_probe(probe, "nba-tag-observed", sampled, token, NULL);
+    return 0;
+}
+#endif
+
+static PLI_INT32 on_nba_tag(p_cb_data callback) {
+    if (failed || !ready) return 0;
+    struct NbaTarget *target = (struct NbaTarget *)callback->user_data;
+    const uint64_t encoded = read_nba_tag(callback, target->probe);
+    if (!encoded) return 0;
     const uint64_t token = encoded / target->tag_count;
     struct NbaQueue *queue = &target->queues[encoded % target->tag_count];
     struct NbaEvaluation *observed = queue->head;
@@ -1043,6 +1132,7 @@ static PLI_INT32 on_nba_tag(p_cb_data callback) {
         recording_failed("NBA tag has no recorded evaluation for", target->probe->signal);
         return 0;
     }
+    s_vpi_value value = { .format = vpiBinStrVal };
     vpi_get_value(target->target, &value);
     const char *target_bits = value.value.str;
     const size_t width = observed->width;
@@ -1315,6 +1405,23 @@ static int register_nba_targets(void) {
             }
         }
         nba_by_probe[index] = target;
+#ifdef WAVE_WORKBENCH_NBA_SCHEDULE_TAGS
+        static const char *const schedule_tags[] = WAVE_WORKBENCH_NBA_SCHEDULE_TAGS;
+        if (schedule_tags[index]) {
+            char name[8192];
+            const int length = snprintf(name, sizeof(name), "%s.%s", probe->instance, schedule_tags[index]);
+            vpiHandle tag = length > 0 && (size_t)length < sizeof(name) ? vpi_handle_by_name(name, NULL) : NULL;
+            s_cb_data cb = {
+                .reason = cbValueChange, .cb_rtn = on_nba_schedule, .obj = tag,
+                .time = &target->time, .value = &target->value, .user_data = (PLI_BYTE8 *)probe,
+            };
+            if (selection->selected > 1 || target->tag_count != 1 ||
+                !tag || vpi_get(vpiSize, tag) != 64 || !vpi_register_cb(&cb)) {
+                recording_failed("NBA schedule tag unavailable for", probe->instance);
+                return 0;
+            }
+        }
+#endif
     }
     nba_execution = nba_target_count != 0;
     return 1;
@@ -2682,26 +2789,58 @@ static void write_continuous_drivers(FILE *stream, const struct Watch *watch, co
     if (written) fputc(']', stream);
 }
 
-static int write_change(FILE *stream, const struct Watch *watch,
-                        const char *bits, uint64_t time, int framed, int with_sample) {
-    if (fprintf(stream,
-                "%s{\"tick\":\"%" PRIu64 "\",\"ordinal\":%" PRIu64
-                ",\"kind\":\"signal-value-changed\",\"instance\":\"%.*s\","
-                "\"signal\":\"%s\",\"value\":\"%s\"",
-                framed ? "wave-workbench {\"execution\":" : "",
-                time, ordinal, (int)(watch->signal - watch->path - 1),
-                watch->path, watch->signal, bits) < 0) return 0;
-    if (record_drivers && !framed && strchr(bits, 'x')) {
-        char sampled_bits[MAX_PACKED_WIDTH + 1];
-        strcpy(sampled_bits, bits);
-        write_continuous_drivers(stream, watch, sampled_bits);
+// Read the simulator once per callback. A live session can simultaneously
+// save JSONL and stream the same event (including its ordinal) to the debugger.
+struct WatchEvent {
+    FILE *stream;
+    char *buffer;
+    size_t size;
+};
+
+static FILE *begin_watch_event(struct WatchEvent *event, const struct Watch *watch,
+                               const char *kind, uint64_t time, const char *bits) {
+    FILE *stream = recording;
+    if (live && (recording || record_drivers)) {
+        stream = open_memstream(&event->buffer, &event->size);
+        if (!stream) {
+            recording_failed("cannot buffer live event for", watch->path);
+            return NULL;
+        }
+    } else if (live) {
+        stream = stdout;
+        fputs("wave-workbench {\"execution\":", stream);
     }
+    event->stream = stream;
+    fprintf(stream, "{\"tick\":\"%" PRIu64 "\",\"ordinal\":%" PRIu64
+            ",\"kind\":\"%s\",\"instance\":\"%.*s\",\"signal\":\"%s\",\"value\":\"%s\"",
+            time, ordinal, kind, (int)(watch->signal - watch->path - 1), watch->path, watch->signal, bits);
+    return stream;
+}
+
+static int finish_watch_event(struct WatchEvent *event, int with_sample) {
+    FILE *stream = event->stream;
     fputc('}', stream);
-    if (with_sample) {
-        fputs(",\"conditionValues\":", stream);
-        write_sampled_values(stream);
+    int ok = !ferror(stream);
+    if (stream != recording && stream != stdout) {
+        if (fclose(stream) != 0) ok = 0;
+        if (ok && recording) ok = fwrite(event->buffer, 1, event->size, recording) == event->size;
+        if (ok) {
+            fputs("wave-workbench {\"execution\":", stdout);
+            ok = fwrite(event->buffer, 1, event->size, stdout) == event->size;
+        }
+        free(event->buffer);
     }
-    return fputs(framed ? "}\n" : "\n", stream) != EOF && !ferror(stream);
+    if (ok && recording) ok = fputc('\n', recording) != EOF && !ferror(recording);
+    if (ok && live) {
+        if (with_sample) {
+            fputs(",\"conditionValues\":", stdout);
+            write_sampled_values(stdout);
+        }
+        ok = fputs("}\n", stdout) != EOF && !ferror(stdout);
+    }
+    if (ok) ++ordinal;
+    else recording_failed("cannot write watched signal event", "");
+    return ok;
 }
 
 static char *driver_snapshot(struct WatchedDriverBit *bit, const struct ContinuousDriverSample *samples,
@@ -2724,19 +2863,6 @@ static char *driver_snapshot(struct WatchedDriverBit *bit, const struct Continuo
     return next;
 }
 
-static void write_driver_sample_header(const struct Watch *watch, uint64_t time, const char *bits) {
-    fprintf(recording, "{\"tick\":\"%" PRIu64 "\",\"ordinal\":%" PRIu64 ",\"kind\":\"contention-sampled\","
-            "\"instance\":\"%.*s\",\"signal\":\"%s\",\"value\":\"%s\"",
-            time, ordinal, (int)(watch->signal - watch->path - 1), watch->path, watch->signal, bits);
-}
-
-static void complete_driver_sample(void) {
-    if (fputs("}\n", recording) == EOF || ferror(recording))
-        recording_failed("cannot record changed drivers for", "");
-    else
-        ++ordinal;
-}
-
 static void flush_slot_drivers(struct WatchedDriverBit *bit, int offset, uint64_t time,
                                const char *bits, const char *settled) {
     const size_t count = bit->slot_driver_count;
@@ -2744,12 +2870,14 @@ static void flush_slot_drivers(struct WatchedDriverBit *bit, int offset, uint64_
         !strcmp(settled, bit->slot_drivers[count - 1])) {
         for (size_t index = 0; index < count; ++index) {
             const struct Watch *watch = bit->watch;
-            write_driver_sample_header(watch, time, bits);
-            if (watch->width == 1) fputs(",\"continuousDrivers\":", recording);
-            else fprintf(recording, ",\"continuousDriverBits\":[{\"offset\":%d,\"drivers\":", offset);
-            fputs(bit->slot_drivers[index], recording);
-            if (watch->width > 1) fputs("}]", recording);
-            complete_driver_sample();
+            struct WatchEvent event = { 0 };
+            FILE *stream = begin_watch_event(&event, watch, "contention-sampled", time, bits);
+            if (!stream) break;
+            if (watch->width == 1) fputs(",\"continuousDrivers\":", stream);
+            else fprintf(stream, ",\"continuousDriverBits\":[{\"offset\":%d,\"drivers\":", offset);
+            fputs(bit->slot_drivers[index], stream);
+            if (watch->width > 1) fputs("}]", stream);
+            if (!finish_watch_event(&event, 0)) break;
         }
     }
     for (size_t index = 0; index < count && index < MAX_SLOT_DRIVER_SAMPLES; ++index)
@@ -2760,19 +2888,20 @@ static void flush_slot_drivers(struct WatchedDriverBit *bit, int offset, uint64_
 static PLI_INT32 on_settled_driver_change(p_cb_data callback) {
     struct Watch *watch = (struct Watch *)callback->user_data;
     watch->driver_sample_pending = 0;
-    if (failed || !ready || !recording) return 0;
+    if (failed || !ready) return 0;
     const uint64_t time = tick();
     const char *value = packed_value(watch);
     if (!value) return 0;
     char bits[MAX_PACKED_WIDTH + 1];
     strcpy(bits, value);
     size_t written = 0;
+    struct WatchEvent event = { 0 };
     for (int offset = 0; offset < watch->width; ++offset) {
         struct WatchedDriverBit *bit = &watch->driver_bits[offset];
         if (!bit->pending) continue;
         bit->pending = 0;
         struct SwitchBoundary boundary = { .at_slot_end = 1 };
-        const int resolved_deadlines = !watch->driver_forced &&
+        const int resolved_deadlines = !bit->forced &&
             resolve_switch_deadlines(bit->delayed_switches, &boundary, time, NULL);
         if (resolved_deadlines)
             for (size_t index = 0; index < boundary.candidate_count; ++index)
@@ -2782,7 +2911,7 @@ static PLI_INT32 on_settled_driver_change(p_cb_data callback) {
             if (!resolved_deadlines) entry->conduction = SWITCH_UNOBSERVED;
             entry->deadline_collision = 0;
         }
-        if (watch->driver_forced || bits[offset] != 'x') {
+        if (bit->forced || bits[offset] != 'x') {
             flush_slot_drivers(bit, offset, time, bits, NULL);
             free(bit->settled_drivers);
             bit->settled_drivers = NULL;
@@ -2808,8 +2937,8 @@ static PLI_INT32 on_settled_driver_change(p_cb_data callback) {
                 !strcmp(next, bit->slot_drivers[bit->slot_driver_count - 1]);
             // Finish the combined settled record before writing separate snapshots.
             if (captured && written) {
-                if (watch->width > 1) fputc(']', recording);
-                complete_driver_sample();
+                if (watch->width > 1) fputc(']', event.stream);
+                finish_watch_event(&event, 0);
                 written = 0;
             }
             flush_slot_drivers(bit, offset, time, bits, captured ? next : NULL);
@@ -2829,28 +2958,32 @@ static PLI_INT32 on_settled_driver_change(p_cb_data callback) {
             free(routes.definite);
             continue;
         }
-        if (!written) write_driver_sample_header(watch, time, bits);
-        if (watch->width == 1) {
-            fputs(",\"continuousDrivers\":", recording);
-        } else {
-            fputs(written ? "," : ",\"continuousDriverBits\":[", recording);
-            fprintf(recording, "{\"offset\":%d,\"drivers\":", offset);
+        if (!written && !begin_watch_event(&event, watch, "contention-sampled", time, bits)) {
+            free(routes.definite);
+            return 0;
         }
-        write_driver_samples(recording, samples, count);
-        write_driver_routes(recording, &routes);
+        FILE *stream = event.stream;
+        if (watch->width == 1) {
+            fputs(",\"continuousDrivers\":", stream);
+        } else {
+            fputs(written ? "," : ",\"continuousDriverBits\":[", stream);
+            fprintf(stream, "{\"offset\":%d,\"drivers\":", offset);
+        }
+        write_driver_samples(stream, samples, count);
+        write_driver_routes(stream, &routes);
         free(routes.definite);
-        if (watch->width > 1) fputc('}', recording);
+        if (watch->width > 1) fputc('}', stream);
         ++written;
     }
     if (!written) return 0;
-    if (watch->width > 1) fputc(']', recording);
-    complete_driver_sample();
+    if (watch->width > 1) fputc(']', event.stream);
+    finish_watch_event(&event, 0);
     return 0;
 }
 
 static void schedule_driver_sample(struct WatchedDriverBit *bit) {
     struct Watch *watch = bit->watch;
-    if (failed || !ready || !recording || !bit->registered) return;
+    if (failed || !ready || !bit->registered) return;
     bit->pending = 1;
     if (watch->driver_sample_pending) return;
     s_cb_data end_of_slot = {
@@ -2874,7 +3007,7 @@ static PLI_INT32 on_driver_change(p_cb_data callback) {
 static PLI_INT32 on_switch_endpoint_change(p_cb_data callback) {
     struct WatchedDriverBit *bit = (struct WatchedDriverBit *)callback->user_data;
     struct Watch *watch = bit->watch;
-    if (failed || !ready || !recording || !bit->registered || watch->driver_forced ||
+    if (failed || !ready || !bit->registered || bit->forced ||
         bit->value != 'x' || !bit->settled_drivers || bit->slot_driver_count > MAX_SLOT_DRIVER_SAMPLES) return 0;
     const uint64_t time = tick();
     if (bit->net_change_tick == time) return 0;
@@ -2999,7 +3132,7 @@ static int update_delayed_switch(struct WatchedDelayedSwitch *entry, int value) 
 
 static PLI_INT32 on_delayed_switch_control(p_cb_data callback) {
     struct WatchedDelayedSwitch *entry = (struct WatchedDelayedSwitch *)callback->user_data;
-    if (!failed && ready && recording && entry->bit->registered &&
+    if (!failed && ready && entry->bit->registered &&
         (!callback->value || callback->value->format != vpiScalarVal ||
             !update_delayed_switch(entry, callback->value->value.scalar)))
         recording_failed("cannot schedule delayed switch evidence for", entry->bit->watch->path);
@@ -3196,6 +3329,15 @@ static void register_driver_changes(struct Watch *watch) {
     }
 }
 
+// Offset zero is the leftmost value bit, including ascending declarations.
+// A requested driver probe may have failed on just one lane of a net.
+static void write_driver_change_mask(FILE *stream, const struct Watch *watch) {
+    fputc('"', stream);
+    for (int offset = 0; offset < watch->width; ++offset)
+        fputc(watch->driver_bits && watch->driver_bits[offset].registered ? '1' : '0', stream);
+    fputc('"', stream);
+}
+
 static PLI_INT32 on_change(p_cb_data callback) {
     struct Watch *watch = (struct Watch *)callback->user_data;
     if (failed || !ready) return 0;
@@ -3203,14 +3345,18 @@ static PLI_INT32 on_change(p_cb_data callback) {
     if (!bits) return 0;
     char event_bits[MAX_PACKED_WIDTH + 1];
     const int with_sample = live && pending_advance && watch->sample_on_change;
-    if (with_sample) {
+    // VPI owns the value buffer and can reuse it during driver enumeration.
+    const int with_drivers = record_drivers && strchr(bits, 'x');
+    if (with_sample || with_drivers) {
         memcpy(event_bits, bits, (size_t)watch->width + 1);
         bits = event_bits;
-        if (!read_sampled_values()) return 0;
+        if (with_sample && !read_sampled_values()) return 0;
     }
     const uint64_t time = tick();
     complete_pending_external_write(watch, bits);
     const uint64_t event_ordinal = ordinal;
+    if (pending_driver_override.watch == watch && pending_driver_override.ordinal == ordinal)
+        pending_driver_override.value_changed = 1;
     if (record_drivers && watch->width == 1 && watch->driver_value != bits[0]) {
         watch->driver_value = bits[0];
         watch->driver_value_tick = time;
@@ -3223,18 +3369,17 @@ static PLI_INT32 on_change(p_cb_data callback) {
             bit->net_change_tick = time;
             if (bit->switch_network) schedule_driver_sample(bit);
         }
-    if ((recording && !write_change(recording, watch, bits, time, 0, 0)) ||
-        (live && !write_change(stdout, watch, bits, time, 1, with_sample)))
-        recording_failed("cannot write value for", watch->path);
-    else {
-        ++ordinal;
+    struct WatchEvent event = { 0 };
+    FILE *stream = begin_watch_event(&event, watch, "signal-value-changed", time, bits);
+    if (!stream) return 0;
+    if (with_drivers) write_continuous_drivers(stream, watch, bits);
+    if (!finish_watch_event(&event, with_sample)) return 0;
 #ifdef WAVE_WORKBENCH_VCS_NBA_TAGS
-        watch->prior_change = watch->last_change;
-        watch->last_change_tick = time;
-        watch->last_change = ordinal;
-        memcpy(watch->last_bits, bits, (size_t)watch->width + 1);
+    watch->prior_change = watch->last_change;
+    watch->last_change_tick = time;
+    watch->last_change = ordinal;
+    memcpy(watch->last_bits, bits, (size_t)watch->width + 1);
 #endif
-    }
 #ifdef WAVE_WORKBENCH_VCS_MODPORT_CALLBACKS
     if (!failed) observe_modport_change(watch, bits);
 #endif
@@ -3242,6 +3387,50 @@ static PLI_INT32 on_change(p_cb_data callback) {
         write_snapshot_at(0, SIGNAL_CHANGE, event_ordinal))
         live_command_loop(SIGNAL_CHANGE, event_ordinal);
     return 0;
+}
+
+static PLI_INT32 on_override(p_cb_data callback) {
+    struct Watch *watch = (struct Watch *)callback->user_data;
+    if (failed || !ready) return 0;
+    const int forced = callback->reason == cbForce;
+    const uint64_t time = tick();
+    if (watch->driver_bits) {
+        const int known = pending_driver_override.watch == watch &&
+            pending_driver_override.reason == callback->reason && pending_driver_override.time == time &&
+            pending_driver_override.ordinal + pending_driver_override.value_changed == ordinal;
+        // Without a matching selection a force may affect every bit. An
+        // ambiguous partial release cannot prove that all bits were freed.
+        if (known || forced || watch->width == 1) {
+            const int first = known ? pending_driver_override.first : 0;
+            const int last = known ? pending_driver_override.last : watch->width - 1;
+            for (int offset = first; offset <= last; ++offset) {
+                struct WatchedDriverBit *bit = &watch->driver_bits[offset];
+                bit->forced = forced;
+                schedule_driver_sample(bit);
+            }
+        }
+        pending_driver_override.watch = NULL;
+    }
+    const char *bits = packed_value(watch);
+    if (!bits) return 0;
+    struct WatchEvent event = { 0 };
+    const char *kind = forced ? "signal-forced" : "signal-released";
+    if (begin_watch_event(&event, watch, kind, time, bits)) finish_watch_event(&event, 0);
+    return 0;
+}
+
+static int register_watch_overrides(struct Watch *watch) {
+    s_cb_data callback = {
+        .reason = cbForce, .cb_rtn = on_override, .obj = watch->object,
+        .time = &watch->time, .value = &watch->value, .user_data = (PLI_BYTE8 *)watch,
+    };
+    const vpiHandle force = vpi_register_cb(&callback);
+    callback.reason = cbRelease;
+    if (!force || !vpi_register_cb(&callback)) {
+        recording_failed("force or release callback unavailable for", watch->path);
+        return 0;
+    }
+    return 1;
 }
 
 static int register_watch_changes(struct Watch *watch) {
@@ -3254,24 +3443,13 @@ static int register_watch_changes(struct Watch *watch) {
         .user_data = (PLI_BYTE8 *)watch,
     };
     watch->reports_changes = vpi_register_cb(&callback) != NULL;
+    // During startup, register these callbacks after all watches are known.
+    // Signals added from the debugger opt in when change tracking starts.
+    if (ready && watch->reports_changes) {
+        if (record_overrides && !register_watch_overrides(watch)) return 0;
+        if (record_driver_changes) register_driver_changes(watch);
+    }
     return watch->reports_changes;
-}
-
-static PLI_INT32 on_override(p_cb_data callback) {
-    struct Watch *watch = (struct Watch *)callback->user_data;
-    if (failed || !ready || !recording) return 0;
-    watch->driver_forced = callback->reason == cbForce;
-    const char *bits = packed_value(watch);
-    if (!bits) return 0;
-    if (fprintf(recording,
-                "{\"tick\":\"%" PRIu64 "\",\"ordinal\":%" PRIu64
-                ",\"kind\":\"%s\",\"instance\":\"%.*s\",\"signal\":\"%s\",\"value\":\"%s\"}\n",
-                tick(), ordinal, callback->reason == cbForce ? "signal-forced" : "signal-released",
-                (int)(watch->signal - watch->path - 1), watch->path, watch->signal, bits) < 0)
-        recording_failed("cannot record force or release for", watch->path);
-    else
-        ++ordinal;
-    return 0;
 }
 
 static void write_json_string(FILE *stream, const char *value) {
@@ -3288,8 +3466,18 @@ static void write_json_string(FILE *stream, const char *value) {
 }
 
 struct InterfaceAccess {
-    char instance[4097];
-    char signal[4097];
+    const char *instance;
+    const char *signal;
+    int write;
+};
+
+struct InterfaceAccesses {
+    struct InterfaceAccess entries[MAX_INTERFACE_ACCESSES];
+    size_t count;
+    size_t used;
+    unsigned remaining;
+    int incomplete;
+    char paths[16384];
 };
 
 struct InterfaceBinding {
@@ -3629,18 +3817,90 @@ static void sample_flattened_override_prefix(vpiHandle lhs, const struct Watch *
     selection->prefix_count = count;
 }
 
-static void resolve_interface_access(vpiHandle operand, struct InterfaceAccess *access) {
-    const int type = operand ? vpi_get(vpiType, operand) : 0;
-    vpiHandle port = type == vpiIODecl || type == vpiPort
-        ? vpi_handle(vpiParent, operand) : NULL;
-    vpiHandle expr = port && vpi_get(vpiType, port) == vpiModport
-        ? vpi_handle(vpiExpr, operand) : NULL;
-    if (!expr) return;
-    const char *path = vpi_get_str(vpiFullName, expr);
+static void add_interface_access(struct InterfaceAccesses *accesses, vpiHandle object, int write) {
+    const char *path = vpi_get_str(vpiFullName, object);
     const char *separator = path ? strrchr(path, '.') : NULL;
-    if (!separator || separator == path || !separator[1] || strlen(path) > 4096) return;
-    memcpy(access->instance, path, (size_t)(separator - path));
-    strcpy(access->signal, separator + 1);
+    if (!separator || separator == path || !separator[1] || strlen(path) > 4096) {
+        accesses->incomplete = 1;
+        return;
+    }
+    const size_t prefix = (size_t)(separator - path);
+    for (size_t i = 0; i < accesses->count; ++i) {
+        const struct InterfaceAccess *entry = &accesses->entries[i];
+        if (entry->write == write && strlen(entry->instance) == prefix &&
+            !strncmp(entry->instance, path, prefix) && !strcmp(entry->signal, separator + 1))
+            return;
+    }
+    // VPI may reuse its string buffer on the next call, including when
+    // resolving another member of the very same statement.
+    const size_t bytes = strlen(path) + 1;
+    if (accesses->count == MAX_INTERFACE_ACCESSES || bytes > sizeof accesses->paths - accesses->used) {
+        accesses->incomplete = 1;
+        return;
+    }
+    char *copy = accesses->paths + accesses->used;
+    memcpy(copy, path, bytes);
+    copy[prefix] = '\0';
+    accesses->used += bytes;
+    accesses->entries[accesses->count++] = (struct InterfaceAccess){ copy, copy + prefix + 1, write };
+}
+
+static void collect_interface_accesses(vpiHandle operand, int write, unsigned depth,
+                                       struct InterfaceAccesses *accesses) {
+    if (!operand) return;
+    if (!depth || !accesses->remaining) {
+        accesses->incomplete = 1;
+        return;
+    }
+    --accesses->remaining;
+    const int type = vpi_get(vpiType, operand);
+    if (type == vpiIODecl || type == vpiPort) {
+        vpiHandle parent = vpi_handle(vpiParent, operand);
+        if (!parent || vpi_get(vpiType, parent) != vpiModport) return;
+        vpiHandle expr = vpi_handle(vpiExpr, operand);
+        if (!expr) accesses->incomplete = 1;
+        else collect_interface_accesses(expr, write, depth - 1, accesses);
+    } else if (is_statement_storage(type)) {
+        vpiHandle scope = vpi_handle(vpiScope, operand);
+        if (scope && vpi_get(vpiType, scope) == vpiInterface)
+            add_interface_access(accesses, operand, write);
+    } else if (is_statement_bit_select(type) || type == vpiPartSelect || type == vpiIndexedPartSelect) {
+        // A selected modport member can resolve directly to its physical variable.
+        collect_interface_accesses(vpi_handle(vpiParent, operand), write, depth - 1, accesses);
+        if (is_statement_bit_select(type) && vpi_get(vpiConstantSelect, operand) != 1)
+            collect_interface_accesses(statement_index_handle(operand), 0, depth - 1, accesses);
+    } else if (type == vpiOperation) {
+        const int op = vpi_get(vpiOpType, operand);
+        const int conditional = op == vpiConditionOp;
+        const int short_circuit = op == vpiLogAndOp || op == vpiLogOrOp || op == vpiImplyOp;
+        vpiHandle operands = vpi_iterate(vpiOperand, operand);
+        if (!operands) return;
+        int truth = 0;
+        vpiHandle child;
+        for (unsigned i = 0; (child = vpi_scan(operands)); ++i) {
+            if (!accesses->remaining) {
+                accesses->incomplete = 1;
+                vpi_free_object(operands);
+                break;
+            }
+            if (conditional && i && i != (truth ? 1u : 2u)) continue;
+            collect_interface_accesses(child, write, depth - 1, accesses);
+            if (i || !(conditional || short_circuit)) continue;
+            // Only sample simple side-effect-free conditions. Never run a
+            // user's function a second time to decide which branch executed.
+            const char *bits = statement_rhs_bits(child);
+            truth = bits && strchr(bits, '1');
+            if (!truth && (!bits || bits[strspn(bits, "0")])) {
+                accesses->incomplete = 1;
+                vpi_free_object(operands);
+                break;
+            }
+            if (short_circuit && truth == (op == vpiLogOrOp)) {
+                vpi_free_object(operands);
+                break;
+            }
+        }
+    }
 }
 
 static int copy_trimmed_path(const char *start, const char *end, char *output) {
@@ -3681,8 +3941,7 @@ static void resolve_interface_binding(vpiHandle statement, struct InterfaceBindi
 
 static int write_statement(FILE *stream, const struct Statement *statement,
                            uint64_t time, int framed,
-                           const struct InterfaceAccess *read,
-                           const struct InterfaceAccess *write,
+                           const struct InterfaceAccesses *accesses,
                            const struct InterfaceBinding *binding,
                            int lhs_unavailable,
                            const char *rhs_sample,
@@ -3733,14 +3992,12 @@ static int write_statement(FILE *stream, const struct Statement *statement,
         }
         fputc('}', stream);
     }
-    if (*read->instance || *write->instance) {
-        const struct InterfaceAccess *accesses[] = { read, write };
-        const char *directions[] = { "read", "write" };
+    if (accesses->incomplete) fputs(",\"interfaceAccessesIncomplete\":true", stream);
+    if (accesses->count) {
         const char *delimiter = ",\"interfaceAccesses\":[";
-        for (size_t index = 0; index < 2; ++index) {
-            const struct InterfaceAccess *access = accesses[index];
-            if (!*access->instance) continue;
-            fprintf(stream, "%s{\"direction\":\"%s\",\"instance\":", delimiter, directions[index]);
+        for (size_t index = 0; index < accesses->count; ++index) {
+            const struct InterfaceAccess *access = &accesses->entries[index];
+            fprintf(stream, "%s{\"direction\":\"%s\",\"instance\":", delimiter, access->write ? "write" : "read");
             write_json_string(stream, access->instance);
             fputs(",\"signal\":", stream);
             write_json_string(stream, access->signal);
@@ -3760,18 +4017,49 @@ static int write_statement(FILE *stream, const struct Statement *statement,
     return !ferror(stream);
 }
 
+static void remember_driver_override(const struct Statement *statement, const struct StatementSelection *selection,
+                                     uint64_t time) {
+    const struct Watch *watch = statement->watch;
+    pending_driver_override.watch = NULL;
+    if (!watch || !watch->driver_bits || selection->prefix_count) return;
+    int first = 0, last = watch->width - 1;
+    if (statement->whole_width != watch->width) {
+        struct PackedRange range;
+        if (read_packed_range(watch->object, &range) != watch->width) return;
+        int64_t left = selection->left, right = selection->right;
+        if (statement->indexed_override.width) {
+            const struct IndexedOverride *part = &statement->indexed_override;
+            left = part->base;
+            right = left + part->direction * (part->width - 1);
+        } else if (!selection->fixed_range) {
+            return;
+        }
+        const int step = range.left <= range.right ? 1 : -1;
+        const int64_t a = (left - range.left) * step, b = (right - range.left) * step;
+        if (a < 0 || b < 0 || a >= watch->width || b >= watch->width) return;
+        first = (int)(a < b ? a : b);
+        last = (int)(a < b ? b : a);
+    }
+    pending_driver_override.watch = watch;
+    pending_driver_override.reason = statement->override_type == vpiForce ? cbForce : cbRelease;
+    pending_driver_override.first = first;
+    pending_driver_override.last = last;
+    pending_driver_override.time = time;
+    pending_driver_override.ordinal = ordinal + 1;
+    pending_driver_override.value_changed = 0;
+}
+
 static PLI_INT32 on_statement(p_cb_data callback) {
     if (failed || !ready) return 0;
     const struct Statement *statement = (const struct Statement *)callback->user_data;
     const uint64_t time = tick();
-    struct InterfaceAccess read = { { 0 }, { 0 } };
-    struct InterfaceAccess write = { { 0 }, { 0 } };
+    struct InterfaceAccesses accesses = { .remaining = 256 };
     struct InterfaceBinding binding = { { 0 }, { 0 } };
     vpiHandle rhs = vpi_handle(vpiRhs, callback->obj);
     vpiHandle lhs = vpi_handle(vpiLhs, callback->obj);
     if (!statement->override_type) {
-        resolve_interface_access(rhs, &read);
-        resolve_interface_access(lhs, &write);
+        collect_interface_accesses(rhs, 0, 16, &accesses);
+        collect_interface_accesses(lhs, 1, 16, &accesses);
         resolve_interface_binding(callback->obj, &binding);
     }
     struct StatementSelection selection = { 0 };
@@ -3797,8 +4085,10 @@ static PLI_INT32 on_statement(p_cb_data callback) {
     const int lhs_unavailable = !lhs && statement->lhs_unavailable && !override->width;
     const char *sample = statement->watch || (lhs_unavailable && !statement->ambiguous_site)
         ? statement_rhs_bits(rhs) : NULL;
-    if ((recording && !write_statement(recording, statement, time, 0, &read, &write, &binding, lhs_unavailable, sample, target, &selection)) ||
-        (live && !write_statement(stdout, statement, time, 1, &read, &write, &binding, lhs_unavailable, sample, target, &selection)))
+    if (statement->override_type && record_driver_changes)
+        remember_driver_override(statement, &selection, time);
+    if ((recording && !write_statement(recording, statement, time, 0, &accesses, &binding, lhs_unavailable, sample, target, &selection)) ||
+        (live && !write_statement(stdout, statement, time, 1, &accesses, &binding, lhs_unavailable, sample, target, &selection)))
         recording_failed("cannot write assignment entry for", statement->scope);
     else
         ++ordinal;
@@ -3824,10 +4114,13 @@ static int write_snapshot_at(int done, enum LivePhase phase, uint64_t event_ordi
     if (!read_sampled_values()) return 0;
     fprintf(stdout, "wave-workbench {\"snapshot\":{\"schemaVersion\":1,\"tick\":\"%" PRIu64
             "\",\"scale\":\"%d%s\",\"done\":%s,\"executionEvents\":%s,"
+            "\"overrideEvents\":%s,\"driverSamples\":%s,\"driverChangeSamples\":%s,"
             "\"valueChangeEvents\":true,\"signalChangeBreakpoints\":true,\"signalConditionSamples\":true,\"dynamicValueChangeEvents\":true,\"dynamicSignalChangeBreakpoints\":true,\"timeBreakpoints\":true,\"timeSlotEntryBreakpoints\":true,\"dynamicSampling\":true,\"sampleCatalogue\":true,\"statementEntryEvents\":%s,\"nbaCommitEvents\":%s,"
             "\"modportCommitEvents\":%s,\"blockingCommitEvents\":%s,\"values\":",
             tick(), magnitudes[time_precision + 3 * unit], units[unit],
             done ? "true" : "false", dpi_execution ? "true" : "false",
+            record_overrides ? "true" : "false", record_drivers ? "true" : "false",
+            record_driver_changes ? "true" : "false",
             statement_count ? "true" : "false", nba_execution ? "true" : "false",
 #ifdef WAVE_WORKBENCH_VCS_MODPORT_CALLBACKS
             "true",
@@ -3840,6 +4133,21 @@ static int write_snapshot_at(int done, enum LivePhase phase, uint64_t event_ordi
             "false");
 #endif
     write_sampled_values(stdout);
+    fprintf(stdout, ",\"watchLimit\":%d", MAX_WATCHES);
+    if (record_driver_changes) {
+        int first = 1;
+        for (size_t index = 0; index < watch_count; ++index) {
+            struct Watch *watch = &watches[index];
+            if (watch->driver_mask_reported || !watch->reports_changes) continue;
+            fputs(first ? ",\"driverChangeMasks\":{" : ",", stdout);
+            write_json_string(stdout, watch->path);
+            fputc(':', stdout);
+            write_driver_change_mask(stdout, watch);
+            watch->driver_mask_reported = 1;
+            first = 0;
+        }
+        if (!first) fputc('}', stdout);
+    }
     if (reported_watch_count < watch_count) {
         int first = 1;
         fputs(",\"sampleShapes\":{", stdout);
@@ -4012,6 +4320,29 @@ static PLI_INT32 on_read_only(p_cb_data callback) {
     return 0;
 }
 
+// The last hex digit covers watches 0..3. Validate the complete mask before
+// changing any breakpoints, including padding above the last registered bit.
+static int set_watch_mask(const char *argument, int change_pause) {
+    const size_t length = strspn(argument, "0123456789abcdefABCDEF");
+    if (!length || length > (MAX_WATCHES + 3) / 4 || strcmp(argument + length, "\n")) return 0;
+    unsigned char selected[MAX_WATCHES] = {0};
+    for (size_t digit = 0; digit < length; ++digit) {
+        const int ch = tolower((unsigned char)argument[length - digit - 1]);
+        const unsigned int value = ch <= '9' ? ch - '0' : ch - 'a' + 10;
+        for (size_t bit = 0; bit < 4; ++bit) {
+            if (!(value & (1u << bit))) continue;
+            const size_t index = 4 * digit + bit;
+            if (index >= watch_count) return 0;
+            selected[index] = 1;
+        }
+    }
+    for (size_t index = 0; index < watch_count; ++index) {
+        if (change_pause) watches[index].break_on_change = selected[index];
+        else watches[index].sample_on_change = selected[index];
+    }
+    return 1;
+}
+
 static void live_command_loop(enum LivePhase phase, uint64_t event_ordinal) {
     char command[4110];
     while (fgets(command, sizeof(command), stdin)) {
@@ -4058,18 +4389,10 @@ static void live_command_loop(enum LivePhase phase, uint64_t event_ordinal) {
         } else if (!strncmp(command, "condition-mask ", 15) || !strncmp(command, "break-mask ", 11)) {
             const int change_pause = command[0] == 'b';
             const char *argument = command + (change_pause ? 11 : 15);
-            char *end = NULL;
-            errno = 0;
-            const uint64_t mask = strtoull(argument, &end, 16);
-            if (errno || !isxdigit((unsigned char)*argument) || strcmp(end, "\n") ||
-                (watch_count < 64 && mask >> watch_count)) {
+            if (!set_watch_mask(argument, change_pause)) {
                 puts("wave-workbench {\"sampleError\":\"Invalid VCS condition sampling mask.\"}");
                 fflush(stdout);
                 continue;
-            }
-            for (size_t index = 0; index < watch_count; ++index) {
-                if (change_pause) watches[index].break_on_change = (mask >> index) & 1;
-                else watches[index].sample_on_change = (mask >> index) & 1;
             }
             if (!write_snapshot_at(0, phase, event_ordinal)) return;
         } else if (!strncmp(command, "schedule ", 9) || !strncmp(command, "schedule-entry ", 15)) {
@@ -4249,9 +4572,32 @@ static int watch_signal(const char *path, int slot_samples_only) {
     return 1;
 }
 
+static int compare_statement_site(const void *left, const void *right) {
+    const struct Statement *a = *(struct Statement *const *)left;
+    const struct Statement *b = *(struct Statement *const *)right;
+    if (a->line != b->line) return a->line < b->line ? -1 : 1;
+    if (a->blocking != b->blocking) return a->blocking < b->blocking ? -1 : 1;
+    int scope = strcmp(a->scope, b->scope);
+    return scope ? scope : strcmp(a->file, b->file);
+}
+
+// Callback user_data points into statements, so sort pointers only. A source
+// site is ambiguous even if the other statement has an available LHS.
+static void mark_ambiguous_statement_sites(void) {
+    static struct Statement *order[MAX_STATEMENTS];
+    for (size_t index = 0; index < statement_count; ++index)
+        order[index] = &statements[index];
+    qsort(order, statement_count, sizeof(order[0]), compare_statement_site);
+    for (size_t index = 1; index < statement_count; ++index) {
+        if (compare_statement_site(&order[index - 1], &order[index])) continue;
+        if (order[index - 1]->lhs_unavailable) order[index - 1]->ambiguous_site = 1;
+        if (order[index]->lhs_unavailable) order[index]->ambiguous_site = 1;
+    }
+}
+
 static void watch_assignment(vpiHandle object, const char *scope) {
     if (statement_count == MAX_STATEMENTS) {
-        recording_failed("assignment selection exceeds the callback budget", scope);
+        recording_failed("assignment selection exceeds the callback budget, narrow +wave_statement_scope for", scope);
         return;
     }
     int line = vpi_get(vpiLineNo, object);
@@ -4367,7 +4713,7 @@ static void visit_assignment(vpiHandle statement, void *context) {
         return;
     }
     const int type = vpi_get(vpiType, statement);
-    if (type == vpiAssignment || (record_overrides && !live && (type == vpiForce || type == vpiRelease)))
+    if (type == vpiAssignment || (record_overrides && (type == vpiForce || type == vpiRelease)))
         watch_assignment(statement, scope);
 }
 
@@ -4427,16 +4773,219 @@ static int write_recording_header(void) {
         return 0;
     for (size_t index = 0; index < watch_count; ++index) {
         const struct Watch *watch = &watches[index];
-        if (fprintf(recording, "%s{\"instance\":\"%.*s\",\"signal\":\"%s\"}",
+        if (fprintf(recording, "%s{\"instance\":\"%.*s\",\"signal\":\"%s\",\"width\":%d",
                     index ? "," : "", (int)(watch->signal - watch->path - 1),
-                    watch->path, watch->signal) < 0)
+                    watch->path, watch->signal, watch->width) < 0)
             return 0;
+        if (record_drivers) {
+            fputs(",\"driverChangeMask\":", recording);
+            write_driver_change_mask(recording, watch);
+        }
+        fputc('}', recording);
     }
     return fputs("]}}\n", recording) != EOF;
 }
 
+static int write_scalar_port(FILE *buffer, vpiHandle port, vpiHandle item) {
+    const int direction = vpi_get(vpiDirection, port);
+    if (direction != vpiInput && direction != vpiOutput) return 0;
+    vpiHandle high = vpi_handle(vpiHighConn, port);
+    if (!high) return 0;
+    const int connected = vpi_compare_objects(high, item);
+    vpi_free_object(high);
+    if (!connected) return 0;
+    vpiHandle low = vpi_handle(vpiLowConn, port);
+    if (!low) return 0;
+    // The low connection is the declaration to trace. A renamed port can
+    // expose a different external name or a compound expression.
+    const int type = vpi_get(vpiType, low);
+    const char *formal = (type == vpiReg || type == vpiNet) && vpi_get(vpiSize, low) == 1
+        ? vpi_get_str(vpiFullName, low) : NULL;
+    const int valid = formal && *formal && !strchr(formal, '\\') && strlen(formal) <= 8192;
+    if (valid) write_json_string(buffer, formal);
+    vpi_free_object(low);
+    if (!valid) return 0;
+    vpiHandle module = vpi_handle(vpiModule, port);
+    if (!module) return 0;
+    int line = vpi_get(vpiLineNo, module);
+    const char *file = vpi_get_str(vpiFile, module);
+    if (line < 1 || !file || !*file || strlen(file) > 8192) line = 0;
+    if (line) {
+        fputs(direction == vpiInput ? ",\"input\"," : ",\"output\",", buffer);
+        write_json_string(buffer, file);
+        fprintf(buffer, ",%d]", line);
+    }
+    vpi_free_object(module);
+    return line > 0;
+}
+
+// VCS sometimes omits a generated block from KDB even though its variables
+// are live. Capture an entire scalar port list or leave it unknown. In
+// particular, a connection through an expression is not a direct wire.
+static void write_generated_ports(FILE *stream, vpiHandle item) {
+    s_vpi_error_info error;
+    vpiHandle local = vpi_iterate(vpiPort, item);
+    if (local) {
+        vpi_free_object(local);
+        return;
+    }
+    if (vpi_chk_error(&error)) return;
+    vpiHandle it = vpi_iterate(vpiPortInst, item);
+    if (!it) {
+        if (!vpi_chk_error(&error)) fputs(",[]", stream);
+        return;
+    }
+    char *text = NULL;
+    size_t size = 0;
+    FILE *buffer = open_memstream(&text, &size);
+    if (!buffer) {
+        vpi_free_object(it);
+        return;
+    }
+    unsigned count = 0;
+    vpiHandle port;
+    while ((port = vpi_scan(it))) {
+        if (count >= 64 || vpi_get(vpiType, port) != vpiPort) break;
+        fputs(count ? ",[" : ",[[", buffer);
+        if (!write_scalar_port(buffer, port, item) || vpi_chk_error(&error)) break;
+        ++count;
+        if (ftell(buffer) > 65536) break;
+    }
+    const int complete = !port && count && !vpi_chk_error(&error) && !ferror(buffer);
+    if (port) vpi_free_object(it);
+    if (fclose(buffer) == 0 && complete) {
+        fwrite(text, 1, size, stream);
+        fputc(']', stream);
+    }
+    free(text);
+}
+
+// A second pass records the bounds of packed signals and declarations inside
+// generate scopes. VCS may return a generated variable at its module iterator.
+static int write_instance_variable(FILE *stream, vpiHandle scope, vpiHandle item,
+                                   int line, int width, unsigned *remaining) {
+    const int type = vpi_get(vpiType, item);
+    if (type != vpiReg && type != vpiNet && type != vpiEnumVar) return 1;
+    const char *path = vpi_get_str(vpiFullName, item);
+    if (!path || !*path || strlen(path) > 8192) return 1;
+    char *name = strdup(path);
+    if (!name) return 0;
+    const char *owner = vpi_get_str(vpiFullName, scope);
+    const size_t size = owner ? strlen(owner) : 0;
+    unsigned nested = 0;
+    if (size && !strncmp(owner, name, size) && name[size] == '.' && !strchr(name, '\\')) {
+        for (const char *cursor = name + size + 1; *cursor; ++cursor)
+            if (*cursor == '.') ++nested;
+    }
+    struct PackedRange bounds;
+    const int64_t outer = vpi_get(vpiVector, item) ? read_packed_range(item, &bounds) : 0;
+    // For an array of enums the range denotes elements, not individual bits.
+    const int packed = outer && (outer == width || (type == vpiEnumVar && width % outer == 0));
+    const char *file = vpi_get_str(vpiFile, item);
+    if ((nested || packed) && file && *file && strlen(file) <= 8192) {
+        fputc('[', stream);
+        write_json_string(stream, name);
+        fputc(',', stream);
+        write_json_string(stream, file);
+        fprintf(stream, ",%d,%d,", line, width);
+        if (packed) fprintf(stream, "[%d,%d]", bounds.left, bounds.right);
+        else fputs("null", stream);
+        fprintf(stream, ",%u,\"%s\"", nested,
+                type == vpiEnumVar ? "enum" : type == vpiNet ? "net" : "reg");
+        if (nested && width == 1 && !packed && type != vpiEnumVar)
+            write_generated_ports(stream, item);
+        fputs("]\n", stream);
+        --*remaining;
+    }
+    free(name);
+    return !ferror(stream);
+}
+
+// VCS can elaborate an instance override that the KDB still describes with
+// the module default. Read the instance values once, before the first event.
+static int write_instance_values(FILE *stream, vpiHandle scope, unsigned depth,
+                                 unsigned *remaining, int variables, long limit) {
+    if (depth > 128) return 0;
+    const int kinds[] = { vpiModule, vpiGenScope, variables ? vpiVariables : vpiParameter, vpiNet };
+    const int count = !scope ? 1 : variables ? 4 : 3;
+    for (int i = 0; i < count; ++i) {
+        vpiHandle it = vpi_iterate(kinds[i], scope);
+        if (!it) continue;
+        vpiHandle item;
+        while ((item = vpi_scan(it))) {
+            if (!*remaining || ftell(stream) > limit) {
+                vpi_free_object(it);
+                return 0;
+            }
+            if (kinds[i] == vpiModule || kinds[i] == vpiGenScope) {
+                if (!write_instance_values(stream, item, depth + 1, remaining, variables, limit)) {
+                    vpi_free_object(it);
+                    return 0;
+                }
+                continue;
+            }
+            const int width = vpi_get(vpiSize, item);
+            const int line = vpi_get(vpiLineNo, item);
+            if (line <= 0 || width <= 0 || width > MAX_PACKED_WIDTH) continue;
+            if (variables) {
+                if (!write_instance_variable(stream, scope, item, line, width, remaining)) {
+                    vpi_free_object(it);
+                    return 0;
+                }
+                continue;
+            }
+            const int sign = vpi_get(vpiSigned, item);
+            const int type = vpi_get(vpiConstType, item);
+            if ((sign != 0 && sign != 1) ||
+                (type != vpiDecConst && type != vpiBinaryConst && type != vpiOctConst &&
+                 type != vpiHexConst && type != vpiIntConst && type != vpiTimeConst)) continue;
+            s_vpi_value value = { .format = vpiBinStrVal };
+            vpi_get_value(item, &value);
+            const char *raw = value.value.str;
+            if (value.format != vpiBinStrVal || !raw || strlen(raw) != (size_t)width ||
+                strspn(raw, "01xzXZ") != (size_t)width) continue;
+            char bits[MAX_PACKED_WIDTH + 1];
+            memcpy(bits, raw, (size_t)width + 1);
+            const char *path = vpi_get_str(vpiFullName, item);
+            if (!path || !*path || strlen(path) > 8192) continue;
+            char *name = strdup(path);
+            if (!name) {
+                vpi_free_object(it);
+                return 0;
+            }
+            const char *file = vpi_get_str(vpiFile, item);
+            if (file && *file && strlen(file) <= 8192) {
+                fputc('[', stream);
+                write_json_string(stream, name);
+                fputc(',', stream);
+                write_json_string(stream, file);
+                fprintf(stream, ",%d,\"%s\",%s]\n", line, bits, sign ? "true" : "false");
+                --*remaining;
+            }
+            free(name);
+        }
+    }
+    return !ferror(stream);
+}
+
+static void record_instance_parameters(void) {
+    const char *filename = getenv("WAVE_WORKBENCH_VPI_PARAMETERS");
+    if (!filename || !*filename) return;
+    FILE *stream = fopen(filename, "wx");
+    if (!stream) return;
+    unsigned remaining = 16384;
+    if (write_instance_values(stream, NULL, 0, &remaining, 0, 2 * 1024 * 1024)) {
+        fputs("[]\n", stream);
+        remaining = 16384;
+        if (write_instance_values(stream, NULL, 0, &remaining, 1, ftell(stream) + 2 * 1024 * 1024))
+            fputs("[]\n", stream);
+    }
+    fclose(stream);
+}
+
 static PLI_INT32 on_start(p_cb_data callback) {
     (void)callback;
+    record_instance_parameters();
     static const char output_arg[] = "+wave_execution_events=";
     static const char watch_arg[] = "+wave_watch=";
     static const char stop_arg[] = "+wave_break_on_change=";
@@ -4490,21 +5039,9 @@ static PLI_INT32 on_start(p_cb_data callback) {
         recording_failed("select at least one +wave_watch signal", "");
         return 0;
     }
-    if (recording && record_overrides) {
-        for (size_t watch = 0; watch < watch_count; ++watch) {
-            s_cb_data callback = {
-                .reason = cbForce, .cb_rtn = on_override, .obj = watches[watch].object,
-                .time = &watches[watch].time, .value = &watches[watch].value,
-                .user_data = (PLI_BYTE8 *)&watches[watch],
-            };
-            const vpiHandle force = vpi_register_cb(&callback);
-            callback.reason = cbRelease;
-            if (!force || !vpi_register_cb(&callback)) {
-                recording_failed("force or release callback unavailable for", watches[watch].path);
-                return 0;
-            }
-        }
-    }
+    if (record_overrides)
+        for (size_t watch = 0; watch < watch_count; ++watch)
+            if (!register_watch_overrides(&watches[watch])) return 0;
     int has_change_breakpoints = 0;
     if (live) {
         for (int index = 0; index < info.argc; ++index) {
@@ -4524,30 +5061,17 @@ static PLI_INT32 on_start(p_cb_data callback) {
         if (!strncmp(info.argv[index], scope_arg, sizeof(scope_arg) - 1))
             watch_statement_scope(info.argv[index] + sizeof(scope_arg) - 1);
     if (failed) return 0;
-    // A source location can stand in for a missing handle only if it identifies
-    // a single registered statement of this kind in the elaborated scope.
-    for (size_t i = 0; i < statement_count; ++i) {
-        struct Statement *statement = &statements[i];
-        if (!statement->lhs_unavailable) continue;
-        for (size_t j = 0; j < statement_count; ++j) {
-            const struct Statement *other = &statements[j];
-            if (i != j && statement->line == other->line && statement->blocking == other->blocking &&
-                !strcmp(statement->scope, other->scope) && !strcmp(statement->file, other->file)) {
-                statement->ambiguous_site = 1;
-                break;
-            }
-        }
-    }
+    mark_ambiguous_statement_sites();
 #ifdef WAVE_WORKBENCH_VCS_NBA_TAGS
     if (!register_nba_targets()) return 0;
 #endif
+    if (record_driver_changes)
+        for (size_t watch = 0; watch < watch_count; ++watch)
+            register_driver_changes(&watches[watch]);
     if (recording && !write_recording_header()) {
         recording_failed("cannot write recording header", output);
         return 0;
     }
-    if (recording && record_driver_changes)
-        for (size_t watch = 0; watch < watch_count; ++watch)
-            register_driver_changes(&watches[watch]);
     ready = 1;
     if (live) {
         if (statement_scope_count && !dpi_execution) {

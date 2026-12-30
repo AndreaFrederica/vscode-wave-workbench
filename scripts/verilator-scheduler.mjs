@@ -33,6 +33,9 @@ const storageCommit = new RegExp(
 const quoted = (value) => JSON.stringify(value);
 const targetArgs = ({ instance, signal }) =>
   [instance, signal].map(quoted).join(", ");
+// A harness with an empty model name omits Verilator's synthetic TOP
+// prefix. Keep the recorded instance intact and normalize only C++ names.
+const modelScope = (instance) => instance.replace(/^TOP\./, "");
 
 function instrumentBody(body, probes, seen) {
   const edits = [];
@@ -52,7 +55,7 @@ function instrumentBody(body, probes, seen) {
       Number(/VL_SFORMATF_N_NX\("%b",\s*(\d+)/.exec(match[0])?.[1]);
     const originalSignal =
       "vlSelfRef." +
-      probe.instance.slice(4).split(".").join("__DOT__") +
+      modelScope(probe.instance).split(".").join("__DOT__") +
       "__DOT__" +
       probe.signal;
     const matchingStore =
@@ -299,7 +302,8 @@ export async function instrumentScheduler(
   const probes = new Map();
   for (const site of sites.filter(({ kind }) => kind === "nonblocking")) {
     if (
-      !/^TOP\.\w+(?:\.\w+)*$/.test(site.instance) ||
+      typeof site.instance !== "string" ||
+      !/^\w+(?:\.\w+)*$/.test(site.instance) ||
       !/^\w+$/.test(site.signal) ||
       !/^[a-f0-9]{64}$/.test(site.site) ||
       !/^[a-f0-9]{64}$/.test(site.statementId)
@@ -307,7 +311,7 @@ export async function instrumentScheduler(
       throw Error(
         "Unsupported generated NBA probe " + site.instance + "." + site.signal,
       );
-    const scope = site.instance.slice(4).replace(/\./g, "__");
+    const scope = modelScope(site.instance).replace(/\./g, "__");
     const key = scope + "/" + site.site;
     if (probes.has(key)) throw Error("Ambiguous generated NBA probe " + key);
     probes.set(key, site);

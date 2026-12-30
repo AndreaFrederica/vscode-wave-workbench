@@ -30,6 +30,7 @@ Wave Workbench 基线为 `71e508c`，Vide 基线为 `8d505201`。商业端以本
 
 ## P2 · 复杂因果和验证事件
 
+- [x] **连续赋值与实际写入。** 用 CV32 APU 同一个时间槽内的默认写入、选中分支、输入回调与输出回调，核对离线及在线报告能跳到实际执行的上游写入。按顺序核对多次变化，缺少回调的样本保留缺口。[实测范围](RTL_TRACE_AUDIT.md#2026-12-27-从波形变化定位到执行写入)
 - [x] **追踪 2｜触发 X 的源头。** 从第一次进入 X 的事件回溯数据、控制、冲突驱动和未初始化状态，保留可能多源和首次观测信息。用明确单源 X、两个独立来源、Z 参与解析和未 dump 的四个用例验收。
 - [x] **追踪 3｜扩大真实设计覆盖。** 按现有 [RTL Trace 验收清单](CHECK_TODO.md#rtl-trace) 补验生成层次、interface/modport、动态数组、并发驱动、合并 NBA 和跨时钟路径。固定节点数、查询时间及中断恢复的测量方式，记录可验证路径与未观测提交。
 - [x] **验证事件 1｜SVA 和日志时间轴。** 从可用记录导入断言的路径、attempt、开始/结束 tick 和结果，以及日志的时间、严重级别、发出处。点击失败同步源码、游标和相关信号，可转入 trace。用同一时刻结束的两个 attempt、一次 vacuous 成功和一个未带时间戳的日志验收。
@@ -12277,3 +12278,29 @@ Wave Workbench 类型检查与构建通过。Node 集中回归 349 项通过、0
 - [x] **PrimeTime 真实命令。** 门级夹具接受 static/comment/rising/falling 组合，无命令错误。证据见 `/tmp/ww-sdc-case-1482/pt.log`。
 - [x] **验证。** 类型检查、构建和 14 项 SDC 定向测试通过，覆盖 transition 值和后声明覆盖。集中 `npm test` 通过 1165 项测试，其中 393 项通过、0 项失败、772 项按夹具配置跳过。
 - [ ] **剩余范围。** propagated fanout 的实际敏化、跨层次 pin 传播和 case analysis 对 timing slack 的真实影响仍需继续核查。
+
+### 长期对齐批次 1483
+
+2026-12-25 使用 Verdi T-2022.06-SP2、Tencent/wave-mcp `c1fdbf0` 与当前工作区执行交叉验证。复现入口见 [检查 TODO](CHECK_TODO.md#自动化波形分析) 和 [差分脚本](test/compare-wave-mcp.py)。
+
+- [x] **逐拍值。** `fsdbreport -w 80 -of b` 直接读取 CV32 `apu_dispatch_cases/overlap.fsdb`。腾讯读取 `fsdb2vcd` 和 `vcd2fst` 转出的 FST，Workbench 分别通过 Verdi SDK 和独立 Rust 读者查询原件。`clk_i` 的 292 个上升沿上，`apu_req`、`apu_gnt`、`apu_rvalid` 与 32 位 `instr_rdata_i` 的 1168 个稳定值完全一致。脚本检查总线列宽，避免使用 `*` 缩写值。
+- [x] **事务条件。** 6 段握手窗口的边界与腾讯一致。条件上升沿模式有 5 笔配对、1 笔未完成、0 笔孤立响应。逐拍模式在 2865 ns 和 2875 ns 连续读到有效响应，第二拍又有新请求。按先完成再入队的规则，额外报告 1 笔孤立响应。这里通过波形重建协议，未调用 Verdi 事务数据库。
+- [x] **CV32 双运行。** 在原件与 `issue_order_comparison/overlap.fsdb` 上比较上述四路。Workbench 执行 `.ncr` 和原版 nCompare 的 `510` 记录均给出 `instr_rdata_i` 在 `[1245,1275) ns` 的唯一差异，值为 `0x00a42423` 与 `0x02a00e93`。KDB 定位到 `cv32e40p_id_stage.sv` 第 65 行，修改版 VIDE 记录端口依赖 `instr_rdata_id`。实际执行分支仍需仿真记录确认。
+- [x] **腾讯 CRC 样例。** `fst2vcd` 和 `vcd2fsdb` 将 `crc_pass.fst`、`crc_fail.fst` 转为同一时间精度的 FSDB。对时钟、CRC 和两条余数信号逐条比较。Workbench 与 nCompare 的 17 条区间在路径、起止时间及两侧起始值上一致，最早在 35 ns 出现 `0110` 与 `0111`。另以 X-2025.06 重跑 CRC 和 CV32 两份规则，其 `500` 和 `510` 记录与 T-2022.06-SP2 逐行一致。X-2025.06 批处理日志有显示设备提示，两份报告均成功生成。
+- [x] **游标和驱动。** 腾讯 `fsm_stuck` 在 230 ns 保持 `01`，最近变化在 145 ns，`ack=0` 排除第 50 行。第 54 和 56 行的未解析条件保留 `unknown`。独立 VCS 三态夹具在 5、15、25、35 ns 读得 `Z/0/X/1`。使用能输出 `delayFreeContinuous` 的本地 VIDE 构建可进一步核对两个驱动分别为 `Z/Z`、`0/Z`、`0/1`、`Z/1`。已安装的 1.3.0 在该夹具缺少这一字段。
+- [ ] 继续核对多时钟门控和同刻有序事件、跨语言 KDB 的下游传播、复杂 case 守卫和含厂商专有记录的格式转换。对照脚本只以指定数字信号和稳定值为判据。
+
+### 长期对齐批次 1484
+
+2026-12-26 使用 Tencent/wave-mcp 1.1.1 `c1fdbf0`、VCS、Verdi T-2022.06-SP2 和 Linux x64 Workbench 复核。运行 `test/compare-wave-mcp.py` 时同时指定 `--rtl --protocol --long --verdi`。 [环境和命令](CHECK_TODO.md#复现命令)
+
+- [x] 对 `apu_dispatch_cases/overlap.fsdb` 用腾讯 `fsdb2fst` 生成全量 FST。`sources.f` 与 `cv32_apu_overlap_tb` 生成的映射由腾讯和 Workbench 共同打开。核对 210 个作用域和 8,988 路信号。3,736 路内部信号、1,140 路数组成员和 4,112 路 testbench 信号各从 0、455、1245、2875 ns 中用固定种子选一个时刻复核，另对选定路径检查多个时刻。包含目录查询、驱动与负载、状态迁移、追踪、双运行差分等共 103,888 项对照。
+- [x] `issue_order_comparison/overlap.fsdb` 与原录波在全部 8,988 路信号上按事件和 `dut.clk_i` 上升沿各比较一次。两种比较都得到相同 8,662 路、分歧 326 路、单侧缺失 0 路。两组结果分别与腾讯 `diff_waveforms` 一致。
+- [x] `fsdbreport` 对照 `clk_i` 的 292 个上升沿及 4 路稳定值，核对 Verdi SDK 与独立 FSDB 读者。限定 nCompare 的 CV32 四路信号中，`id_stage_i.instr_rdata_i` 在 `[1245,1275)` ns 分歧，KDB 定位声明第 65 行。CRC 另有 17 段差异的路径、时间和两侧值匹配。
+- [x] 用 VCS 分别运行腾讯 `fourstate` 和 `fourstate_ext`。在 33 路与 73 路信号上通过 1,696 与 3,616 项对照，检查 X/Z、冲突驱动、驱动输入及守卫。`tb_fourstate.dut.u_tri.bus` 在 180 ns 追到第 38 和 39 行相互冲突的驱动。生成静态映射时仅提供 DUT 源码，核对有 testbench 层次前缀时的实例解析。
+- [ ] 继续核验多语言 KDB 与厂商专有记录，以及 Verilator 和修改版 VIDE 自行生成的守卫、源码位置及追踪树。上述逐字段结论适用于腾讯映射与相同录波。
+
+### 长期对齐批次 1485
+
+- [x] 用纯 Verilator 和修改版 VIDE 对照腾讯五个示例的源码与文件清单入口。记录 `default` 守卫和追踪根差异。三组 VCS 样本核对原波形、插桩、VPI 和逐语句提交。 [实测表](RTL_TRACE_AUDIT.md#2026-12-27-分支判定和实际提交)
+- [x] 全芯片 FSDB 外部覆盖与 VCS-MX 混合语言用例通过前台 MCP、Tcl 和静默复查。复核游标驱动值、独立 KDB 的标量输出与 VHDL 行定位。 [FSDB 与 KDB 核查](RTL_TRACE_AUDIT.md#2026-12-27-全芯片和混合语言分歧追踪)

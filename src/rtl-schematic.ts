@@ -2,12 +2,17 @@
 
 import { pathToFileURL } from "node:url";
 import { basename } from "node:path";
+import { memorySourceLabel, memoryWordLocation } from "./rtl-runtime-inputs";
 import { recordedSwitchStrengths, type RecordedContinuousDriver, type RecordedDefiniteContention,
   type RecordedSwitchHop } from "./rtl-execution";
 import {
   guardEntryLabels,
+  driverInputLabel,
+  staticDriverDetails,
   temporalEdgeLabel,
   temporalGapLabel,
+  traceAssignmentLabel,
+  traceSignalName,
   traceSignalScope,
   wordWriteLabel,
   type mergeTemporalContinuationGraph,
@@ -15,13 +20,30 @@ import {
   type VideTrace,
 } from "./rtl-trace";
 import type { SchematicGraph } from "./shared/schematic";
+import { driveLabel, inputDelayLabel, type DriverDelta, type DriverInput, type SwitchInput } from "./trace-driver-changes";
+
+export function contentionTitle(signal: string, tick: string, ordinal?: number) {
+  const event = ordinal === undefined ? "" : ` · callback #${ordinal}`;
+  return `Bus contention · ${signal} @ ${tick}${event}`;
+}
+
+function inputWriteLabel(write: NonNullable<DriverInput["matchingWrite"]>) {
+  if ("initialOffsetFs" in write) return `initial L${write.line}`;
+  return `entry L${write.line} · #${write.entryOrdinal} → #${write.valueChangeOrdinal}`;
+}
 
 export function contentionSchematic(
   occurrence: {
     signal: string;
     tick: string;
     changeOrder?: number;
+    callbackOrdinal?: number;
+    releaseEntry?: { file: string; line: number; ordinal: number };
+    precedingForce?: { file: string; line: number; ordinal: number; tick: string };
     continuousDrivers: readonly RecordedContinuousDriver[];
+    driverDelta?: DriverDelta;
+    driverInputs?: readonly DriverInput[];
+    switchInputs?: readonly SwitchInput[];
     switchRoutes?: readonly RecordedSwitchHop[];
     binaryBlockedDrivers?: readonly number[];
     binaryBlockedDriverPairs?: readonly (readonly [number, number])[];
@@ -37,9 +59,23 @@ export function contentionSchematic(
       detail: ["X", `tick ${tick}`, changeOrder && `change ${changeOrder}`].filter(Boolean).join(" · ") }],
   };
   const locations = new Map<string, VideTrace["signals"][number]["declaration"]>();
-  const strengths: Record<number, string> = {
-    1: "high-Z", 2: "small", 4: "medium", 8: "weak", 16: "large", 32: "pull", 64: "strong", 128: "supply",
-  };
+  if (occurrence.releaseEntry) {
+    const { file, line, ordinal } = occurrence.releaseEntry;
+    graph.nodes.push({
+      id: "release", kind: "logic", label: `release #${ordinal}`, detail: `${basename(file)}:${line}`,
+      source: locate("release", file, line),
+    });
+    graph.edges.push({ from: "release", to: root, label: "resolution resumed", control: true });
+    const force = occurrence.precedingForce;
+    if (force) {
+      graph.nodes.push({
+        id: "force", kind: "logic", label: `force #${force.ordinal} @${force.tick}`,
+        detail: `${basename(force.file)}:${force.line}`, source: locate("force", force.file, force.line),
+      });
+      graph.edges.push({ from: "force", to: "release", label: "held X", control: true });
+    }
+  }
+  const earlier = new Map(occurrence.driverDelta?.changes.map(change => [change.index, change.before]));
   const indeterminate = occurrence.switchRoutes?.some(hop => hop.control !== undefined);
   const strengthsByRoute = indeterminate && occurrence.switchRoutes &&
     recordedSwitchStrengths(continuousDrivers, occurrence.switchRoutes);
@@ -64,8 +100,6 @@ export function contentionSchematic(
       strengthsByRoute.fixedDrivers.has(driver) && driver.strength === strengthsByRoute.definite[driver.value];
     const contention = driver.value !== "z" &&
       (fixedContention || driver.strength === (indeterminate ? strongestByValue[driver.value] : strongest));
-    const strength = strengths[driver.strength];
-    const original = driver.sourceStrength === undefined ? undefined : strengths[driver.sourceStrength];
     const site = `${basename(driver.file)}:${driver.line}`;
     graph.nodes.push({
       id, kind: driver.kind === "port" ? "port" : "logic", contention,
@@ -79,7 +113,7 @@ export function contentionSchematic(
       source: locate(id, driver.file, driver.line),
     });
     graph.edges.push({ from: id, to: driver.net ? netId(driver.net) : root, contention,
-      label: `${driver.value.toUpperCase()} · ${original ? original + " → " : ""}${strength}` });
+      label: driveLabel(driver, earlier.get(index)) });
     let net = driver.net;
     for (let step = 0; net && step < exits.size; step++) {
       const branches = exits.get(net);
@@ -88,6 +122,17 @@ export function contentionSchematic(
       if (contention) nets.get(net)!.contention = true;
       net = branches[0].to;
     }
+  }
+  for (const input of occurrence.driverInputs ?? []) {
+    const id = "input-" + input.driverIndex;
+    const write = input.matchingWrite;
+    if (write) locations.set(id, { uri: write.uri, range: { start: { line: write.line - 1, character: 0 } } });
+    graph.nodes.push({
+      id, kind: "signal", label: input.signal, waveformSignal: input.signal, wave: true, source: !!write,
+      detail: `@${input.tick} · ${input.before} → ${input.value}` + (write ? ` · ${inputWriteLabel(write)}` : ""),
+    });
+    graph.edges.push({ from: id, to: "driver-" + input.driverIndex,
+      label: inputDelayLabel(input) ?? (input.tick === tick ? "same tick" : "while forced"), control: true });
   }
   if (occurrence.definiteContention) {
     const fixed = contentionSchematic({
@@ -130,9 +175,25 @@ export function contentionSchematic(
     ];
     if (hop.control && hop.controlValue) {
       const controlId = id + "-control";
+      const input = occurrence.switchInputs?.find(change => change.switchName === hop.name);
+      const write = input?.matchingWrite;
+      const value = hop.controlValue.toUpperCase();
+      if (input) {
+        const changeId = id + "-change";
+        if (write) {
+          const source = { uri: write.uri, range: { start: { line: write.line - 1, character: 0 } } };
+          locations.set(controlId, source);
+          locations.set(changeId, source);
+        }
+        graph.nodes.push({
+          id: changeId, kind: "logic", label: `@${input.tick} · ${input.before} → ${value}`,
+          detail: write ? `Matching ${inputWriteLabel(write)}` : "Observed control change", source: !!write,
+        });
+        graph.edges.push({ from: changeId, to: controlId, control: true });
+      }
       graph.nodes.push({ id: controlId, kind: "signal", label: hop.control,
-        detail: hop.controlValue.toUpperCase(), waveformSignal: hop.control, wave: true, contention });
-      edges.push({ from: controlId, to: id, label: hop.controlValue.toUpperCase(), contention });
+        detail: value, waveformSignal: hop.control, wave: true, source: !!write, contention });
+      edges.push({ from: controlId, to: id, label: input ? `${value} · ${inputDelayLabel(input)}` : value, contention });
     }
     switches.set(hop.name, { node, edges });
     graph.nodes.push(node);
@@ -191,11 +252,14 @@ export function traceSchematic(
     graph.nodes.push({
       id,
       kind: "signal",
-      label: signal.name,
-      detail: signal.instance ?? "",
+      label: traceSignalName(signal),
+      detail: signal.declarationOnly
+        ? [signal.instance, "RTL 声明"].filter(Boolean).join(" · ")
+        : signal.instance ?? "",
+      ...(signal.declarationOnly && { wave: false }),
       instance: signal.instance,
       signal: signal.instance
-        ? [traceSignalScope(signal), signal.name].join(".")
+        ? [traceSignalScope(signal), traceSignalName(signal)].join(".")
         : undefined,
       source: !!signal.declaration,
     });
@@ -218,7 +282,7 @@ export function traceSchematic(
         : undefined;
     graph.nodes.push({
       id,
-      label: clocked ? "DFF" : mux ? "MUX" : operator || assignment.kind,
+      label: clocked ? "DFF" : mux ? "MUX" : operator || traceAssignmentLabel(assignment),
       detail: assignment.targetRange ? assignment.targetRange.join(":") : "",
       kind: clocked ? "register" : mux ? "mux" : "logic",
       instance: assignment.instance ?? instances.get(assignment.targets[0]),
@@ -285,10 +349,16 @@ export function traceTimeSchematic(
         "tick " + point.tick,
         point.value === undefined ? undefined : "= " + point.value,
         point.initialSample ? "初始波形采样" : undefined,
+        point.unorderedMembers ? "稳定值，成员变化顺序未知" : undefined,
+        ...(point.memorySources ?? []).map(memorySourceLabel),
         point.orderAtTick === undefined
           ? undefined
           : "事件 " + point.orderAtTick,
-        point.enumConstant
+        point.valueChangeOrdinal === undefined ? undefined : "回调 #" + point.valueChangeOrdinal,
+        point.initialCallbackOrdinal === undefined ? undefined : "初始采样回调 #" + point.initialCallbackOrdinal,
+        point.loopIndex
+          ? `候选循环下标 ${point.loopIndex.index} · ${point.loopIndex.start} ≤ i < ${point.loopIndex.endExclusive}`
+          : point.enumConstant
           ? "RTL 枚举常量"
           : point.packageParameter
             ? "RTL package 参数"
@@ -316,6 +386,21 @@ export function traceTimeSchematic(
   }
   for (const [index, { point }] of time.nodes.entries()) {
     const id = pointId(index);
+    for (const [offset, load] of (point.memorySources ?? []).entries()) {
+      const location = memoryWordLocation(load.path, load.word);
+      if (!location) continue;
+      const image = `${id}-image-${offset}`;
+      graph.nodes.push({
+        id: image,
+        label: `${basename(load.path)} L${load.word.line}`,
+        detail: memorySourceLabel(load),
+        kind: "constant",
+        instance: graph.nodes[index].instance,
+        source: true,
+      });
+      locations.set(image, location);
+      graph.edges.push({ from: image, to: id, label: "初值对照", control: true });
+    }
     const task = point.recordedTaskTransfer;
     if (task) {
       const callId = id + "-task-input";
@@ -440,10 +525,46 @@ export function traceTimeSchematic(
           ? gap.signal.slice(0, gap.signal.lastIndexOf("."))
           : undefined,
         kind: "gap",
+        source: !!gap.evidence.declaration,
         detail:
           "tick " + gap.evidence.tick + " · " + temporalGapLabel(gap.evidence),
       });
       if (gap.evidence.declaration) locations.set(id, gap.evidence.declaration);
+      const drivers = gap.evidence.staticDrivers?.assignments ?? [];
+      for (const [driverIndex, assignment] of drivers.entries()) {
+        const site = time.assignmentSources[gap.segment]?.[assignment];
+        if (!site) continue;
+        const details = staticDriverDetails(gap.evidence, driverIndex);
+        const driver = `static-driver-${gap.segment}-${assignment}` + (details ? `-${index}` : "");
+        if (!assignments.has(driver)) {
+          assignments.add(driver);
+          graph.nodes.push({
+            id: driver,
+            label: "静态驱动 · L" + (site.location.range.start.line + 1),
+            kind: "logic",
+            instance: site.instance,
+            detail: (details?.label ?? site.kind) + " · 执行情况未知" +
+              (details?.omitted ? ` · 另有 ${details.omitted} 个候选位` : ""),
+            source: true,
+          });
+          locations.set(driver, site.location);
+        }
+        for (const [slot, input] of details?.inputs.entries() ?? []) {
+          const signal = `${driver}-input-${slot}`;
+          const split = input.signal.lastIndexOf(".");
+          graph.nodes.push({
+            id: signal, kind: "signal", signal: input.signal,
+            instance: split > 0 ? input.signal.slice(0, split) : undefined,
+            label: driverInputLabel(input), source: !!input.declaration,
+            wave: !!input.waveformSignal, waveformSignal: input.waveformSignal,
+            detail: input.endValue === undefined ? "静态候选输入" :
+              `静态候选输入 · tick ${gap.evidence.tick} 结束时的采样值`,
+          });
+          if (input.declaration) locations.set(signal, input.declaration);
+          graph.edges.push({ from: signal, to: driver, control: true });
+        }
+        graph.edges.push({ from: driver, to: id, label: "静态候选", control: true });
+      }
     }
     if (gap.target !== undefined) {
       const use = gap.evidence.use;

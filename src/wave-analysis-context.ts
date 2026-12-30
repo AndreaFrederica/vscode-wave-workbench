@@ -5,10 +5,11 @@
 
 import { isFsdb } from "./backend-selection";
 import { KdbSession } from "./kdb";
-import { declaredSignalName, traceSignalScope } from "./rtl-trace";
-import { readTraceObservations, tracePackedSelection } from "./rtl-trace-observations";
+import { declaredSignalName, traceSignalName, traceSignalScope } from "./rtl-trace";
+import { delayedDriveHistory } from "./rtl-trace-delay";
+import { automaticTraceSpan, readTraceObservations, tracePackedSelection } from "./rtl-trace-observations";
 import { type TemporalLimits } from "./rtl-trace-candidates";
-import { LiveTraceSession } from "./rtl-live-trace";
+import { isVcsLiveSignal, LiveTraceSession } from "./rtl-live-trace";
 import { nativeStatementLayout, nativeStatementSites } from "./rtl-execution";
 import { VerilatorDesign } from "./verilator";
 import {
@@ -22,8 +23,17 @@ import type {
   TraceHost,
 } from "./wave-analysis-types";
 import type { WaveTraceResult } from "./wave-analysis-projects";
-import type { AnalysisBindings, TraceBindings } from "./wave-analysis-bindings";
+import { bindPackedFeedback, type AnalysisBindings, type TraceBindings } from "./wave-analysis-bindings";
 import type { AnalysisObservations } from "./wave-analysis-observations";
+import { needsXAnalysis, reportXCauses, type XEvidence } from "./wave-x-causes";
+
+// Keep room for a seed and multiple changes per tick in a 128-event query.
+// Re-read all inputs over the same suffix so their samples stay aligned.
+function recentHistoryStart(anchor: string, minimumTicks = 0n) {
+  const span = minimumTicks > 64n ? minimumTicks : 64n;
+  const start = BigInt(anchor) - span;
+  return start > 0n ? String(start) : undefined;
+}
 
 export function createAnalysisContext<V extends AnalysisView>(
   host: TraceHost,
@@ -51,23 +61,29 @@ export function createAnalysisContext<V extends AnalysisView>(
   ) {
     const { trace } = result;
     bindingResult ??= await bindTraceObservations(viewer, result, undefined, operation);
-    const observations = (anchor?: string) =>
+    const feedback = await bindPackedFeedback(viewer, result, operation);
+    if (feedback) {
+      const packedBindings = new Map(bindingResult.packedBindings);
+      packedBindings.set(trace.root, feedback);
+      bindingResult = { ...bindingResult, packedBindings };
+    }
+    const driveHistory = delayedDriveHistory(trace, bindingResult.bindings, viewer.meta.scale);
+    const observations = (anchor?: string, start = historyStart) =>
       readTraceObservations(
         viewer.backend,
         viewer.meta,
         bindingResult.bindings,
         tick,
-        historyStart,
+        start,
         trace.root,
         traceSignedness(trace),
         operation,
         anchor,
         bindingResult.packedBindings,
         !!limits?.clockSample?.length && result.design instanceof KdbSession && isFsdb(viewer.uri.fsPath),
+        driveHistory,
       );
-    const context = (
-      evidence: Awaited<ReturnType<typeof readTraceObservations>>,
-    ) =>
+    const context = (evidence: Parameters<typeof traceObservedContext>[2]) =>
       traceObservedContext(
         viewer,
         result,
@@ -87,6 +103,24 @@ export function createAnalysisContext<V extends AnalysisView>(
       if (point?.signal === trace.root && (point.tick === tick || point.sameValueWrite)) return atCursor;
     }
     const evidence = await observations();
+    const root = evidence.observations.find(point => point.signal === trace.root);
+    const binding = bindingResult.bindings.get(trace.root);
+    if (executionFile && (historyStart === "0" || historyStart === "auto") && root?.historyTruncated &&
+        binding?.width === 1 && !binding.real && binding.bitOffset === undefined && !result.packedRoot) {
+      const cursor = await viewer.backend.request("query", {
+        signals: [binding.id], start: tick, end: tick, limit: 2,
+      });
+      const point = cursor[binding.id]?.events.at(-1);
+      if (point && (point[1].toLowerCase() === "x" || limits?.changeOrder !== undefined)) {
+        const start = recentHistoryStart(point[0], driveHistory?.minimumTicks);
+        if (start && BigInt(start) > BigInt(evidence.historyStart)) {
+          const recent = await observations(undefined, start);
+          return context({
+            ...recent, automaticSearchLimited: true, focusedHistory: { requestedStart: historyStart, start },
+          });
+        }
+      }
+    }
     const replayAfterHistory =
       historyStart === "auto" &&
       executionFile &&
@@ -161,7 +195,10 @@ export function createAnalysisContext<V extends AnalysisView>(
     expandReachable?: boolean,
     limits?: TemporalLimits,
     tick?: string,
+    rangeStart?: string,
   ) {
+    const automatic = historyStart === "auto";
+    if (automatic) historyStart = undefined;
     const bindingResult = await bindTraceObservations(viewer, result, undefined, operation);
     const verification = await verifyWaveTrace(viewer, result);
     operation.throwIfAborted();
@@ -181,20 +218,42 @@ export function createAnalysisContext<V extends AnalysisView>(
     const paths = new Map(
       trace.signals.map((node) => [
         node.id,
-        livePath(traceSignalScope(node, instance), node.name),
+        livePath(traceSignalScope(node, instance), traceSignalName(node)),
       ]),
     );
     const packedRoot = result.packedRoot;
     const packedBit = tracePackedSelection(result.signal).bit;
-    const sampled = live.observations(
+    const archive = await live.traceWindow(paths, operation, tick, historyStart);
+    const readWindow = (start?: string) => live.observations(
       paths,
-      historyStart,
+      start,
       traceSignedness(trace),
       bindingResult.bindings,
       tick,
       trace.root,
-      packedRoot && packedBit !== undefined ? { width: packedRoot.width, bit: packedBit } : undefined,
+      packedRoot && { width: packedRoot.width, bit: packedBit },
+      archive,
     );
+    let sampled = readWindow(historyStart);
+    let focusedHistory;
+    const root = sampled.observations.find(point => point.signal === trace.root);
+    if ((historyStart === undefined || historyStart === "0") && root?.width === 1 && !root.projected &&
+        !root.real && !packedRoot && (root.value === "x" || limits?.changeOrder !== undefined || rangeStart) &&
+        (root.historyTruncated || sampled.automaticSearchLimited || root.history.length >= 128)) {
+      const boundary = rangeStart && /^\d{1,20}$/.test(rangeStart) ? BigInt(rangeStart) : BigInt(sampled.tick);
+      const anchor = root.history.findLast(change => BigInt(change.tick) <= boundary);
+      const start = anchor && recentHistoryStart(anchor.tick,
+        delayedDriveHistory(trace, bindingResult.bindings, sampled.scale)?.minimumTicks);
+      if (start && BigInt(start) > BigInt(sampled.historyStart)) {
+        sampled = { ...readWindow(start), automaticSearchLimited: true };
+        focusedHistory = { requestedStart: historyStart ?? "auto", start };
+      }
+    } else if (automatic && root?.history.length && !root.real && !rangeStart && root.value !== "x") {
+      const delay = delayedDriveHistory(trace, bindingResult.bindings, sampled.scale);
+      const anchor = BigInt(root.history.at(-1)!.tick);
+      const start = anchor - automaticTraceSpan(sampled.scale, delay?.minimumTicks);
+      if (start > BigInt(sampled.historyStart)) sampled = readWindow(String(start));
+    }
     const buildVerification = verifyLiveTraceBuild(
       result.buildManifest,
       verification,
@@ -221,7 +280,7 @@ export function createAnalysisContext<V extends AnalysisView>(
     const { events, coverage: executionCoverage } = live.executionWindow(
       rootPath.slice(0, -(rootName.length + 1)),
       rootName,
-      historyStart ?? sampled.historyStart,
+      focusedHistory?.start ?? historyStart ?? sampled.historyStart,
       sampled.tick,
       undefined,
       statementSites,
@@ -229,7 +288,7 @@ export function createAnalysisContext<V extends AnalysisView>(
     const evidence = await traceObservedContext(
       viewer,
       result,
-      sampled,
+      { ...sampled, focusedHistory },
       bindingResult,
       buildVerification,
       operation,
@@ -239,16 +298,60 @@ export function createAnalysisContext<V extends AnalysisView>(
       runtimeMismatches,
       limits,
     );
+    if (live.backend === "vcs") {
+      for (const gap of evidence.context.temporalTrace?.gaps ?? []) {
+        if (gap.bindingIssue !== "liveSignalUnavailable" || gap.watchSignal || gap.watchSignals) continue;
+        const packed = bindingResult.packedBindings.get(gap.signal);
+        if (!bindingResult.bindings.has(gap.signal) && !packed?.pieces.length) continue;
+        // Use the path actually requested from VPI. A displayed bit or
+        // packed row can describe only part of the declaration to watch.
+        const path = paths.get(gap.signal);
+        if (path && isVcsLiveSignal(path)) gap.watchSignal = path;
+      }
+    }
     return {
       ...evidence,
-      context: { ...evidence.context, mode: "live" as const },
+      context: { ...evidence.context, mode: "live" as const, heldSample: sampled.heldSample },
       execution: events,
       executionCoverage,
+      liveRoot: { path: rootPath, observation: rootObservation, packed: packedRoot },
+      livePaths: paths,
+      liveBindings: bindingResult.bindings,
+      liveObservations: sampled.observations,
       buildVerification,
     };
   }
 
-  return { traceWaveContext, verifyWaveTrace, traceLiveContext };
+  async function traceWaveX(
+    viewer: V,
+    result: WaveTraceResult,
+    evidence: Awaited<ReturnType<typeof traceWaveContext>>,
+    operation: AbortSignal,
+    verification: Awaited<ReturnType<typeof verifyWaveTrace>>,
+    executionFile?: string,
+    expandReachable?: boolean,
+    limits?: TemporalLimits,
+    automaticHistory = true,
+  ): Promise<XEvidence | undefined> {
+    const { context, execution } = evidence;
+    const observed = { ...result.trace, context, execution };
+    if (!needsXAnalysis(observed)) return;
+    try {
+      return await reportXCauses(viewer, observed, context.tick, operation, false, "transition", async tick => {
+        const start = executionFile ? String(viewer.meta.start) : "auto";
+        const prior = await traceWaveContext(
+          viewer, result, tick, start, verification, undefined, operation, executionFile, expandReachable, limits,
+        );
+        return { ...result.trace, context: prior.context, execution: prior.execution };
+      }, automaticHistory);
+    } catch (error) {
+      operation.throwIfAborted();
+      const reason = error instanceof Error ? error.message : String(error);
+      return { causes: [], gaps: [`X source analysis failed: ${reason}`] };
+    }
+  }
+
+  return { traceWaveContext, verifyWaveTrace, traceLiveContext, traceWaveX };
 }
 
 export type AnalysisContext<V extends AnalysisView> = ReturnType<

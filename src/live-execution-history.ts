@@ -4,12 +4,23 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+// A paused trace visits the same time window for many different signals.
+// Cache only sealed blocks, capped by both serialized bytes and record count.
+const maxCachedBytes = 4 * 1024 * 1024;
+const maxCachedBlocks = 64;
+
 export class LiveExecutionHistory<T extends { event: { tick: string } }> {
   private directory?: string;
   private readonly blocks: { first: bigint; last: bigint }[] = [];
+  private stored = 0;
   private pending: T[] = [];
   private pendingBytes = 0;
-  private cached?: { index: number; records: T[] };
+  private readonly cached = new Map<number, { records: T[]; bytes: number }>();
+  private cachedBytes = 0;
+
+  get length() {
+    return this.stored + this.pending.length;
+  }
 
   append(record: T) {
     this.pending.push(record);
@@ -18,8 +29,30 @@ export class LiveExecutionHistory<T extends { event: { tick: string } }> {
     this.directory ??= mkdtempSync(join(tmpdir(), "wave-live-execution-"));
     writeFileSync(join(this.directory, String(this.blocks.length)), JSON.stringify(this.pending), { mode: 0o600 });
     this.blocks.push({ first: BigInt(this.pending[0].event.tick), last: BigInt(record.event.tick) });
+    this.stored += this.pending.length;
     this.pending = [];
     this.pendingBytes = 0;
+  }
+
+  private readBlock(index: number) {
+    const hit = this.cached.get(index);
+    if (hit) {
+      this.cached.delete(index);
+      this.cached.set(index, hit);
+      return hit.records;
+    }
+    const text = readFileSync(join(this.directory!, String(index)), "utf8");
+    const records = JSON.parse(text) as T[];
+    const bytes = Buffer.byteLength(text);
+    if (bytes > maxCachedBytes) return records;
+    while (this.cached.size >= maxCachedBlocks || this.cachedBytes + bytes > maxCachedBytes) {
+      const [oldest, block] = this.cached.entries().next().value!;
+      this.cached.delete(oldest);
+      this.cachedBytes -= block.bytes;
+    }
+    this.cached.set(index, { records, bytes });
+    this.cachedBytes += bytes;
+    return records;
   }
 
   *range(first: bigint, last: bigint, reverse = false): IterableIterator<T> {
@@ -46,11 +79,10 @@ export class LiveExecutionHistory<T extends { event: { tick: string } }> {
     };
     if (reverse) yield* selected(this.pending);
     for (let index = reverse ? end - 1 : start; index >= start && index < end; index += reverse ? -1 : 1) {
-      if (this.cached?.index !== index) {
-        const records = JSON.parse(readFileSync(join(this.directory!, String(index)), "utf8")) as T[];
-        this.cached = { index, records };
-      }
-      yield* selected(this.cached.records);
+      const block = this.blocks[index];
+      const records = this.readBlock(index);
+      if (!reverse && first <= block.first && block.last <= last) yield* records;
+      else yield* selected(records);
     }
     if (!reverse) yield* selected(this.pending);
   }
@@ -59,8 +91,10 @@ export class LiveExecutionHistory<T extends { event: { tick: string } }> {
     if (this.directory) rmSync(this.directory, { recursive: true, force: true });
     this.directory = undefined;
     this.blocks.length = 0;
+    this.stored = 0;
     this.pending = [];
     this.pendingBytes = 0;
-    this.cached = undefined;
+    this.cached.clear();
+    this.cachedBytes = 0;
   }
 }

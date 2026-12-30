@@ -16,7 +16,7 @@ import { createLiveDebugSession } from "./live-debug-session";
 import { createWaveCachePanel } from "./wave-cache";
 import { registerWaveDock } from "./wave-dock";
 import { registerWaveTclConsole } from "./wave-tcl-console";
-import { createWaveAnalysis } from "./wave-analysis";
+import { createWaveAnalysis, type TraceHost } from "./wave-analysis";
 import { createWaveClipExport } from "./wave-clip-export";
 import { registerWaveCommands } from "./wave-commands";
 import { registerWaveAssertionOperations } from "./wave-assertion-operations";
@@ -75,17 +75,18 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(output, projectChanges);
 
   const traceProjectSelection = createTraceProjectSelection(context);
+  const traceHost: TraceHost = {
+    file: vscode.Uri.file,
+    position: (line, character) => new vscode.Position(line, character),
+    cancellation: () => new vscode.CancellationTokenSource(),
+    getVide: async () =>
+      vscode.extensions
+        .getExtension<VideAnalysisApi>("pascal-lab.vide-code-extension")
+        ?.activate(),
+    workspace: vscode.workspace,
+  };
   const analyses = createWaveAnalysis<Viewer>(
-    {
-      file: vscode.Uri.file,
-      position: (line, character) => new vscode.Position(line, character),
-      cancellation: () => new vscode.CancellationTokenSource(),
-      getVide: async () =>
-        vscode.extensions
-          .getExtension<VideAnalysisApi>("pascal-lab.vide-code-extension")
-          ?.activate(),
-      workspace: vscode.workspace,
-    },
+    traceHost,
     traceProjectSelection,
     getLive,
     trackTask,
@@ -153,6 +154,7 @@ export function activate(context: vscode.ExtensionContext) {
   const trace = createWaveTraceView(vscode, {
     context,
     getCurrent,
+    getAutomation: () => automation,
     analyses,
     output,
     report,
@@ -217,10 +219,14 @@ export function activate(context: vscode.ExtensionContext) {
     saveActiveProject: files.saveActiveProject,
     exportClipArtifact: clips.exportClipArtifact,
     includeClipDecoder: clips.includeClipDecoder,
-    createAnalysisTools: analyses.tools,
+    createAnalysisTools: (workspace, findView, ensureDesign) =>
+      analyses.tools(workspace, findView, ensureDesign, trace.presentSignalTrace),
+    presentationContext: analyses.presentationContext,
+    traceHost,
     handleLiveTool: live.handleTool,
     openKdbSource: source.openKdbSource,
     showWaveSchematic: schematics.showWaveSchematic,
+    showTracePresentation: schematics.showTracePresentation,
     showModuleSchematic: schematics.showModuleSchematic,
     decodeWindow: decoders.decodeWindow,
     decoderConfigPath: decoders.decoderConfigPath,
@@ -239,6 +245,7 @@ export function activate(context: vscode.ExtensionContext) {
   registerWaveEditor(vscode, context, {
     syncProtocolBindings: (viewer, view) => waveCommands.syncProtocolBindings(viewer, view),
     liveCaptureFor: (filename) => live?.captureFor(filename),
+    getLive,
     trackTask,
     viewers,
     projectChanges,
@@ -291,6 +298,7 @@ export function activate(context: vscode.ExtensionContext) {
     context,
     projectChanges,
     getCurrent,
+    getLive,
     getRecordingViewer: filename => [...viewers].find(viewer => !viewer.disposed && viewer.uri.fsPath === filename),
     report,
     showCache: createWaveCachePanel(vscode, context, getCurrent, viewers),

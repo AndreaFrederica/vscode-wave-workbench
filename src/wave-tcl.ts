@@ -200,6 +200,9 @@ export function createWaveTcl(
         consoles.delete(viewer);
       }
       viewer.running = false;
+      const release = viewer.closeAfterTcl;
+      viewer.closeAfterTcl = undefined;
+      if (release && !viewer.disposed) await release();
       refreshSidebar();
     }
   }

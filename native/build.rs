@@ -68,6 +68,7 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib={name}");
     }
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
-    // Some Verdi SDKs resolve libnffr's libnsys symbols from the executable's dependencies.
-    println!("cargo:rustc-link-arg=-Wl,--no-as-needed,-lnsys,-ldl,-lrt,-lz,-lstdc++,--as-needed");
+    // libnffr resolves gz* symbols from the executable's shared dependencies.
+    // libz-sys can put a static libz.a ahead of the system zlib in the search path.
+    println!("cargo:rustc-link-arg=-Wl,--no-as-needed,-lnsys,-ldl,-lrt,-l:libz.so.1,-lstdc++,--as-needed");
 }

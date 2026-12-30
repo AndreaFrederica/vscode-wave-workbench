@@ -71,7 +71,7 @@ source /absolute/path/to/doc/cv32e40p_mac_trace/verdi_cv32e40p_mac.tcl
 
 `wvSaveSignal` 输出的是可由此插件或 Verdi `source` 的 Tcl 命令文本，不是 Synopsys 原生 `.sav` 配置格式。原生 `.rc` 若包含当前未支持的命令/选项会报错，不能保证任意旧 RC 文件可完整恢复。源脚本大小上限 1 MiB、命令执行预算 20 万次/输入、解释器时间限额 60 秒、会话请求总超时 120 秒。
 
-以下仍未实现：driver/load 追踪、原理图、搜索模式配置、逻辑信号运算、模拟/事务命令、完整 alias、group/index 行定位语法、多窗口 handle、每信号延时或颜色选项、全部 `src*` 与 GUI 自动化命令。
+Driver/Load、原理图和数学分析可以从 Tcl 的 `waveTool` 调用。原生 nWave 语法的支持范围见上表。参见 [RTL 追踪与波形证据](#rtl-追踪与波形证据)。
 
 
 ## 虚拟滚动与命令行为（0.3.0）
@@ -170,11 +170,65 @@ MCP 客户端可以直接使用两个工具，无需编排 Tcl。
 
 | MCP 工具 | 用途 |
 | --- | --- |
+| `wave_trace_signal` | 自动追踪一条信号的变化原因、上游驱动和下游负载，返回证据摘要、Mermaid 总览及各图游标 |
+| `wave_trace_job` | 用 `jobId` 查询长追踪的进度、读取结果或取消任务 |
 | `wave_trace_drivers` | 从指定波形信号递归查找上游赋值、数据、控制与触发关系 |
 | `wave_trace_loads` | 从指定波形信号追踪其下游负载 |
 | `wave_trace_context` | 在驱动追踪上附加指定 tick 的波形值、可选历史和未映射项 |
+| `wave_trace_x_causes` | 定位逐位 X 来源、强制赋值和 X 持续期间的驱动变化 |
+| `wave_trace_x_fanin` | 获取直接或递归扇入，可选当前观测路径或全部静态输入 |
+| `wave_trace_contention_range` | 在离线波形或保留的在线仿真区间内查找争用、开关控制不定、跨界冲突与驱动采样缺口 |
 
-三个工具均接收完整 `signal` 实例路径，可指定 `waveform` 和查询预算 `maxDepth`、`maxSignals`、`maxAssignments`。使用 `format: "mermaid"` 附加依赖图源码，使用 `detail: "full"` 附加详细 Markdown 报告。提供历史窗口时，报告还会附上最近一次可观察值变化、可能的直接赋值、相关边沿、守卫结果和有界时间图。波形证据足够时，报告给出整信号赋值的 RHS 计算值、观测值及参与求值的输入。求值涵盖四态常量、固定位选和切片、拼接、基本逻辑和按位运算、相等比较、三目和基础加减，使用 VIDE 提供的可验证类型位宽规则及有符号属性。Verilator JSON 可解析直接端口连接、固定位选和固定 packed 切片，Verdi NPI KDB 支持直接信号端口。查询遇到尚未建模的 Verilator 端口表达式时，结果会显示对应的追踪前沿。
+这些工具均接收完整 `signal` 实例路径，可指定 `waveform` 和查询预算 `maxDepth`、`maxSignals`、`maxAssignments`。使用 `format: "mermaid"` 附加依赖图源码，使用 `detail: "full"` 附加详细 Markdown 报告。提供历史窗口时，报告还会附上最近一次可观察值变化、可能的直接赋值、相关边沿、守卫结果和有界时间图。波形证据足够时，报告给出整信号赋值的 RHS 计算值、观测值及参与求值的输入。求值涵盖四态常量、固定位选和切片、拼接、基本逻辑和按位运算、相等比较、三目和基础加减，使用 VIDE 提供的可验证类型位宽规则及有符号属性。Verilator JSON 可解析直接端口连接、固定位选和固定 packed 切片，Verdi NPI KDB 支持直接信号端口。查询遇到尚未建模的 Verilator 端口表达式时，结果会显示对应的追踪前沿。
+
+**单信号自动分析**。波形视图中选中信号，设置 A 游标，选择「追踪 → 分析 A 游标的变化原因与上下游」。前台 MCP 传 `show: true` 打开报告文本与追踪树，`preview: true` 直接打开 Markdown 预览。后台 MCP 和 Tcl 可直接取得同一结构的数据。下例使用 [仲裁器样本](RTL_TRACE_QUICKSTART.md)。
+
+选择「追踪 → 追踪全部可达分支并导出…」，或向 `wave_trace_signal` 传 `background: true` 和 `reportDirectory`。在同一宿主用返回的 `jobId` 调用 `wave_trace_job`，`action` 可选 `status`、`result`、`cancel`。查看 `progress` 可核对各方向的已查、待查和停止原因。[长时间追踪与 Tcl 示例](RTL_TRACE_QUICKSTART.md#一次启动长时间追踪)
+
+在波形的「追踪」菜单中，「用执行记录生成 A 游标追踪报告…」对应 `waveWorkbench.traceRecordedReport`，使用 A 游标和选定的执行记录。「生成在线仿真信号追踪报告…」对应 `waveWorkbench.traceLiveReport`，使用当前槽末暂停快照或仿真退出后保留的最后一个槽末快照。MCP 和 Tcl 用 `wave_trace_signal` 传入 `executionLog` 或 `liveSessionId`，也可以同时指定两项来核对在线回放。[执行归因与图表](RTL_TRACE_QUICKSTART.md#从执行记录或在线仿真生成报告)
+
+```tcl
+waveTool wave_trace_signal {{"signal":"TOP.trace_tb.dut.owner_q","tick":"5","historyStart":"0","detail":"full"}}
+waveTool wave_trace_signal {{"signal":"TOP.trace_tb.dut.owner_q","tick":"5","historyStart":"0","reportDirectory":"."}}
+waveTool wave_trace_signal {{"sessionId":"SESSION_ID","signal":"trace_tb.dut.owner_q","maxDepth":1,"followContinuations":0}}
+waveTool wave_trace_graph_page {{"graphCursor":"TIMING_CURSOR","section":"endpoints","limit":16}}
+waveTool wave_trace_graph_page {{"graphCursor":"TIMING_CURSOR","section":"evidencePaths","offset":16,"limit":1}}
+waveTool wave_trace_graph_page {{"graphCursor":"TIMING_CURSOR","section":"evidencePaths","offset":16,"limit":1,"stepOffset":32}}
+waveTool wave_trace_graph_page {{"graphCursor":"TIMING_CURSOR","section":"inputs","nodeId":0}}
+waveTool wave_trace_graph_page {{"graphCursor":"TIMING_CURSOR","section":"gaps","nodeId":1}}
+waveTool wave_trace_graph_page {{"graphCursor":"DRIVER_CURSOR","section":"inputs","nodeId":0}}
+waveTool wave_trace_graph_page {{"graphCursor":"LOAD_CURSOR","section":"consumers","nodeId":0}}
+waveTool wave_trace_graph_path {{"graphCursor":"TIMING_CURSOR","nodeIds":[2],"mode":"all","format":"mermaid","detail":"full"}}
+```
+
+- 选择「追踪 → 导出 A 游标追踪报告…」或在 MCP、Tcl 中传 `reportDirectory`。指定一个已有目录，支持绝对路径和工作区相对路径。每次在新的 `wave-trace-*` 子目录写出详细报告。`reportFiles.directory`、`reportFiles.index` 和 `reportFiles.summary` 分别给出目录、Markdown 入口和 JSON 索引的绝对路径。
+- `index.md` 链接本次请求生成的分页图，如 `drivers.md`、`loads.md` 和 `timing.md`。每张分页图都有同名 JSON，含图元数据和全部已采集分区。时间图的 `sections.endpoints` 保留超出概览的端点。Verdi VHDL 行为追踪使用 `summary.json` 里的 `upstream.staticTrace`、`downstream.staticTrace` 和 `timing.activeTrace` 保存可用方向的结果。`diagrams` 列出总览、变化路径和写入证据的 `.mmd` 分页。源文件链接依赖原 RTL 路径。分页及续查游标仅在原宿主中使用。[导出示例](RTL_TRACE_QUICKSTART.md#通过-mcp-导出图和报告)
+- 仅指定 `signal` 时用活动波形的末尾 tick 和自动历史窗口，默认在预算内续查可达分支。用 `tick` 定位目标时刻，用 `changeOrder` 区分同一时刻的多次变化。`executionLog` 和 `buildManifest` 可补充同次构建的执行证据。`mode: "live"` 使用仿真暂停快照，可指定 `liveSessionId`。
+- 自动分析从深度 3 开始，`maxDepth` 可指定每段深度，`expandReachable: true` 启用较大的单段预算。同步调用的 `continuationBudgetMs` 为 1 到 100000，默认 100000。后台调用可传 1 到 86400000 毫秒，省略时读取 `waveWorkbench.traceBackgroundBudgetMs`，默认 3600000。`wave_trace_job` 返回本次采用的 `continuationBudgetMs` 与每个方向的 `maxContinuations`。
+- 后台查询支持 `maxStaticContinuations`，整数范围为 0 到 `maxContinuations`。给 Driver 和 Load 各自设置较小上限，可以在反复补采时优先追时序。传 0 只查两个静态方向的起始范围。查看 `progress` 和 `continuationCursor`，用 `wave_trace_resume` 继续未完成的分支。
+- 计时包含初次索引。时间图、上游、下游依次按 2、1、1 的权重分配剩余时间，跳过未请求的方向。首段始终执行。同步查询传 `followContinuations: 0` 只取首段。`timeBudget` 表示该方向的续查达到时限，写出报告另计时间。
+- `detail: "full"` 附加 Markdown 及 `evidencePaths`，预览最多 16 个上游端点各自到达根的最短路径，每条最多 32 跳。`omitted` 给出剩余跳数。`causalMermaid` 在 32 个时间节点内绘制完整路径，`diagramPathCount` 给出图中路径数。深链纵向排列，图下的源码链接可以跳转到对应的 RTL 语句或镜像文件。`mermaid` 显示直接驱动和负载。`upstream.summary.compilation` 说明编译输入覆盖、缺失文件和仿真选项限制。
+- `wave_trace_graph_page` 的 `evidencePaths` 与 `endpoints` 使用相同顺序。`offset` 是从零开始的端点序号。上例选择第 17 个端点。每页可能因字节预算提前结束，按返回的 `nextOffset` 翻页。读取长链时固定该端点的 `offset`，设 `limit: 1`，把 `items[0].nextStepOffset` 作为下一次的 `stepOffset`，直到该字段消失。`hops` 是整条路径的长度。
+- `steps` 从上游指向目标。`sourceSignal`、`sourceTick` 和 `targetSignal`、`targetTick` 标出两端。`sites` 给出赋值编号、种类、源码 URI 和从 1 开始的行号。`continuation` 保留跨段接合依据。只有指向实际消费位置的边才会标出那条赋值。`mode: "all"` 的 `wave_trace_graph_path` 能查看连接所选节点与追踪根的其他路径。
+- `inputs`、`consumers` 分别查询流入和流出 `nodeId` 的直接关系。时间图使用 `nodes` 下标，静态图使用 `signals[].id`。两种静态方向都按 RTL 实际的读写顺序返回 `source` 和 `target`。无输入的常量写入也列在 `inputs` 中。逐位子图只返回该子图的位边，`bitEdge` 对应 `bitEdges` 的下标。
+- `record.section` 和 `record.offset` 标出原边、续查缺口或赋值的快照位置。带 `nodeId` 的 `gaps` 仅返回该节点的记录。时间图的 `references` 与 `items` 一一对应，`sites` 给出使用处，`staticSites` 给出静态候选写入。`staticSignals.upstream` 和 `staticSignals.downstream` 分别用于同次 `wave_trace_signal` 返回的静态 Driver 和 Load 图。
+- 访问时间节点的 `staticSignals`，或用 `references[i].staticSignals` 跳到第 `i` 条缺口对应的声明。编号 `0` 有效。`staticSignals.arrayDeclaration` 中的 `element` 保存实际采样的字下标，`upstream` 或 `downstream` 为 `true` 表示该方向链接到整个数组。其他方向仍可指向精确的字。单独续查、静态图未收录该声明或多段身份冲突时，相应链接省略。
+- 导出时间图后，从 `index.md` 点击 **Browse upstream paths**。`reportFiles.paths` 指向 `paths.md`。沿 Inputs 选择上游输入，沿箭头回到目标。Other inputs 标出其他分支与反馈，Evidence gaps 标出证据缺口。节点编号对应 `timing.json` 的 `sections.nodes` 下标，`endpoint offset` 对应 `sections.endpoints` 下标。`reportFiles.driverPaths` 和 `reportFiles.loadPaths` 指向静态信号与赋值的双向索引。`summary.json` 的各方向 `paths` 记录入口和分页文件。
+- 多个赋值点共用同一条因果边时，`evidencePaths[].steps[]` 中的 `assignment` 和 `alsoAssignments` 给出该段内的首个赋值编号及最多 7 个附加编号。`omittedAssignments` 给出省略的数量。可在完整时间图查阅这条边的全部赋值点。例如同一控制变化使三个门的输出同时改变时，`causalMermaid` 在一条边上列出三个 RTL 行号。
+- `wave_trace_signal` 在 SystemVerilog 设计上接受 `vcsWatch: {}`，按本次展开的上游图生成 VCS 采样候选。静态查询可设置 `mode: "static"`、`includeLoads: false`。可选的 `vcsWatch.signals` 预留时钟等完整层次路径，`vcsWatch.limit` 限定总路数，最小为 1，最大为当前探针容量，离线时为 4,096。保留已有和指定的信号后，优先补缺，再加入上游声明。`vcsWatchPlan.upstream` 统计上游新增和排除的常量、局部量及不支持的声明。导出时 `reportFiles.vcsSignals` 指向 `vcs-signals.json`。 [生成采样清单](RTL_TRACE_QUICKSTART.md#从上游生成-vcs-采样清单)
+- 后台任务或带 `vcsWatch` 的请求在展开静态关系时，每段默认允许 4,096 个信号和 4,096 个赋值。`maxSignals`、`maxAssignments` 分别覆盖这两个默认值。若 `stopReasons` 含 `noProgress`，请先检查单条赋值的扇入是否超过该段预算。`vcsWatch.limit` 单独约束最终注册的信号数。
+- VCS 在线会话调用 `wave_trace_signal` 时，`timing.graphSnapshot.metadata.gapSummary.byBindingIssue.liveSignalUnavailable` 统计未采到的输入。`wave_live_status` 的 `capabilities.watchLimit` 给出当前容量。重新构建的 VPI 探针支持 4,096 路，旧探针按实际版本支持 256 或 64 路。`vcsWatchPlan.signals` 可直接用于下一次 `wave_live_start`，其中 `added` 是本次新增路数。超过 `limit` 后，`omitted` 统计余下的去重信号，`pending` 最多列出 64 个。时间缺口 `evidence.watchSignal` 指向可监视的完整声明。 [MCP 和 Tcl 操作示例](RTL_TRACE_QUICKSTART.md#从在线缺口补采输入)
+- `wave_trace_graph_page` 查询时间图的 `gaps` 时，缺失的过程局部变量可带 `evidence.loopReductions`。`driverIndex` 是 `evidence.staticDrivers.assignments` 的下标。每条归约给出计数范围、操作符和候选输入位。`priorValue` 取时间槽前的值，`endValue` 取槽末值。`wave_present_trace` 在静态驱动旁显示这些输入，可右键跳转到声明或添加波形。 [字段名与位号示例](RTL_TRACE_QUICKSTART.md#查看未转储的过程局部变量)
+- `wave_trace_graph_path` 的 `callbackOrdinal` 可以匹配初始采样 `point.initialCallbackOrdinal` 或变化 `point.valueChangeOrdinal`。时间路径的 `sourceInitialSample`、`targetInitialSample` 标出相应端点。回调编号只在本次记录内有效。
+- `mode: "static"` 查询静态关系，可用 `allowUndumped: true` 指定未采集的 RTL 信号。也可以从 `wave_static_open` 的展开工程传入 `sessionId`，使用 RTL 实例路径。`includeLoads: false` 略去下游。`format: "json"` 略去内联图。
+- `timing.summary` 区分游标值、所选变化和实际写入。`attribution` 为 `recordedCommit` 时可查提交序号，`consistentWithObservations` 表示与波形一致的候选，`observedAccess` 表示观测到相关访问。`runtime` 记录接口实例绑定、实际读写、外部步骤及与回调的先后。`multipleChanges` 可指定 `changeOrder` 重查。`sourceMismatch`、`noObservedChange` 和 `unresolved` 分别提示源码不匹配、窗口内缺少目标变化或证据不足。
+- `orderedContinuousCause` 表示无延迟连续赋值或门的输入、输出回调与波形逐次吻合，并能按回调顺序重算输入对右值的影响。`timing.summary.drivers[].contributors[]` 给出输入变化的 `tick`、`value` 和可核对的 `callbackOrdinal`。仅有回调时，写入语句可能仍为 `unresolved`。
+- 有固定延时的单驱动标量，若输入历史能重现输出变化，输入贡献、时间图的边和 `evidencePaths[].steps[]` 会附上 `driveDelay`。`evaluatedTick` 是输入求值时间，`delayKind` 为 `rise`、`fall` 或 `turnOff`，`delayFs` 是十进制飞秒数。两端回调均能核实时，`callbacks` 给出 `sourceOrdinal` 和 `targetOrdinal`。这种关联使用 `consistentWithObservations`。 [延时和短脉冲示例](RTL_TRACE_QUICKSTART.md#追踪带延时的输出)
+- `recordedSameValueWrite` 表示执行记录确认写回相同值。`cursorExecution` 给出离线记录中所选位在游标处的提交及值，`change` 和 `callbackOrdinal` 描述所选的那次变化。`mode: "live"` 省略 `tick` 时可直接用 `changeOrder` 选择暂停时刻的变化。
+- `writes.outcomes` 列出相关求值、结果、目标位段和事件序号，`selected` 标出与所选变化对应的提交。`writes.comparisons` 中的 `restoredFromCallbacks` 表示已按回调还原变化顺序，`unverifiedCommitCallbacks` 列出回调关联缺少证据的提交。`incompleteExecution` 表示这次变化的执行记录不足以确认写入，检查 `unobserved`、`truncated` 和未核实的回调。
+- `upstream`、`downstream` 和 `timing` 的分页图各有独立的 `graphSnapshot.graphCursor`，有待查入口时用相应的 `continuationCursor` 调 `wave_trace_resume`。`coverageComplete` 表示所请求的各图均在范围内解析完毕。时间分析的 `complete` 还要求变化能关联到提交或波形一致的驱动，且所用的运行记录完整。证据等级以 `attribution` 为准。
+- 时间图的 `endpoints` 从根反向遍历，列出可达的上游末端、未接合缺口与最少跳数。摘要最多列 16 项。将 `timing.graphSnapshot.graphCursor` 和 `section: "endpoints"` 交给 `wave_trace_graph_page` 读取其余条目，选取其中的 `nodeId` 交给 `wave_trace_graph_path`。`mode: "all"` 保留这些节点通往根的已记录分支。详细报告超过内联预算时，按 `deferredReports` 给出的游标分页读取 `report` 并依次拼接。
+- 概览按最短路径经过的根输入选取变化或执行证据。带 `continuousCause` 的直接输入排在前面。每个分支优先选能完整绘制且与启动镜像匹配的端点，其次选非零时刻的变化。其余观测、采样和常量仍可分页查看。路径上的因果判断以每条边的 `confidence`、`callbackOrder` 和 `continuousCause` 为准。
 
 以下参数查询 `wave_trace_context` 的波形观测。将 `historyStart` 设为 `"auto"` 可从根信号最近一次采样事件附近选取有限历史，并单独返回指定游标处的值。
 
@@ -270,7 +324,13 @@ VCD 或 FST 在同一 tick 记录根信号的多次变化时，`assignmentCandid
 
 要让 MCP 从一个信号尽量展开可达关系，可在静态、离线或在线追踪请求中传入 `expandReachable: true`。未显式传入的静态限制采用深度 256、信号和赋值各 4096 的上限，动态时间图上限为 1024 个节点和 4096 条边。显式的静态预算优先。遇到预算、未解析关系或证据缺口时，响应会保留已有结果并标明停止原因。
 
-`wave_trace_context` 和 `wave_live_trace` 可通过 `maxTemporalNodes` 与 `maxTemporalEdges` 调整时间图预算，分别最多 4096 和 16384。用 `maxTemporalGaps` 可独立设置每段保留的缺口数，默认等于边预算，最多 16384。缺口达到预算时优先保留不同的续查入口，并用 `gapBudget` 标记省略了部分记录。多个候选赋值连接同一对时间节点且证据属性相同时，会共用一条边。边的 `assignment` 和可选的 `alsoAssignments` 保存全部对应的静态赋值编号。
+`wave_trace_context` 和 `wave_live_trace` 可通过 `maxTemporalNodes` 与 `maxTemporalEdges` 调整时间图预算，分别最多 4096 和 16384。`maxTemporalGaps` 独立设置每段保留的缺口数，上限为 65536。同步查询默认采用边预算，`wave_trace_signal` 后台任务默认保留 16384 条。达到预算时优先保留不同的续查入口，并用 `gapBudget` 标记省略了部分记录。
+
+同一段内，多个候选赋值连接同一对时间节点且证据属性相同时，会共用一条边。边的 `assignment` 和可选的 `alsoAssignments` 保存全部对应的静态赋值编号。多段续查遇到相同的变化、RTL 赋值位置、实例和证据时，合并图只列一次重复的边或未决缺口。`additionalSources` 保留其余段号、段内 `edge` 或 `gap` 编号及赋值编号。可按 `segment` 和 `assignment` 查 `assignmentSources`。各个待查和已接合的续查入口分别保留。
+
+输入缺少波形或所需位时，`wave_trace_graph_page` 的 `gaps` 页可带 `evidence.declaration` 和 `evidence.staticDrivers`。`staticDrivers.assignments` 包含当前段最多 32 个静态候选编号，按 `segment` 和编号查询 `assignmentSources`。`total` 是该段已找到的候选数，`partial` 表示静态范围还有缺口。合并的同一条记录可从 `additionalSources[].staticDriverAssignments` 找回其他段的编号。静态候选提供源码位置，时间图保留 `unmapped` 或 `waveformBitsUnavailable`。确认具体执行需要波形采样或执行记录。
+
+FSDB 按成员记录结构体时，多个成员可能在同一 tick 变化且缺少统一顺序。`wave_trace_signal` 通过 `timing.summary.attribution` 返回 `unprovenMemberOrder`，保留整组信号的槽末值。用完整的成员名重新追踪可查看其变化，指定整组的 `changeOrder` 需要相应的顺序记录。
 
 仿真构建也可在波形旁写入同名清单，例如 `trace.fst.wave-build.json`。当查询没有显式或已关联的配置时，插件会自动检查清单与波形的 SHA-256，再加载其 TB、RTL 和编译选项。原有 filelist 关联仍优先。
 
@@ -450,6 +510,8 @@ VCS 可通过 VPI 为选定的信号记录值变化。同一次仿真的 VCD 或
 
 在线追踪结果、分页图的 Provider 和详细报告都会标记 `liveSessionId`。预算前沿返回的 `continuation` 可将 `signal`、`tick` 和 `liveSessionId` 直接传给 `wave_live_trace`。Trace Explorer 的 **Continue from** 和 **Trace Live Signal** 支持停止后保留的历史。查询读取槽末快照，仿真保持当前时间和状态。指定 tick 缺失或会话已替换时，查询返回错误。
 
+VCS 在线会话把最近的 2,048 条执行事件保留在内存，较早的事件分块保存在会话临时目录。会话仍保留时可以按 `tick` 查询旧记录。旧波形窗口每次至多反查 65,536 个原始槽末采样，按所选信号合并连续相同的值，限制为 4,096 个变化点和约 8 MiB 的投影数据，另读保持区间的右边界。读到上限时检查 `automaticSearchLimited`、`historyTruncated` 与覆盖缺口。`wave_live_status.discardedSnapshots` 表示已移出内存的槽末快照数。临时归档写入失败时仿真可继续，`discardedEvents` 记录已丢弃的事件数。结束会话前如需跨进程回放，应保留仿真记录及对应的波形和构建清单。 [回看示例](RTL_TRACE_QUICKSTART.md#找出信号为什么变成-x)
+
 启动在线会话时，可以输入 JSON 配置运行目录、plusargs 和要核对哈希的激励文件。相对运行目录以可执行文件所在目录为基准，激励文件以运行目录为基准。留空使用可执行文件所在目录及空的 plusargs 列表。
 
 ```json
@@ -490,7 +552,9 @@ VCS 离线录制追踪支持直接查询已采集的数组字，也可从读取�
 
 静态 Driver / Load、离线时间图和在线 Trace 也可设置 `followAllContinuations: true`。工具会持续查询可解析的前沿，直到队列为空、达到每次调用的 64 个续查入口上限，或用完 100 秒续查时限。该选项默认返回分页图。仍有待查入口时，使用返回的 `continuationCursor` 调用 `wave_trace_resume`，可用同一选项继续。自动遍历与 1–8 次的手动预算 `followContinuations` 分别使用。队列耗尽后仍以图的覆盖状态和 `gaps` 判断有无未解析的关系或缺失观测。
 
-显式提供 `filelist` 时，每个 MCP 调用在本批追踪和续查中复用隔离的 VIDE 工程。调用结束后释放工程。下一批 `wave_trace_resume` 会先复核原输入。合并时间节点和缺口中的 `point.signal`、`evidence.signal` 是来源段内编号。跨请求核对信号时使用合并结果中的完整 `signal` 路径。
+`wave_trace_resume` 传 `reportDirectory` 可将当前方向的累计结果写入新的 `wave-trace-*` 子目录。该选项使用 `output: "paged"`。成功后使用响应里的新 `continuationCursor`，保存失败时可在同一会话内用原游标重试。波形、源码或工程输入变化时重新查询。`reportFiles.index` 链接详细报告、全部已收集图数据以及 Mermaid 分页。
+
+显式提供 `filelist` 时，每个 MCP 调用在本批追踪和续查中复用隔离的 VIDE 工程。下一批 `wave_trace_resume` 会先复核原输入。空闲的完整索引可用于同一波形或关联同一 KDB 且编译输入相同的后续请求。合并时间节点和缺口中的 `point.signal`、`evidence.signal` 是来源段内编号。跨请求核对信号时使用合并结果中的完整 `signal` 路径。
 
 静态 Driver、Load 和时间图都支持按 `frontierIndices` 指定本批要续查的 1–8 个入口。先读取最新图快照的 `frontier`，用 `offset` 加上条目在页内的位置得到从 0 开始的编号。将编号和同一批返回的 `continuationCursor` 传给 `wave_trace_resume`。按给定顺序查询，其他入口仍留在队列中。每批返回新编号，继续时读取新快照。`frontierIndices` 与 `followContinuations`、`followAllContinuations: true` 互斥。
 
@@ -536,9 +600,15 @@ Driver、Load、离线与在线时间追踪及 `wave_trace_resume` 都支持 `ou
 
 同一生成器也支持单维 packed 变量的十进制固定选位和范围，包括升序总线。事件携带 `targetRange` 及该段的值。整总线回放按提交顺序重建值，位查询只将对应位的变化归因到实际写入。插桩可能改变 VCS 可见的同槽中间变化，执行追踪使用同次插桩仿真的波形与记录。 [VCS 固定位段复现步骤](test/fixtures/trace/README.md#vcs-fixed-packed-writes)
 
+使用修改版 VIDE，`wave_execution_map` 设置 `taggedNba: true`、`captureOperands: true` 可以从 VCS KDB 或 Verilator JSON 与源文件清单生成对应的探针映射。VCS 选 `generate-vcs-nba`，Xcelium 选 `generate-xcelium-nba`。Xcelium 实测使用 Verilator JSON 与 `filelist`。同一条语句涉及多个目标时，按信号分别取映射，放在同一个数组里生成探针。`concatenation.component` 按左值展开顺序从 0 编号，`width` 是完整拼接宽度，`rhsRange` 是 RHS 定宽后的位段。限制为模块内可核验的固定且互不重叠的目标，最多 64 项、合计 4096 位。支持只选部分目标。
+
+`wave_trace_signal` 的 `detail: "full"` 给出 `timing.summary.writes`。同一回调能核对到多个独立位段时，`packedChangesMatched` 的各项 `selected` 提交分别对应源码和输入位。槽内多次变化可通过 `changeOrder` 指定第几次。`cursorValue` 保留槽末值，`change.value` 是所选变化的值。同值写回整条总线需要逐位覆盖、稳定波形和完整提交证据。[嵌套拼接写入](test/fixtures/trace/README.md#nested-packed-concatenation-writes)
+
 VCS 的 `wave_execution_map` 可用 `signal: "mem[36]"` 选择 KDB 中的数组字。将各个目标字的映射一起传给 `generate-vcs-nba`，支持常量或简单变量作为字索引，以及整字和固定 packed 位段的 NBA。生成的 RTL 在求值时保存索引，提交记录使用实际观测的数组字名称。对动态字索引写入，RHS 支持无副作用的表达式。若要使用完整写入覆盖校验，覆盖清单应包含目标字在采集窗口内的所有写入过程。
 
 固定目标和数组字的 NBA 映射可传入 `captureGuards: true`，采集可解析的局部守卫操作数，例如写使能和写掩码。固定目标可同时启用 `captureOperands`，两种采样合计最多八个不同的局部信号。记录使用 NBA 求值时的值，图中的控制边据此选择匹配样本，详细报告显示采集值。分支入口与赋值之间若改变了守卫变量，这些采样反映赋值处的值。
+
+VCS 反复写入同一整信号或固定范围时，可给 `wave_execution_map` 传 `captureNbaSchedule: true`，将返回的完整映射放入数组交给 `generate-vcs-nba`。每个匹配的赋值位置额外产生独立标记，记录 `nba-tag-observed` 回调顺序和回调时的目标读数。`wave_trace_signal` 的 `timing.summary.writes.outcomes[].scheduleTag` 包含 `ordinal`、`readback`、`matchesRhs`。`detail: "full"` 默认附 `writeMermaid` 写入图。标记可能早于或晚于共享目标探针，提交证据仍由目标探针核对。生成器要求至少一组可插桩的重复固定目标。[VCS 同范围示例](test/fixtures/trace/README.md#vcs-site-tags-for-coalesced-writes)
 
 `captureGuardEntry: true` 同时启用求值采集，并在可映射的 `if` 或 `else` 分支入口保存守卫操作数。支持显式块和直接的单语句 NBA。原始条件按仿真器语义求值，采样在选中分支入口执行，包含条件求值产生的副作用。图和报告将入口采样连到同一次 NBA 求值，并给出原始条件的行列。宏生成的条件以及无法绑定到局部信号的操作数仍受源码映射限制。
 
@@ -561,6 +631,48 @@ VCS 探针为每个 packed 目标分配整信号标记、各固定范围标记�
 `wave_live_trace` 可随 `format: "mermaid"` 返回在线执行事件图 `executionMermaid`。详细报告列出事件序号、求值和替换关系，以及可用的提交时机。
 
 MCP 客户端取消 `stepClock` 时，仿真完成已发出的当前时间槽后暂停。随后可调用 `wave_live_status` 查看停点和保留的执行事件，再继续步进。
+
+### X 来源和持续争用
+
+`wave_trace_signal` 的时间图包含选中变化的原因。遇到 X 时，`timing.summary.x` 分别预览最多 16 条来源、驱动变化和缺口，`causeCount`、`driverChangeCount`、`gapCount` 给出对应总数。`detail: "full"` 返回详细说明和适用的 `xMermaid`、`xMermaidPages`。`recordedContention`、`recordedForce` 指向本次变化的已记录证据，`retainedX` 表示其他位较早进入 X。`temporalCandidate` 表示时间图给出的候选。请一并查看 `sourceMatch`、`executionReplayMatch` 和证据缺口。
+
+前台、静默 MCP 和 Tcl 使用相同的参数。下面以 `x_held_driver_tb` 为例。将 `LIVE_ID` 换成 `wave_live_start` 返回的 `liveSessionId`，`TIMING_CURSOR` 换成报告中的 `timing.graphSnapshot.graphCursor`。回放示例使用同次仿真的封存记录。
+
+```tcl
+waveTool wave_trace_signal {{"signal":"x_held_driver_tb.q","tick":"6","detail":"full","executionLog":"reference/measured.jsonl","reportDirectory":"."}}
+waveTool wave_trace_signal {{"signal":"x_held_driver_tb.q","tick":"6","liveSessionId":"LIVE_ID","detail":"full"}}
+waveTool wave_trace_graph_page {{"graphCursor":"TIMING_CURSOR","section":"xDriverChanges","limit":16}}
+waveTool wave_trace_x_causes {{"signal":"x_held_driver_tb.q","tick":"6","liveSessionId":"LIVE_ID","maxCauses":1}}
+waveTool wave_trace_x_causes {{"liveSessionId":"LIVE_ID","continuationCursor":"NEXT_CURSOR","maxCauses":1}}
+waveTool wave_trace_x_fanin {{"signal":"x_held_driver_tb.q","tick":"6","liveSessionId":"LIVE_ID","mode":"active","faninDepth":"direct"}}
+waveTool wave_trace_contention_range {{"signal":"x_held_driver_tb.q","from":"5","to":"7","executionLog":"reference/measured.jsonl"}}
+waveTool wave_trace_contention_range {{"signal":"x_held_driver_tb.q","from":"5","to":"6","liveSessionId":"LIVE_ID","maxOnsets":1}}
+waveTool wave_trace_contention_range {{"signal":"x_held_driver_tb.q","from":"5","to":"6","liveSessionId":"LIVE_ID","executionLog":"reference/measured.jsonl"}}
+waveTool wave_present_trace {{"signal":"x_held_driver_tb.q","tick":"5","contentionCallback":6,"executionLog":"reference/measured.jsonl","apply":true,"show":true}}
+waveTool wave_present_trace {{"signal":"x_held_driver_tb.q","tick":"5","contentionCallback":6,"liveSessionId":"LIVE_ID"}}
+waveTool wave_present_trace {{"signal":"x_long_delay_tb.forwarded","tick":"560","liveSessionId":"LIVE_ID","historyStart":"0","apply":true,"show":true}}
+```
+
+- `wave_trace_x_causes` 默认按进入 X 时的变化追踪。`changeOrder` 从 1 开始，在所选信号的同一 tick 内计数。`sampling: "endOfTick"` 取槽末值，单独指定 tick。`presentation: "declaration"` 将来源位归入声明，`members` 保存各位的事件。
+- 总线与单个位可能有不同的变化序号。按来源继续查询时依次选 `waveformSelection`、`waveformCoordinate` 或 `signal`，使用 `waveformChangeOrder ?? changeOrder`。例如总线第 5 次变化是 `q[2]` 的第 1 次变化，`rootChangeOrder` 为 5，`waveformChangeOrder` 为 1。
+- `maxCauses` 为 1–32，分别限制每页的 `causes` 和 `driverChanges`。只要还有 `continuationCursor` 就可继续，某一列可能已读完。在线续页需带相同的 `liveSessionId`，保持在原 MCP 宿主和波形会话内。重启仿真后用新会话重新查询。
+- `wave_trace_x_fanin` 的 `mode` 取 `active` 或 `all`，`faninDepth` 取 `direct` 或 `transitive`。直接扇入包含根和第一层输入。检查 `possible`、`unmapped` 和 `complete` 了解覆盖范围。
+- VCS 使用 `+wave_record_driver_changes` 采集 X 持续期间的驱动变化。`+wave_record_drivers` 仅采集变化点的驱动信息。`wave_trace_contention_range` 的 `from` 和 `to` 均含端点，`carriedIntoRangeAt` 标明从窗口之前延续的冲突。原样传回 `nextOnset` 到 `resumeFrom`，保留其中的 `driverSample` 或 `changeOrder`，并沿用波形、信号、区间和证据来源。`driverHistoryGap` 说明监测缺口。
+- 带 `liveSessionId` 时，在槽末暂停或仿真结束后查询保留区间。使用当前会话的 VPI 采样和回调。加上 `executionLog` 可以核对同一仿真条件下的封存记录。工作目录、运行参数或会话不匹配时会报告原因。离线 FSDB 可能在第一个在线回调之前记录瞬态 X，因此两端的 tick 0 可能不同。
+- VCS 的两个槽末快照之间也可以指定 `tick`。如果监测覆盖完整、回调连续且从上个快照到目标时刻没有事件，`wave_trace_signal` 的 `timing.summary.heldSample`、`wave_live_trace` 的 `context.heldSample` 和 `wave_trace_x_causes` 的 `heldSample` 给出 `fromTick` 与 `nextSnapshotTick`。`cursorValue` 是查询时刻的保持值，`change.tick` 仍指向实际变化。超出保留范围或证据不足时查询会报告缺少快照。
+- 信号可选整条总线、单个位或区间，如 `x_held_vector_driver_tb.q[3:4]`。按 HDL 声明方向指定。`q[4:4]` 取总线的第 4 位并保留整条声明的事件顺序。`incidents` 列出争用，`indeterminateSwitches` 列出开关控制不定，`unresolved` 列出缺少证据的时刻和位。
+- `causes` 描述进入 X 的原因，`recordedOverride` 记录查询时已观测到的覆盖操作。`release` 后仍为 X 时，`driverChanges` 用 `callbackOrdinal` 标识恢复监视的采样，`releaseEntry` 定位释放语句，`precedingForce` 标识相应位上已确认的前一次强制赋值。释放前后驱动完全相同也保留该采样。两次监视之间缺少可比驱动或驱动值相同时，`driverDelta` 为空。
+- 在 `x_release_conflict_tb.q[3]` 上查 `[5,7]`，首次释放能回查 tick 3 的 `force` 和 tick 4 的 `d1[3]`。`driverInputs[].tick` 可早于释放回调，保留输入实际变化的时刻。强制期间同一相关位多次变化时，报告保留驱动采样，省略无法唯一关联的输入写入。 [样本](test/fixtures/trace/x_release_conflict_tb.sv)
+- 对同一位，`driverDelta.fromTick` 和 `fromCallbackOrdinal` 指向上一次驱动状态。`changes[].index` 从 0 开始，索引**本行** `continuousDrivers`，`before` 是此前的值和强度。仅当两次采样能按源码、端口和原语身份一一配对时返回差异。`maxOnsets` 同时限制新进入 X 的次数与持续期间的驱动变化时槽数。分页和截取区间时，第一行的前一状态可以在本页之外。
+- `driverInputs[].driverIndex` 同样索引本行驱动。`signal`、`before`、`value` 和 `tick` 给出与该驱动变化吻合的输入位。对连续赋值和具名逻辑门，按位检查相关操作数，只在观测完整、相关位唯一变化、表达式前后值相符时关联。`matchingWrite` 给出能按固定延时和赋值结果唯一定位的 `initial` 源码行。`evidence` 为 `consistentWithObservations`，确认语句是否执行仍要查求值或提交记录。区间查询额外读取输入历史失败时，`driverInputGap` 说明原因，已确认的总线争用仍可读取。
+- 固定延时的驱动可附带 `driverInputs[].delayKind`（`rise`、`fall` 或 `turnOff`）和十进制字符串 `delayFs`。输入时刻加上对应延时须等于驱动采样时刻。向量整段赋值要求三种延时相同。若输入在延时内反复跳变、延时无法精确换算为波形 tick、发生强制覆盖或驱动贡献为 X，保留采样并省略这条延时关联。 [延时回归](test/fixtures/trace/README.md#trace-x-delayed-continuous-drivers)
+- `switchRoutes` 给出 VPI 采集的开关连接和控制状态。修改版 VIDE 在静态图中给出 `primitive`、从 0 开始的端子编号 `output`、`bidirectional` 和可解析的 `[导通, 关断]` 延时 `switchDelayFs`。直接相连的命名 `tranif` 或 `rtranif` 若能匹配控制脚、器件位置及观测时差，`switchInputs` 会列出控制变化、`delayKind`、`delayFs` 和可定位的 `matchingWrite`。时间值以十进制飞秒字符串传输。`consistentWithObservations` 表示匹配观测的候选。开关是否导通和实际驱动强度以仿真器证据为准。
+- 将带有 `continuousDrivers` 的来源或交接行的 `signal`、`tick` 和 `callbackOrdinal` 分别传给 `wave_present_trace` 的 `signal`、`tick` 和 `contentionCallback`。例如上面在 tick 6 查到回调 #6，其发生时刻是 tick 5，原理图使用 `tick: "5"`。总线要使用结果中的具体位。同 tick 有多次变化的入口，优先传该位的 `waveformChangeOrder` 给 `changeOrder`，缺省时用该行的 `changeOrder`。驱动交接行可以只指定回调号和位、时刻。
+- 沿用查询时的 `executionLog` 或 `liveSessionId`。在线回放同时提供两者。`contention` 返回已核对的原始记录，`schematic` 包含原理图、来源位置和标题。前台和后台都能使用 `apply:true` 添加总线位与关联输入、定位游标并设置标记。在前台用 `show:true` 打开图。查询不到回调时，错误信息列出已发现的证据缺口。
+- 例如 `x_held_data_tb.q` 从 tick 3 开始为 X。查询 `[6,9]` 时，`incidents` 记录跨界争用，`driverChanges` 记录 tick 6 的 `data` 从 1 到 0 和 tick 8 的 `enabled` 从 1 到 0。后者把驱动切到高阻，tick 9 的 `data` 翻转被屏蔽。可运行 [VCS 回归](test/fixtures/trace/README.md#live-x-sources-and-driver-history) 核对。
+- `wave_trace_graph_page` 可在同一时间图读取 `xCauses`、`xDriverChanges`、`xGaps`。导出后从 `timing.json` 的 `sections` 读取相同的数组。预览截断时 `reportFiles.x` 指向 `x.md`，`summary.json` 中的 `xReport` 与 `diagrams.x` 列出详细报告及图页。跨页的 `held X` 边连接相邻两次采样。
+
+[VS Code 操作](RTL_TRACE_QUICKSTART.md#找出信号为什么变成-x) · [VCS 样例](test/fixtures/trace/README.md#live-x-sources-and-driver-history)
 
 ## 波形解码和信号注释
 
@@ -643,8 +755,13 @@ Verilator 视图还按语句显示模块内部的 `assign` 和 `always_*`。KDB 
 | 功能 | 命令 |
 | --- | --- |
 | 波形和工程 | `wave_open`、`wave_close`、`wave_list`、`wave_search`、`wave_view`、`wave_save_project`、`wave_clip`、`wave_export` |
+| 数字波形分析 | `wave_signal_values`、`wave_sample_at_clock`、`wave_activity`、`wave_find_windows`、`wave_fold_transactions` |
+| 查询设置和格式转换 | `wave_query_defaults_get`、`wave_query_defaults_set`、`wave_query_defaults_clear`、`wave_convert_to_fst` |
+| 多次仿真比较 | `wave_diff`、`wave_diff_clusters`、`wave_diff_trace`，工程和 Verdi 规则比较使用 `wave_compare`、`wave_trace_divergence` |
+| 独立 RTL 工程 | `wave_static_open`、`wave_static_instances`、`wave_static_files`、`wave_static_signals`、`wave_static_trace`、`wave_static_close` |
+| 驱动与追踪图 | `wave_trace_active_drivers`、`wave_driver_contributors`、`wave_present_trace` |
 | 源码和原理图 | `wave_design_attach`、`wave_source`、`wave_schematic`、`wave_module_schematic` |
-| RTL 追踪和记录 | `wave_trace_drivers`、`wave_trace_loads`、`wave_trace_context`、`wave_trace_resume`、`wave_trace_graph_page`、`wave_trace_graph_path`、`wave_execution_map`、`wave_execution_trace` |
+| RTL 追踪和记录 | `wave_trace_signal`、`wave_trace_drivers`、`wave_trace_loads`、`wave_trace_context`、`wave_trace_resume`、`wave_trace_graph_page`、`wave_trace_graph_path`、`wave_execution_map`、`wave_execution_trace` |
 | 模拟和数学 | `wave_math` 的 `measure`、`hysteresis`、`expression`、`derivative`、`integral`、`filter`、`adc`、`dac`、`fft`、`external` |
 | 仿真和 RTL 调试 | `wave_live_start`、`wave_live_debug`、`wave_debug_request`、`wave_live_control`、`wave_live_status`、`wave_live_history`、`wave_live_trace`、`wave_live_stop` |
 | 协议解码 | `wave_decoder_list`、`wave_decoder_query`、`wave_decoder_attach`、`wave_decoder_detach`、`wave_decoder_status`、`wave_decoder_reload` |
@@ -657,6 +774,223 @@ waveTool wave_math {{"operation":"adc","signals":["tb.voltage","tb.sample_clk"],
 waveTool wave_source {{"signal":"tb.dut.data"}}
 waveTool wave_live_history {{"start":"0","end":"100000","limit":512}}
 ```
+
+### 腾讯 wave-mcp 接口
+
+Tencent/wave-mcp 1.1.1 的 37 个公开工具名都能直接用于 `tools/call` 和 Tcl `waveTool`。下列例子在腾讯仓库根目录运行。MCP 调用使用相同工具名和 JSON 对象。`session_id` 和 `view_id` 由各自的服务分配，前台与后台分别持有自己的资源。[完整对照和验收命令](CHECK_TODO.md#腾讯工具对照)
+
+#### 连接腾讯兼容接口
+
+在 Workbench 安装目录运行以下命令，分别连接已打开的 VS Code 工作区、启动独立后台，或提供 Streamable HTTP。前台需启用 `waveWorkbench.mcpEnabled`。`--session` 可以在启动时打开一个清单或会话目录，路径相对于工作区。
+
+```bash
+node dist/mcp.js /path/to/workspace --wave-mcp-only
+node dist/mcp-headless.js /path/to/workspace --transport stdio --session build/counter-full
+node dist/mcp-headless.js /path/to/workspace --transport http --host 127.0.0.1 --port 8000
+```
+
+两个入口默认通过 stdio 同时提供 `wave_*` 与腾讯工具。`--wave-mcp-only` 或显式 `--transport stdio|http` 将工具列表限制为腾讯的 37 项。需要 `wave_tcl`、`wave_export` 或物理时间对齐的 `wave_diff` 时，用默认入口。
+
+HTTP 地址为 `http://127.0.0.1:8000/mcp`。初始化返回 `Mcp-Session-Id`，客户端在后续 POST 和结束连接的 DELETE 中带回该请求头。每个 POST 返回单条 JSON 或通知确认。不同连接可使用相同请求 ID，取消作用于发出通知的连接。一个服务实例内的客户端共享同一系统用户的波形、文件访问权限和会话池，结束连接后可通过 `session_info` 找回分析会话。
+
+本机回环地址可选 `WAVE_MCP_TOKEN`，其他监听地址必须设置该变量，至少 16 个字符且无空白。客户端以 `Authorization: Bearer <token>` 传入。需要记录调用时，设置 `WAVE_MCP_AUDIT_LOG` 为当前用户私有的 JSONL 文件路径，Linux 上使用 `0600`。每行包含时间、请求 ID、工具、状态、耗时和可用的数据集指纹。
+
+#### 查询已有会话
+
+```tcl
+waveTool open_session {{"session_path":"examples/sample/session"}}
+waveTool session_info
+waveTool find_instances {{"under":"","max_depth":4}}
+waveTool list_signals {{"path":"top_tb.u_counter"}}
+waveTool query_defaults_set {{"paths":"top_tb.u_counter.count","start":"10ns","end":"45ns"}}
+waveTool signal_values {{"time":"25ns"}}
+waveTool sample_at_clock {{"clock":"top_tb.clk","limit":3}}
+waveTool signal_activity
+waveTool find_time_windows {{"predicate":{"k":"sig","name":"top_tb.clk"}}}
+waveTool fold_transactions {{"start_cond":{"k":"sig","name":"top_tb.rst_n"},"end_cond":{"k":"sig","name":"top_tb.u_counter.count[1]"},"fields":["top_tb.u_counter.count"]}}
+waveTool active_drivers {{"time":"25ns"}}
+waveTool trace_value {{"time":"25ns","max_depth":3}}
+waveTool signal_downstream {{"path":"top_tb.rst_n","time":"5ns","max_depth":2}}
+waveTool query_defaults_clear
+waveTool close_session
+```
+
+- **会话**。`open_session` 接受目录或清单文件。清单内的 `fst_path`、`maps_path` 和源文件可使用相对清单的路径。多个会话并存时通过 `session_info` 的 `list_sessions:true` 取回 ID，查询时传 `session_id`。对同一输入重新调用打开工具并传回原 ID 可以恢复会话。通过 `driver_contributors` 传入同一会话中 `active_drivers` 返回的 `driver_unique_id`，可查看每处赋值的数据和控制输入。
+- **时间**。腾讯接口中无单位的时间按秒解析，Workbench 的 `wave_*` 数字查询把无单位整数解释为 tick。建议写明 `ns`、`ps` 或 `fs`。`time_units` 是准确的录波坐标，超过 JavaScript 安全整数的值使用十进制字符串。`time` 是显示标签。时钟采样从起点的稳定值开始，统计 `(start,end]` 内的边沿，取同 tick 的最终数据。含 X/Z 的事务 ID 按完整四态串配对。
+- **不同时间精度的录波**。`diff_waveforms` 沿用腾讯的原始 tick 比较规则，按第一份录波的时间单位解释边界和结果，精度不同时附带 `time_basis` 与 `timing_note`。`wave_diff` 先换算物理时间。双波形浏览器的缩放、平移和游标也按物理时间同步。
+- **复现查询**。`query_defaults_get` 返回 `query_defaults.revision`，按需把它作为 `defaults_revision` 传回。版本过期返回 `defaults_conflict`。查询结果的 `_query` 保存有效参数与继承来源，`_fp` 保存数据集与查询指纹。多个会话可以共享底层录波，各有独立的默认值和驱动查询记录。
+- **结果边界**。`sampled` 和 `total_available` 描述均匀抽样。`truncated`、`scan_limit`、`requested_end` 或比较结果的 `coverage:"truncated"` 提示读取或返回预算已经用尽。缩小信号集合和时间范围可以继续核对。窗口、事务与状态机的数字 FST 快速路径每列最多扫描 100 万条写入，一次最多 64 MiB 列数据。达到上限后按全部信号都已读完的时间前缀返回。
+- **资源**。每个服务默认允许 16 个会话、同一调用方 2 个并行任务、32 个等待任务，队列超时 30 秒。空闲 1800 秒自动回收，会保留运行中查询的引用。可用 `WAVE_MCP_PER_OWNER_SESSIONS`、`WAVE_MCP_WORKERS`、`WAVE_MCP_PER_OWNER_RUNNING`、`WAVE_MCP_QUEUE_CAPACITY`、`WAVE_MCP_QUEUE_TIMEOUT`、`WAVE_MCP_SESSION_TTL` 调整。`session_info` 的 `list_sessions:true` 可查看当前计数。
+
+#### 新建带 RTL 的会话
+
+```tcl
+waveTool open_static_session {{"top":"top_tb","filelist":["examples/sample/counter.sv","examples/sample/top_tb.sv"],"out_dir":"build/counter-static"}}
+waveTool signal_drivers {{"path":"top_tb.u_counter.count"}}
+waveTool close_session
+waveTool prepare_session {{"wave_path":"examples/sample/dump.fst","top":"top_tb","filelist":["examples/sample/counter.sv","examples/sample/top_tb.sv"],"out_dir":"build/counter-full"}}
+waveTool session_info
+waveTool close_session
+waveTool open_session {{"session_path":"build/counter-full/session.json"}}
+waveTool close_session
+```
+
+可以用 `filelist_path` 传仿真 `.f` 文件，`incdirs` 和 `defines` 分别传包含目录和宏列表。`out_dir` 省略时使用 `WAVE_MCP_SESSION_ROOT` 或 `~/.wave-workbench/sessions`。使用腾讯网表生成器并指定 `out_dir` 时，成功加载后写出 `session.json` 和独立的 `netlist/maps.json`。手工编辑过网表时，可直接用 `open_session` 打开，重新生成请指定新目录。跨机器复现时须同时提供清单引用的波形、源文件和网表。`netlist_health` 与 `warnings` 列出缺失的源文件、展开诊断及部分可用的连接信息。
+
+已有腾讯 `session.json` 和 `maps.json` 可以直接打开。要从 RTL 生成同版本的网表，可在波形所在机器上为本地检出的 Tencent/wave-mcp `c1fdbf0` 建立专用 Python 环境。以下为 Linux 示例。
+
+```bash
+uv venv --python 3.12 ~/.wave-workbench/wave-mcp
+uv pip install --python ~/.wave-workbench/wave-mcp/bin/python /path/to/wave-mcp
+```
+
+前台优先读 VS Code 机器设置 `waveWorkbench.waveMcpPython`。前后台都支持环境变量 `WAVE_WORKBENCH_WAVE_MCP_PYTHON`，默认查找 `~/.wave-workbench/wave-mcp` 下的解释器。`steps[].provider` 为 `wave-mcp-pyslang` 表示调用了腾讯网表生成器。没有专用环境或显式配置为 `native` 时使用 Verilator 和修改版 VIDE，`steps[].provider` 为 `verilator-vide`。两种展开器对复杂守卫、源码行和追踪树的表示有差异。Workbench 的 `wave_static_*`、`wave_trace_*` 和执行记录工作流使用修改版 VIDE。[原生 RTL 工作流](#从首处分歧追踪到-rtl)
+
+#### 转换和查看
+
+```tcl
+waveTool convert_vcd_to_fst {{"vcd_path":"build/dump.vcd","pack":"fastlz"}}
+waveTool convert_fsdb_to_fst {{"fsdb_path":"build/dump.fsdb","info_only":true}}
+waveTool convert_fsdb_to_fst {{"fsdb_path":"build/dump.fsdb","signals_file":"build/selected-signals.txt","out_path":"build/selection.fst"}}
+```
+
+VCD 转换使用 `VCD2FST_BIN` 或 PATH 中的 `vcd2fst`，优先并行写入。工具报告缺少并行能力时自动串行重试，`parallel` 记录实际使用的模式。FSDB 优先使用 `FSDB2FST_BIN` 或 PATH 中的 `fsdb2fst`。Linux 上还可以通过上述 Python 环境解析腾讯转换器缓存，使用本机 `g++` 与 `VERDI_HOME` 下的 FsdbReader 首次编译。`WAVE_MCP_FSDB2FST_AUTOBUILD=0` 可关闭首次编译。保留直接转换输出的 `.fst` 和 `.fst.hier` 两个文件。缺少直接转换器时使用 Verdi `fsdb2vcd` 和 `vcd2fst`，该路径只传递 VCD 可表示的数据，`info_only` 返回本地读者的信号计数。
+
+`signals_file` 每行写一条完整信号路径，`scopes` 使用路径子串。全量转换优先复用可验证的相邻 FST，`cached` 表示是否命中缓存。已有同名文件且源文件或压缩选项发生变化时，Workbench 保留原件，将新结果放入独立缓存。筛选转换也使用独立缓存。`WAVE_MCP_CACHE_ROOT` 可指定缓存根目录，显式 `out_path` 应指向新文件。
+
+下面的 `VIEW_ID` 使用 `open_wave_view` 的返回值。
+
+```tcl
+waveTool diff_waveforms {{"fst_paths":["examples/viewer_demos/waves/crc_pass.fst","examples/viewer_demos/waves/crc_fail.fst"]}}
+waveTool open_wave_view {{"fst_paths":["examples/viewer_demos/waves/crc_pass.fst","examples/viewer_demos/waves/crc_fail.fst"],"labels":["pass","fail"],"signals":[{"path":"crc_diff_tb.dut.crc"}],"cursor":{"time":35,"unit":"ns"},"viewport":{"from":20,"to":80,"unit":"ns"}}}
+waveTool update_wave_view {{"view_id":"VIEW_ID","markers":[{"time":35,"unit":"ns","label":"CRC"}],"annotation":{"markdown":"35 ns 首次分歧"}}}
+waveTool get_view_state {{"view_id":"VIEW_ID"}}
+waveTool list_wave_views
+waveTool close_wave_view {{"view_id":"VIEW_ID"}}
+```
+
+视图使用 Workbench 的波形绘制与浏览器页面。前台在 VS Code 中打开编辑器，后台持有独立波形。`url` 含本地访问凭据，SSH 环境可按返回的 `ssh_hint` 转发端口。`get_view_state` 可同时读取请求的配置、各面板实际状态和注释。视图生命周期由 `close_wave_view` 管理，分析会话由 `close_session` 管理。
+
+### 逐拍采样、活动统计和事务
+
+前台和后台 MCP 直接使用工具名及下面的 JSON 参数。Tcl 可在仓库根目录运行以下示例。
+
+```tcl
+waveTool wave_open {{"path":"examples/demo.vcd"}}
+waveTool wave_sample_at_clock {{"clock":"tb.dut.clk","signals":["tb.dut.valid","tb.dut.data[3:0]"],"start":"25","end":"35"}}
+waveTool wave_activity {{"signals":["tb.dut.clk","tb.dut.data"]}}
+waveTool wave_find_windows {{"conditions":[{"signal":"tb.dut.valid","value":"1"},{"signal":"tb.dut.data","operator":"greater","value":"101010"}],"minDuration":"5"}}
+waveTool wave_fold_transactions {{"begin":[{"signal":"tb.dut.valid","value":"1"}],"finish":[{"signal":"tb.dut.valid","value":"0"}],"fields":["tb.dut.data"]}}
+```
+
+这些查询使用已打开的波形。`waveform` 可指定绝对路径。`start` 和 `end` 接受十进制 tick 字符串或带单位的物理时间。物理时间精确到整数飞秒，按最近 tick 取整，半个 tick 取偶数。默认覆盖整段记录。同一 tick 取最终稳定值。`limit` 默认 500 行，最多 5000 行。每次最多读取 64 个不同的数字信号，可指定总线位或切片。
+
+```tcl
+waveTool wave_query_defaults_set {{"signals":["tb.dut.valid","tb.dut.data"],"start":"20ns","end":"40ns"}}
+waveTool wave_query_defaults_get
+waveTool wave_signal_values {{"time":"25ns"}}
+waveTool wave_sample_at_clock {{"clock":"tb.dut.clk","sampling":"uniform","limit":2}}
+waveTool wave_activity {{"boundary":"closed","start":"min","end":"max"}}
+waveTool wave_query_defaults_clear
+```
+
+默认值跟随当前录波会话。设置时只更新指定字段，`signals:[]` 清空信号，`start:"min"`、`end:"max"` 清除对应边界。传入 `defaultsRevision` 可拒绝旧版本的读写。显式参数优先，`defaultsUsed` 列出继承的字段。上述三种查询均可继承信号和范围，条件窗口与事务仅继承范围。
+
+- `wave_signal_values` 的 `time` 返回该点的保持值，优先于窗口。区间查询返回闭区间中的变化，默认每路 1000 行，超限时均匀抽样。`sampled` 标记抽样，`total` 是实际读取范围内的变化数。缺失信号单独返回错误。
+
+- `wave_sample_at_clock` 在 `[start,end]` 内采样。`edge` 可选 `rising`、`falling` 或 `both`。只认明确的 0→1 和 1→0，起点有前值时可识别起点边沿。示例在 tick 25 和 35 读到 `1010` 和 `0000`。超限时默认保留开头，`sampling:"uniform"` 按腾讯的等距序号抽样。
+- `wave_activity` 默认按 `[start,end)` 统计变化、持续时间和最长稳定区间。`boundary:"closed"` 按腾讯的规则，以起点值初始化并计入终点变化。总线同时含 X 和 Z 时，`xTicks` 与 `zTicks` 均累加。`missingTicks` 单独统计缺样，`constant: null` 表示缺样使稳定性无法判定。
+- `wave_find_windows` 返回半开区间。`mode` 默认 `all`，也支持 `any`。`minDuration` 是最短 tick 数。`openEnded` 表示到查询末端仍满足条件。无法判定的时间计入 `undecidableTicks`。示例命中 `[30,40)`。
+- `wave_fold_transactions` 默认在 `begin` 和 `finish` 各自从假变真时触发。传 `clock` 后按所选边沿上的条件电平触发，可识别背靠背握手。默认 FIFO 配对，可指定 `id`，或同时指定 `requestId` 和 `responseId`。同拍先结束已有请求，再登记新请求。ID 含 X/Z 时保留原值并标记 `unknownId`。仅在查询范围内配对，缺一端时返回 `incomplete` 或 `unmatchedEnd`。示例从 tick 20 持续到 40。
+
+窗口与事务共用条件语法。事务每一端的条件全部成立才触发。`matches`（默认）和 `notMatches` 使用等宽 `01xz?` 模式，`?` 可匹配任意已记录位。数值比较可用 `equal`、`notEqual`、`less`、`lessOrEqual`、`greater`、`greaterOrEqual`，右侧传无符号二进制字符串 `value` 或信号路径 `otherSignal`。含 X/Z 的数值比较结果未知。
+
+嵌套条件使用 wave-mcp 表达式树。`predicate` 代替 `conditions` 与 `mode`，事务两端可分别用 `beginPredicate` 和 `finishPredicate` 代替普通条件。支持 `sig`、`const`、`un`、`bin`、`bitselect` 和 `cond`，上限 128 个节点、24 层。`minDuration` 支持物理时间。无时钟的事务在起点初始化，只识别后续假到真的变化。
+
+```tcl
+waveTool wave_find_windows {{"predicate":{"k":"bin","op":"LogicalAnd","l":{"k":"sig","name":"tb.dut.valid"},"r":{"k":"bin","op":"GreaterThan","l":{"k":"sig","name":"tb.dut.data"},"r":{"k":"const","lit":"8'd42"}}},"minDuration":"4ns"}}
+```
+
+### 生成 FST
+
+```tcl
+waveTool wave_convert_to_fst {{"path":"examples/demo.vcd","output":"demo.fst","pack":"fastlz"}}
+waveTool wave_convert_to_fst {{"path":"run.fsdb","scopes":["/tb/dut"],"output":"dut.fst"}}
+```
+
+外部工具 `vcd2fst` 需在 PATH 中，`pack` 可选 `fastlz`、`lz4`、`zlib`。FSDB 先由 Verdi `fsdb2vcd` 导出临时 VCD，可通过 `waveWorkbench.verdiHome` 或 `VERDI_HOME` 指定安装目录。转换仅保留 VCD 可表达的记录，需为中间文件留足磁盘。`timeout` 单位为秒，默认 300。输出目录须已存在并支持硬链接。工具使用独立读者验证文件，再发布到新路径，目标存在时返回错误。
+
+`missingInitial` 列出起点缺样的信号。`truncated` 表示明细或输入受到限制。逐拍和事务明细还按约 1 MiB 的预算计算 `rowLimit`。输入按信号均分 262144 个事件和 32 MiB 数字值预算，达到上限时仅分析所有信号都已读取的前缀，返回 `inputTruncated: true`、原来的 `requestedEnd` 和实际 `end`。`complete` 描述数据与结果覆盖，事务是否配对见各自的 `status`。
+
+### 直接比较多次仿真
+
+时间范围也可使用物理时间。`start:"40ns"` 比较 40 ns 时保持的值，`after:"40ns"` 按腾讯样例的录波变化语义从 40 ns 起读取新事件，二者互斥。例如 `crc_pass.fst` 和 `crc_fail.fst` 在 35 ns 已出现分歧，前一种查询首次报告 40 ns，后一种报告 45 ns。`changesOnly:true` 表示仅比较区间内出现的样本。
+
+`wave_diff` 和 `wave_diff_clusters` 直接接收 2–8 份波形或单次运行的 `.waveproj`，用独立 Reader 打开。相对路径从工作区解析。以下示例使用本地仿真文件名。
+
+```tcl
+waveTool wave_diff {{"paths":["pass.fst","fail.fst"],"scope":"tb.dut","start":"15000"}}
+waveTool wave_diff_clusters {{"paths":["ref.fsdb","run1.fsdb","run2.fsdb"],"signals":["tb.dut.valid","tb.dut.data"],"clock":"tb.clk"}}
+```
+
+`signals` 指定路径，省略时按同名同宽匹配，可用 `scope` 限定层次。`start`、`end` 使用首份波形的 tick，默认取各波形共同时间段。各运行按物理时间对齐，结果 `timeFs` 是飞秒字符串。传入 `clock` 时以首份波形的上升沿采样。`firstDifference` 给出最早观测到的分歧，`differences` 按各信号首次分歧排序，`groups` 列出相同值对应的运行下标（从 0 开始）。`clusters` 汇总分组方式相同的信号。
+
+自动匹配每份默认查 1024 项（`maxSignals` 最多 8192），每信号默认读 4096 个事件（`eventLimit` 最多 20000，宽总线还受批次字节预算限制）。`complete: false` 时先查 `issues`，确认缺样、信号匹配及扫描上限。列表默认最多 100 行，`limit` 最多 1000，`omittedDifferences`、`omittedIssues`、`omittedClusters` 记录省略数。
+
+### 从首处分歧追踪到 RTL
+
+`wave_diff_trace` 接收 `wave_diff` 的比较参数。找到首处分歧后，打开第 0 份波形以及在该点与它取值不同的第一份波形。`projects` 按输入顺序提供各自的设计库、编译配置和执行记录，可用 `{}` 选择自动发现。前台会打开对应编辑器，后台建立独立波形会话。下面的例子假定两侧分别编译，已有对应的 Verilator 展开树和 filelist。
+
+```tcl
+waveTool wave_diff_trace {{"paths":["pass.fst","fail.fst"],"signals":["crc_diff_tb.dut.crc"],"projects":[{"design":"pass/Vcrc_diff_tb.tree.json","filelist":"pass/sources.f"},{"design":"fail/Vcrc_diff_tb.tree.json","filelist":"fail/sources.f"}],"apply":true,"show":true}}
+```
+
+`comparison` 保留分歧、分组及缺样信息。`traces` 逐侧给出运行下标、波形路径、稳定值、当地 tick 和 `view` 或 `error`。分歧时间落在两次采样之间时，使用该波形上一个 tick 的保持值，`offsetFs` 给出剩余飞秒。`comparison.complete` 只反映比较覆盖，外层 `complete` 还考虑追踪和显示是否完整。
+
+全芯片仿真可给每个 `projects[i]` 单独设置 `maxDepth`、`maxSignals` 和 `maxAssignments`，例如 `{"design":"build/simv.daidir","maxDepth":3,"maxSignals":256,"maxAssignments":512}`。顶层 `maxSignals` 控制波形比较的自动匹配数量。`maxNodes` 控制每张原理图显示的节点数，`maxViewSignals` 控制追加的波形行数。
+
+在 Verdi 后端使用 VCS-MX 的 FSDB 和 KDB 时，VHDL 信号的 `view.vhdl` 保留静态源码和游标证据。`view.schematic.kind` 为 `static`，图中的虚线表示 Behavior Trace 分组。观察到的值可能来自更早的变化，比较时请同时查看 `activeTrace.cursorTick` 和 `activeTrace.waveformTick`。 [混合语言复现](test/fixtures/trace/README.md#vcs-mx-with-a-systemverilog-testbench-and-vhdl-dut)
+
+单独查看已打开的波形时，使用以下两个接口。波形需要关联对应的 KDB、Verilator JSON 或可解析的设计索引，RTL 分析需要修改版 VIDE。
+
+```tcl
+waveTool wave_trace_active_drivers {{"signal":"crc_diff_tb.dut.crc","tick":"35000","filelist":"fail/sources.f"}}
+waveTool wave_present_trace {{"signal":"crc_diff_tb.dut.crc","tick":"35000","filelist":"fail/sources.f","apply":true,"show":true,"maxNodes":64,"maxViewSignals":16}}
+```
+
+- `wave_trace_active_drivers` 按直接赋值返回源码位置、数据、控制、索引和触发依赖。`requestedTick` 是观察位置，`tick` 是实际追踪的变化时刻。`changeOrder` 从 1 开始选择同一 tick 的变化。`historyStart` 默认 `auto`。`maxDrivers` 默认 256，最大 4096。
+- `cursorValue` 和 `atCursor.guardState` 来自游标时刻的稳定值。`wave_driver_contributors` 复用同一查询的信号、时间和工程参数，加上 `assignment` 编号查询对应依赖。修改版 VIDE 给出无延迟连续赋值元数据时，`atCursor.continuousDrive` 还可显示该赋值的四态驱动值。`unknown` 保留未求出的条件。
+- 若目标位号与波形采样对齐，`atCursor.driveComparison` 给出无延时连续赋值或逻辑门的 `driven`、实测 `observed`、可比较的 `range` 以及 `matches` 或 `differs`。单信号报告中对应 `timing.summary.drivers[].cursorDrive`。`differs` 标出取值差异，多驱动解析、外部覆盖或源绑定都可能影响结果。核实具体写入时结合执行记录。
+- `active` 的 `evidence` 区分与波形观测一致的 `consistentWithObservations` 和执行记录支持的 `recordedCommit`。传入匹配的 `executionLog` 后，`cursorExecution` 还可给出游标处最近一次提交，包括写回相同值的情况。`held` 表示沿用先前提交。
+- `suppressed` 表示当前证据可以排除该驱动对这次变化的贡献。`evidence: "targetUnchanged"` 表示相邻两次采样中，这个驱动覆盖的固定位段取值相同。即使同一 tick 多次变化，也按各自相邻的值核对。该驱动仍列在静态图中。查看 `possible`、`unknown`、`coverage` 和 `diagnostics` 判断哪些路径仍需核实。
+- 对 `initial` 顺序执行前缀中的固定延时，修改版 VIDE 提供 `initialOffsetFs`，用十进制字符串表示从仿真起点累加的飞秒数。能精确换算为波形 tick 时，查看 `initialSchedule.tick` 及 `initialSchedule.match`。匹配依据是信号实际变化的 tick，保持期间移动 A 游标仍能追到同一写入。时间和赋值结果吻合属于 `consistentWithObservations`。等待、变量延迟或无法确认的调用之后，靠观测和执行记录核实。
+- `wave_present_trace` 与 `wave_diff_trace` 默认返回图数据。`apply:true` 追加可用信号，定位 A 游标并创建独立标记，保留 B 游标。`show:true` 在前台打开原理图。图默认保留靠近根的 128 个节点，最多 512 个。每次默认添加 24 路，最多 64 路。`schematic.kind` 为 `temporal`、`static`、`contention` 或 `signal`。指定争用回调时返回 `contention` 图。缺少 RTL 时，`signal` 提供波形定位，原因见 `diagnostics`。 [争用原理图参数](#x-来源和持续争用)
+
+### 无波形静态 RTL 会话
+
+在同一个 MCP 服务进程中，先调用 `wave_static_open`，用返回的 `sessionId` 查一个或多个源码位置，最后关闭。Tcl 也可用 `waveTool` 调用。示例中的 `SESSION_ID` 替换为实际返回值。
+
+```tcl
+waveTool wave_static_open {{"filelist":"rtl/sources.f"}}
+waveTool wave_static_trace {{"sessionId":"SESSION_ID","file":"uart_top.sv","line":37,"signal":"tx_serial","direction":"drivers"}}
+waveTool wave_static_trace {{"sessionId":"SESSION_ID","file":"uart_top.sv","line":37,"signal":"tx_serial","direction":"loads"}}
+waveTool wave_static_close {{"sessionId":"SESSION_ID"}}
+```
+
+Verilator 展开树可以独立提供层次查询。查询结果以 `offset`、`limit`、`nextOffset` 分页。只给 `designJson` 时，首次追踪从可见的定义文件推断编译配置，覆盖标记为部分。附带 `filelist` 或 `videManifest` 可使用原工程编译选项。
+
+```tcl
+waveTool wave_static_open {{"designJson":"obj_dir/Vuart_top.tree.json","filelist":"rtl/sources.f"}}
+waveTool wave_static_instances {{"sessionId":"SESSION_ID","under":"uart_top","depth":2}}
+waveTool wave_static_files {{"sessionId":"SESSION_ID"}}
+waveTool wave_static_signals {{"sessionId":"SESSION_ID","instance":"uart_top.u_tx"}}
+waveTool wave_static_trace {{"sessionId":"SESSION_ID","path":"uart_top.u_tx.tx_serial","direction":"drivers"}}
+waveTool wave_static_close {{"sessionId":"SESSION_ID"}}
+```
+
+打开时选择 `filelist` 或 `videManifest`。相对路径从工作区解析，filelist 内路径默认相对其所在目录，也可指定 `simulationDirectory`。追踪时 `file` 相对打开结果中的 `workingDirectory`。`line` 和 UTF-16 `column` 从 1 开始。同一行只有一处匹配时可用 `signal` 代替 `column`。保存源文件后再查询，工程输入变化时重新打开会话。`trace` 给出结构依赖，`coverage` 记录遍历预算及未解析边界。
+
+### 在线调试与 RTL 环境
 
 在后台也可通过 `wave_tcl` 执行 nWave 兼容命令。两个 MCP 的源码和原理图接口均返回数据。前台可以传 `show: true` 打开对应编辑器，或通过 `wave_live_debug` 将仿真附加到 VS Code 调试面板。自动化调试通过 `wave_debug_request` 执行 DAP 请求，涵盖启动、附加、断点、单步、堆栈、变量和求值。历史窗口可使用 `cursor` 取精确采样，或使用 `limit` 和返回的 `nextStart` 分页读取全部采样。停止仿真后仍可查询本次波形。
 

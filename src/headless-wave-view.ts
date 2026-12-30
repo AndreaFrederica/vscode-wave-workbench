@@ -7,7 +7,8 @@ import type { Uri } from "vscode";
 import type { Backend } from "./backend";
 import type { DesignSession } from "./kdb";
 import type { Metadata, Signal, WaveState } from "./shared/protocol";
-import { key, project } from "./shared/signals";
+import { key, project, rowKey } from "./shared/signals";
+import { managedWaveMarkers, managedWaveRows, type ManagedWavePatch } from "./shared/managed-wave-view";
 import type { RtlProjectBinding } from "./rtl-project-binding";
 
 export class HeadlessWaveView {
@@ -77,13 +78,13 @@ export class HeadlessWaveView {
   private add(signals: Signal[], clear = false) {
     const state = this.snapshot;
     const rows = new Map(
-      (clear ? [] : state.chosen).map((signal) => [key(signal), signal]),
+      (clear ? [] : state.chosen).map((signal) => [rowKey(signal), signal]),
     );
     for (const signal of signals) {
       const group = signal.group ?? state.activeGroup;
       if (group && !state.groupOrder.includes(group))
         state.groupOrder.push(group);
-      if (!rows.has(key(signal))) rows.set(key(signal), { ...signal, group });
+      if (!rows.has(key(signal))) rows.set(rowKey(signal), { ...signal, group });
     }
     state.chosen = [...rows.values()];
     if (clear) this.selected.clear();
@@ -110,6 +111,17 @@ export class HeadlessWaveView {
     switch (action) {
       case "snapshot":
         return structuredClone(state);
+      case "managedView": {
+        const patch: ManagedWavePatch = args;
+        state.chosen = managedWaveRows(state.chosen, patch);
+        const groups = state.chosen.flatMap(row => row.group ? [row.group] : []);
+        state.groupOrder = [...new Set([...state.groupOrder, ...groups])];
+        const markers = managedWaveMarkers(state.markers, patch);
+        state.markers = markers.markers;
+        if (patch.window) this.zoom(BigInt(patch.window.start), BigInt(patch.window.end));
+        if (patch.cursor !== undefined) state.cursorA = patch.cursor;
+        return { markers: markers.applied, omitted: markers.omitted };
+      }
       case "restoreView":
         this.snapshot = args;
         this.selected.clear();

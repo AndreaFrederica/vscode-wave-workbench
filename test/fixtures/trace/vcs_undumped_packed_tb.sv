@@ -17,8 +17,16 @@ module undumped_packed_tb;
   end
 
   initial begin
-    $dumpfile("live.vcd");
-    $dumpvars(0, clk, hi, lo, result);
+`ifdef WITH_FSDB
+    if ($test$plusargs("dumpFSDB")) begin
+      $fsdbDumpfile("live.fsdb");
+      $fsdbDumpvars(0, clk, hi, lo, result);
+    end else
+`endif
+    begin
+      $dumpfile("live.vcd");
+      $dumpvars(0, clk, hi, lo, result);
+    end
     #7 $finish;
   end
 endmodule

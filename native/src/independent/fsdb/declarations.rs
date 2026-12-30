@@ -147,7 +147,7 @@ pub(super) fn declarations(
                     fullname.push('.');
                     fullname.push_str(instance);
                 }
-                if instance.is_some() || scope.language == Some(HdlLanguage::Vhdl) {
+                if instance.is_some() || !atom.aggregates.is_empty() || scope.language == Some(HdlLanguage::Vhdl) {
                     if let Some((member_scope, leaf)) = name.rsplit_once('.') {
                         fullname.push('.');
                         fullname.push_str(member_scope);

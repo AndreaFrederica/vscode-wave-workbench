@@ -6,9 +6,11 @@ import { open, readFile, realpath, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertFsdbRecordingIdentity, inspectFsdbRecording } from "./fsdb-recording";
-import type { VideTrace } from "./rtl-trace";
+import { traceCallbackOrdinal, type VideTrace } from "./rtl-trace";
 import type { IndexedPartSelect } from "./shared/protocol";
+import { maxVcsWatches } from "./shared/live-wave";
 import {
+  stableOperand,
   temporalTransitionKey,
   type buildTemporalTrace,
   type ObservedTraceWord,
@@ -31,6 +33,7 @@ import {
 import { createMermaidFlowchart } from "./trace-mermaid";
 import {
   codeOnly,
+  fixedPackedWriteMembers,
   packedExecutionIndexOperand,
   vcsCaseEntry,
   vcsCaseCaptureSite,
@@ -43,6 +46,7 @@ import {
   vscOperandExpression,
 } from "./rtl-selection";
 import { readReplayCache, writeReplayCache } from "./rtl-execution-cache";
+import { executionSignalKey, ProbePrefix, probeReplayWindow } from "./rtl-execution-probes";
 import {
   packedCoordinateRange,
   packedCoordinateSelectionWidth,
@@ -228,6 +232,45 @@ export async function vcsExecutionStatements(
     }
     const token = kind === "blocking" ? "=" : "<=";
     const assignmentText = rewrite ? rewrite.lhs + " " + token : code.slice(start);
+    if (assignmentText.startsWith("{") && word === undefined && !macro &&
+        targets.length === 1 && !assignment.hasUnresolvedOperands) {
+      const slice = value?.op === "cast" && value.args[2] ? value.args[3] : value;
+      if (slice?.op !== "slice" || slice.args[0].op !== "cast") continue;
+      const [packed, left, right] = slice.args;
+      const width = packed.args[0];
+      if (!width || width > 4096 || left >= width || left < right || right < 0) continue;
+      const offset = code.indexOf(token, start);
+      const end = code.indexOf(";", start);
+      if (offset < start || offset >= end || code[offset + token.length] === "=") continue;
+      const members = fixedPackedWriteMembers(text.slice(start, offset));
+      const range = assignment.targetRange;
+      const component = members?.findIndex((part) => part.name === name &&
+        part.range?.[0] === range?.[0] && part.range?.[1] === range?.[1]);
+      if (component === undefined || component < 0) continue;
+      const expression = vscOperandExpression(text.slice(offset + token.length, end));
+      if (!expression) continue;
+      const inputs = new Set(assignment.inputs.flatMap(input => {
+        const operand = signals.get(input.signal);
+        return input.kind === "data" && !input.hierarchical && operand?.instance === owner
+          ? [operand.name] : [];
+      }));
+      if (!expression.names.every(operand => inputs.has(operand))) continue;
+      const operatorLine = starts.findLastIndex(lineStart => lineStart <= offset);
+      const source = { file, line: line + 1, column: character + 1, sha256: hash };
+      statements.push({
+        kind,
+        source,
+        operator: { file, line: operatorLine + 1, column: offset - starts[operatorLine] + 1 },
+        targetRange: range,
+        concatenation: { component, width, rhsRange: [left, right] },
+        ...(captureOperands && expression.names.length && { sampleOperands: expression.names }),
+        processId: modportProcessId(instance, hash, process.range.start),
+        statementId: digest(JSON.stringify([
+          instance, signal, kind, hash, source.line, source.column, component,
+        ])),
+      });
+      continue;
+    }
     if (!assignmentText.startsWith(name)) continue;
     let suffix = assignmentText.slice(name.length);
     let arrayElement: { selector: string } | undefined;
@@ -832,6 +875,7 @@ type EventKind =
   | "branch-taken"
   | "assignment-entered"
   | "assignment-evaluated"
+  | "nba-tag-observed"
   | "assignment-committed"
   | "assignment-unobserved"
   | "assignment-no-target"
@@ -989,6 +1033,7 @@ export interface ExecutionEvent {
   kind: EventKind;
   signal?: string;
   interfaceAccesses?: (ExecutionSignal & { direction: "read" | "write" })[];
+  interfaceAccessesIncomplete?: true;
   interfaceBindings?: { handle: string; instance: string }[];
   externalWrite?: {
     api: "vpi_put_value";
@@ -1015,6 +1060,7 @@ export interface ExecutionEvent {
   writeKind?: WriteKind;
   timing?: "end-of-slot" | "simulator-commit";
   evaluationOrdinal?: number;
+  taggedEvaluationOrdinal?: number;
   valueChangeOrdinal?: number;
   replacementOrdinal?: number;
   externalSteps?: ExternalStep[];
@@ -1109,7 +1155,7 @@ function isClippedCommit(event: ExecutionEvent) {
   );
 }
 
-function unobservedWriteMayAffect(
+export function unobservedWriteMayAffect(
   range: ExecutionEvent["targetRange"],
   bit?: number,
 ) {
@@ -1272,7 +1318,7 @@ interface ExecutionCoverage {
   writers: string[];
 }
 
-interface ExecutionHeader {
+export interface ExecutionHeader {
   schemaVersion: 1;
   format: "wave-workbench-execution";
   buildId: string;
@@ -1280,7 +1326,7 @@ interface ExecutionHeader {
   scale: string;
   statements: Record<string, SourceStatement>;
   coverage?: ExecutionCoverage | ExecutionCoverage[];
-  observationCoverage?: { start: string; signals: ExecutionSignal[] };
+  observationCoverage?: { start: string; signals: ObservedExecutionSignal[] };
   statementScopes?: string[];
   taskTransferProbes?: TaskTransferProbes;
 }
@@ -1298,9 +1344,56 @@ interface ReplayCheckpoint {
 }
 
 export type ExecutionSignal = { instance: string; signal: string };
+export type ObservedExecutionSignal = ExecutionSignal & { width?: number; driverChangeMask?: string };
 
 export type NativeStatementSite = { file: string; line: number; kind: WriteKind };
-type ReplayTarget = ExecutionSignal & { statementSites?: readonly NativeStatementSite[] };
+type ReplayTarget = ExecutionSignal & {
+  statementSites?: readonly NativeStatementSite[];
+  eventLimit?: number;
+};
+
+// One pass over a time window can supply multiple projections of the same
+// declaration. A binding change reaches every target in both participating
+// scopes, while a virtual interface access reaches only the accessed signal.
+export function indexExecutionTargets<T extends { target: ExecutionSignal }>(
+  entries: readonly T[],
+  matchesStatement: (event: ExecutionEvent, entry: T) => boolean,
+) {
+  const byInstance = new Map<string, T[]>();
+  const bySignal = new Map<string, Map<string, T[]>>();
+  for (const entry of entries) {
+    const { instance, signal } = entry.target;
+    const scope = byInstance.get(instance) ?? [];
+    scope.push(entry);
+    byInstance.set(instance, scope);
+    const names = bySignal.get(instance) ?? new Map<string, T[]>();
+    const matches = names.get(signal) ?? [];
+    matches.push(entry);
+    names.set(signal, matches);
+    bySignal.set(instance, names);
+  }
+  function forSignal({ instance, signal }: ExecutionSignal) {
+    return bySignal.get(instance)?.get(signal);
+  }
+  function forEvent(event: ExecutionEvent) {
+    let direct = event.signal === undefined
+      ? byInstance.get(event.instance)
+      : bySignal.get(event.instance)?.get(event.signal);
+    if (event.signal === undefined && event.kind === "assignment-entered")
+      direct = direct?.filter(entry => matchesStatement(event, entry));
+    if (!event.interfaceAccesses?.length && !event.interfaceBindings?.length) return direct;
+    const matches = new Set(direct);
+    for (const access of event.interfaceAccesses ?? [])
+      for (const entry of forSignal(access) ?? []) matches.add(entry);
+    if (event.interfaceBindings?.length) {
+      for (const entry of byInstance.get(event.instance) ?? []) matches.add(entry);
+      for (const binding of event.interfaceBindings)
+        for (const entry of byInstance.get(binding.instance) ?? []) matches.add(entry);
+    }
+    return [...matches];
+  }
+  return { forSignal, forEvent };
+}
 
 export function matchesNativeStatementSite(
   event: ExecutionEvent,
@@ -1312,9 +1405,6 @@ export function matchesNativeStatementSite(
   const file = path.resolve(sourceDirectory, site.file);
   return sites.some(entry => entry.file === file && entry.line === site.line && entry.kind === event.writeKind);
 }
-
-const executionSignalKey = ({ instance, signal }: ExecutionSignal) =>
-  JSON.stringify([instance, signal]);
 
 export class ExecutionRecordingIdentityError extends Error {}
 
@@ -1420,6 +1510,7 @@ const eventKinds = new Set<EventKind>([
   "branch-taken",
   "assignment-entered",
   "assignment-evaluated",
+  "nba-tag-observed",
   "assignment-committed",
   "assignment-unobserved",
   "assignment-no-target",
@@ -1449,6 +1540,23 @@ function isCoverage(value: unknown): value is ExecutionCoverage {
   );
 }
 
+export function isDriverChangeMask(value: unknown): value is string {
+  return typeof value === "string" && /^[01]{1,4096}$/.test(value);
+}
+
+// A force can be the first X on a resolved net, before any driver conflict.
+// Keep the declaration history so each bit can be matched to its callback.
+export function hasVectorDriverEvidence(event: ExecutionEvent) {
+  return !!event.continuousDriverBits || event.kind === "signal-forced" && (event.value?.length ?? 0) > 1;
+}
+
+export function matchesDriverChangeMask(event: ExecutionEvent, mask: string) {
+  if (mask.length !== event.value?.length) return false;
+  if (event.kind !== "contention-sampled") return true;
+  return event.continuousDrivers ? mask === "1" :
+    !!event.continuousDriverBits?.length && event.continuousDriverBits.every(row => mask[row.offset] === "1");
+}
+
 export function isObservationCoverage(
   value: unknown,
 ): value is NonNullable<ExecutionHeader["observationCoverage"]> {
@@ -1459,14 +1567,18 @@ export function isObservationCoverage(
     tickPattern.test(entry.start) &&
     Array.isArray(entry.signals) &&
     entry.signals.length > 0 &&
-    entry.signals.length <= 64 &&
+    entry.signals.length <= maxVcsWatches &&
     entry.signals.every(
       (signal) =>
         !!signal &&
         typeof signal.instance === "string" &&
         !!signal.instance &&
         typeof signal.signal === "string" &&
-        !!signal.signal,
+        !!signal.signal &&
+        (signal.width === undefined ||
+          Number.isInteger(signal.width) && signal.width >= 1 && signal.width <= 4096) &&
+        (signal.driverChangeMask === undefined || (isDriverChangeMask(signal.driverChangeMask) &&
+          (signal.width === undefined || signal.driverChangeMask.length === signal.width))),
     ) &&
     new Set(entry.signals.map(executionSignalKey)).size === entry.signals.length
   );
@@ -1743,13 +1855,16 @@ export function isExecutionEvent(value: unknown): value is ExecutionEvent {
           (index === 0 || all[index - 1].offset < sample.offset) &&
           validDriverEvidence(sample.drivers, sample.switchRoutes, sample.definiteContention))))
     return false;
+  if (event.interfaceAccessesIncomplete !== undefined &&
+      (event.kind !== "assignment-entered" || event.interfaceAccessesIncomplete !== true))
+    return false;
   if (event.interfaceAccesses !== undefined) {
     const accesses = event.interfaceAccesses;
     if (
       event.kind !== "assignment-entered" ||
       !Array.isArray(accesses) ||
       !accesses.length ||
-      accesses.length > 2 ||
+      accesses.length > 32 ||
       !accesses.every(
         (access) =>
           !!access &&
@@ -1762,7 +1877,8 @@ export function isExecutionEvent(value: unknown): value is ExecutionEvent {
           !access.signal.includes("\0") &&
           access.instance.length + access.signal.length < 4096,
       ) ||
-      new Set(accesses.map(({ direction }) => direction)).size !==
+      new Set(accesses.map(({ direction, instance, signal }) =>
+        `${direction}\0${instance}\0${signal}`)).size !==
         accesses.length
     )
       return false;
@@ -1790,9 +1906,17 @@ export function isExecutionEvent(value: unknown): value is ExecutionEvent {
   }
   if (event.externalWrite !== undefined && !isExternalWrite(event.externalWrite, event.tick))
     return false;
+  if (event.kind === "nba-tag-observed") {
+    if (!Number.isSafeInteger(event.taggedEvaluationOrdinal) ||
+        event.taggedEvaluationOrdinal! < 0 || event.taggedEvaluationOrdinal! >= event.ordinal ||
+        !event.signal || event.writeKind !== "nonblocking" || !event.value ||
+        event.value.length > 4096 || event.evaluationOrdinal !== undefined)
+      return false;
+  } else if (event.taggedEvaluationOrdinal !== undefined) return false;
   if (event.targetRange !== undefined) {
     if (
-      (!finishesEvaluation(event) && event.kind !== "assignment-evaluated") ||
+      (!finishesEvaluation(event) && event.kind !== "assignment-evaluated" &&
+        event.kind !== "nba-tag-observed") ||
       !validExecutionRange(event.targetRange) ||
       (event.value !== undefined &&
         (typeof event.value !== "string" ||
@@ -2031,10 +2155,10 @@ export function isExecutionEvent(value: unknown): value is ExecutionEvent {
   );
 }
 
-const fileHashes = new Map<
-  string,
-  { fingerprint: string; hash: Promise<string> }
->();
+type FileHash = { fingerprint: string; hash: Promise<string> };
+const fileHashes = new Map<string, FileHash>();
+// A large source inventory should never displace the waveform digest.
+const sourceHashes = new Map<string, FileHash>();
 
 function hashFingerprint(info: BigIntStats) {
   return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
@@ -2043,10 +2167,23 @@ function hashFingerprint(info: BigIntStats) {
 export async function waveformHash(file: string) {
   const filename = await realpath(file);
   const info = await stat(filename, { bigint: true });
+  return checkedFileHash(filename, info, fileHashes, 32);
+}
+
+export function traceSourceHash(filename: string, info: BigIntStats) {
+  return checkedFileHash(filename, info, sourceHashes, 4096);
+}
+
+async function checkedFileHash(
+  filename: string,
+  info: BigIntStats,
+  hashes: Map<string, FileHash>,
+  limit: number,
+) {
   if (!info.isFile())
     throw Error("Expected a regular file for SHA-256 verification.");
   const fingerprint = hashFingerprint(info);
-  const cached = fileHashes.get(filename);
+  const cached = hashes.get(filename);
   if (cached?.fingerprint === fingerprint) return cached.hash;
   const hash = (async () => {
     const handle = await open(filename);
@@ -2066,12 +2203,12 @@ export async function waveformHash(file: string) {
       await handle.close();
     }
   })();
-  fileHashes.set(filename, { fingerprint, hash });
-  if (fileHashes.size > 32) fileHashes.delete(fileHashes.keys().next().value!);
+  hashes.set(filename, { fingerprint, hash });
+  if (hashes.size > limit) hashes.delete(hashes.keys().next().value!);
   try {
     return await hash;
   } catch (error) {
-    if (fileHashes.get(filename)?.hash === hash) fileHashes.delete(filename);
+    if (hashes.get(filename)?.hash === hash) hashes.delete(filename);
     throw error;
   }
 }
@@ -2148,6 +2285,7 @@ export function reconcileRecordedWordHistory(
   recording: Awaited<ReturnType<typeof readExecutionEvidence>>,
   start: string,
   end: string,
+  includeMatching = false,
 ) {
   if (
     recording.truncated ||
@@ -2161,10 +2299,11 @@ export function reconcileRecordedWordHistory(
     start,
     end,
     recording.start,
+    includeMatching,
   );
 }
 
-function reconcileExecutionCallbacks(
+export function reconcileExecutionCallbacks(
   observation: Awaited<
     ReturnType<typeof readTraceObservations>
   >["observations"][number],
@@ -2172,6 +2311,7 @@ function reconcileExecutionCallbacks(
   start: string,
   end: string,
   captureStart = start,
+  includeMatching = false,
 ) {
   if (observation.projected || observation.historyTruncated) return;
   const width = observation.width;
@@ -2259,7 +2399,7 @@ function reconcileExecutionCallbacks(
     if (recorded.length > dumped.length) restoredTicks.add(tick);
     prior = finalValue;
   }
-  if (!restoredTicks.size) return;
+  if (!restoredTicks.size && !includeMatching) return;
   const changes = new Map(
     [...recordedChanges].map(([tick, samples]) => [
       tick,
@@ -2275,6 +2415,12 @@ function reconcileExecutionCallbacks(
       ...(seed ? [seed] : []),
       ...history.map(({ tick, value }) => ({ tick, value })),
     ],
+    // changes omits the first observation when it establishes the baseline.
+    // Memory-image comparisons also need that first callback (often a fill).
+    initialCallbacks: includeMatching && start === "0" && captureStart === "0" &&
+      normalizedInitial === undefined
+      ? recordedChanges.get("0")?.map(({ ordinal, value }) => ({ ordinal, value: value! }))
+      : undefined,
     changes,
     restoredTicks,
     initialValue: normalizedInitial,
@@ -2385,6 +2531,77 @@ function committedHistoryMatches(
       recorded.every(({ value }, index) => value === reconstructed[index])
     );
   });
+}
+
+interface CallbackSlot {
+  before: string;
+  callbacks: { ordinal: number; value: string }[];
+}
+
+export function projectedCallbackChanges(
+  slot: CallbackSlot,
+  bit?: number,
+  range?: readonly [number, number],
+) {
+  if (bit === undefined) return slot.callbacks;
+  if (!range) return [];
+  let prior = sliceTraceBits(slot.before, range, bit, bit);
+  if (prior === undefined) return [];
+  return slot.callbacks.flatMap(({ ordinal, value }) => {
+    const next = sliceTraceBits(value, range, bit, bit);
+    const changed = next !== undefined && next !== prior;
+    prior = next;
+    return changed ? [{ ordinal, value: next }] : [];
+  });
+}
+
+export function restoreRecordedWordHistories(
+  evidence: Awaited<ReturnType<typeof readTraceObservations>>,
+  recordings: ReadonlyMap<number, Awaited<ReturnType<typeof readExecutionEvidence>>>,
+) {
+  return restoreWordHistories(evidence, whole => {
+    const recording = recordings.get(whole.signal);
+    return recording && reconcileRecordedWordHistory(
+      whole, recording, evidence.historyStart, evidence.historyEnd, true,
+    );
+  });
+}
+
+export function restoreLiveWordHistories(
+  evidence: Awaited<ReturnType<typeof readTraceObservations>>,
+  streams: ReadonlyMap<number, readonly ExecutionEvent[]>,
+) {
+  return restoreWordHistories(evidence, whole => {
+    const events = streams.get(whole.signal);
+    return events && reconcileExecutionCallbacks(
+      whole, events, evidence.historyStart, evidence.historyEnd, evidence.historyStart, true,
+    );
+  });
+}
+
+function restoreWordHistories(
+  evidence: Awaited<ReturnType<typeof readTraceObservations>>,
+  reconcile: (whole: typeof evidence.observations[number]) => ReturnType<typeof reconcileExecutionCallbacks>,
+) {
+  type History = NonNullable<ReturnType<typeof reconcileExecutionCallbacks>>;
+  const changes = new Map<number, Map<string, CallbackSlot>>();
+  const initialCallbacks = new Map<number, NonNullable<History["initialCallbacks"]>>();
+  const restored = restoreSignalHistory(evidence, whole => {
+    const refined = reconcile(whole);
+    if (!refined) return;
+    if (refined.initialCallbacks?.length)
+      initialCallbacks.set(whole.signal, refined.initialCallbacks);
+    let before = refined.initialValue ?? refined.history[0]?.value;
+    const slots = new Map<string, CallbackSlot>();
+    for (const [tick, callbacks] of refined.changes) {
+      if (before !== undefined && callbacks.length)
+        slots.set(tick, { before, callbacks });
+      before = callbacks.at(-1)?.value ?? before;
+    }
+    if (slots.size) changes.set(whole.signal, slots);
+    if (refined.restoredTicks.size) return refined;
+  });
+  return { restored, changes, initialCallbacks };
 }
 
 export function restoreRecordedSignalHistory(
@@ -2839,7 +3056,7 @@ export async function attachRecordedTaskTransfers(
     );
   }
   for (const node of graph.nodes) {
-    if (node.signal !== field.id || node.bit !== undefined || node.sampleOnly)
+    if (node.signal !== field.id || node.bit !== undefined || node.sampleOnly || node.unorderedMembers)
       continue;
     const samples = callbacks.get(node.tick);
     if (!samples || (node.orderAtTick === undefined && samples.length !== 1))
@@ -2888,6 +3105,7 @@ export async function readExecutionEvidenceBatch(
   end: string,
   limit = 256,
   operation?: AbortSignal,
+  verifyOverridePrefix = false,
 ) {
   operation?.throwIfAborted();
   if (
@@ -2914,17 +3132,22 @@ export async function readExecutionEvidenceBatch(
         : undefined;
   if (stored) rememberReplayIndex(indexKey, stored);
   operation?.throwIfAborted();
+  // A checkpoint summarizes committed writes, but cannot rule out an older
+  // force on a net. Scan the prefix without materializing its value changes.
   const checkpoint =
-    stored?.fingerprint === fingerprint
+    !verifyOverridePrefix && stored?.fingerprint === fingerprint
       ? stored.checkpoints.findLast((entry) => entry.tick < lower)
       : undefined;
+  const cached = checkpoint ? undefined : probeReplayWindow(source, fingerprint, targets, upper);
+  let prefix: ProbePrefix | undefined;
   const checkpoints: ReplayCheckpoint[] = [];
   let indexedOffset = checkpoint?.offset ?? 0;
-  let header = checkpoint ? stored?.header : undefined;
+  let header = checkpoint ? stored?.header : cached?.header;
   let lastTick = checkpoint?.tick ?? -1n;
   let lastOrdinal = checkpoint?.ordinal ?? -1;
-  let checkedThrough: bigint | undefined;
+  let checkedThrough = cached?.checkedThrough;
   let contiguous = checkpoint?.contiguous ?? true;
+  let priorOverride = false;
   const signals: ReplaySignal[] = targets.map((target, index) => ({
     target,
     latestCommit: checkpoint?.signals[index]?.latestCommit,
@@ -2935,24 +3158,14 @@ export async function readExecutionEvidenceBatch(
     evaluations: new Map(),
     truncated: false,
   }));
-  const byInstance = new Map<string, ReplaySignal[]>();
-  const bySignal = new Map<string, Map<string, ReplaySignal[]>>();
-  let observedSignals: Set<string> | undefined;
-  for (const signal of signals) {
-    const { instance, signal: name } = signal.target;
-    const scope = byInstance.get(instance) ?? [];
-    scope.push(signal);
-    byInstance.set(instance, scope);
-    const names = bySignal.get(instance) ?? new Map<string, ReplaySignal[]>();
-    const matches = names.get(name) ?? [];
-    matches.push(signal);
-    names.set(name, matches);
-    bySignal.set(instance, names);
-  }
+  const index = indexExecutionTargets(signals, (event, { target }) =>
+    !!(event.lhsUnavailable && header?.statementScopes?.includes(event.instance)) &&
+    matchesNativeStatementSite(event, target.statementSites ?? [], sourceDirectory));
+  let observedSignals = cached?.observedSignals;
   const verifyHeader = async (data: ExecutionHeader) => {
-    observedSignals =
+    observedSignals ??=
       data.observationCoverage &&
-      new Set(data.observationCoverage.signals.map(executionSignalKey));
+      new Map(data.observationCoverage.signals.map(signal => [executionSignalKey(signal), signal]));
     if (scale !== undefined && data.scale !== scale)
       throw new ExecutionRecordingIdentityError(
         "Execution trace uses a different waveform time unit.",
@@ -2967,13 +3180,12 @@ export async function readExecutionEvidenceBatch(
         ? [data.coverage]
         : [];
     for (const entry of entries)
-      for (const signal of bySignal.get(entry.instance)?.get(entry.signal) ??
-        [])
-        signal.coverage = entry;
+      for (const signal of index.forSignal(entry) ?? []) signal.coverage = entry;
   };
   if (header) await verifyHeader(header);
   const addCheckpoint = (offset: number) => {
     if (
+      cached ||
       offset - indexedOffset < 256 * 1024 ||
       signals.some(({ evaluations }) => evaluations.size)
     )
@@ -2994,7 +3206,7 @@ export async function readExecutionEvidenceBatch(
     });
     if (checkpoints.length > 128) checkpoints.shift();
   };
-  for await (const { line, offset } of executionLines(
+  for await (const { line, offset } of cached?.rows ?? executionLines(
     source,
     indexedOffset,
     operation,
@@ -3005,6 +3217,8 @@ export async function readExecutionEvidenceBatch(
       if (!isHeader(data)) throw Error("Unsupported execution trace header.");
       header = data;
       await verifyHeader(data);
+      if (observedSignals && !header.coverage)
+        prefix = new ProbePrefix(header, observedSignals);
       continue;
     }
     if (
@@ -3030,52 +3244,30 @@ export async function readExecutionEvidenceBatch(
     }
     if (!isExecutionEvent(data)) throw Error("Invalid execution event.");
     const tick = BigInt(data.tick);
-    if (
-      (data.kind === "signal-value-changed" || data.kind === "contention-sampled") &&
-      observedSignals &&
-      (!observedSignals.has(
-        executionSignalKey({ instance: data.instance, signal: data.signal }),
-      ) ||
-        tick < BigInt(header.observationCoverage.start))
-    )
-      throw Error(
-        "Value-change callback is outside its declared observation coverage.",
-      );
+    if ((data.kind === "signal-value-changed" || data.kind === "contention-sampled") && observedSignals) {
+      const key = executionSignalKey({ instance: data.instance, signal: data.signal });
+      const observed = observedSignals.get(key);
+      if (!observed || tick < BigInt(header.observationCoverage.start))
+        throw Error("Value-change callback is outside its declared observation coverage.");
+      if (observed.width !== undefined && data.value?.length !== observed.width)
+        throw Error("Value-change callback width differs from the registered signal.");
+      if (observed.driverChangeMask && !matchesDriverChangeMask(data, observed.driverChangeMask))
+        throw Error("Driver callback does not match the registered signal bits.");
+    }
     if (tick < lastTick || data.ordinal <= lastOrdinal)
       throw Error("Execution events are out of order.");
-    contiguous &&= data.ordinal === lastOrdinal + 1;
+    // A cached projection omits unrelated ordinals. Their continuity was
+    // verified on the complete source prefix before it was published.
+    if (!cached) contiguous &&= data.ordinal === lastOrdinal + 1;
     if (tick > upper) {
       checkedThrough = tick - 1n;
       break;
     }
     lastTick = tick;
     lastOrdinal = data.ordinal;
-    const matching =
-      data.signal === undefined
-        ? data.kind === "assignment-entered"
-          ? data.lhsUnavailable && header.statementScopes?.includes(data.instance)
-            ? byInstance.get(data.instance)?.filter(({ target }) =>
-                matchesNativeStatementSite(data, target.statementSites ?? [], sourceDirectory))
-            : undefined
-          : byInstance.get(data.instance)
-        : bySignal.get(data.instance)?.get(data.signal);
-    const interfaceSignals = data.interfaceAccesses?.flatMap(
-      ({ instance, signal }) => bySignal.get(instance)?.get(signal) ?? [],
-    );
-    const bindingSignals = data.interfaceBindings?.length
-      ? [
-          ...signals.filter(({ target }) => target.instance === data.instance),
-          ...data.interfaceBindings.flatMap(
-            ({ instance }) => byInstance.get(instance) ?? [],
-          ),
-        ]
-      : undefined;
+    if (prefix && !prefix.append(data, tick, line, offset)) prefix = undefined;
     // Keep the root stream and the outcomes or callbacks for reachable signals.
-    const relevant = (
-      interfaceSignals?.length || bindingSignals?.length
-        ? [...new Set([...(matching ?? []), ...(interfaceSignals ?? []), ...(bindingSignals ?? [])])]
-        : matching
-    )?.filter(
+    const relevant = index.forEvent(data)?.filter(
       (signal) =>
         signal === signals[0] ||
         data.kind === "signal-value-changed" ||
@@ -3190,8 +3382,13 @@ export async function readExecutionEvidenceBatch(
       }
       if (tick === upper && data.kind === "process-trigger")
         cursorWriters.add(data.processId);
-      if (tick < lower) continue;
-      if (events.length >= limit) {
+      if (tick < lower) {
+        if (verifyOverridePrefix && signal === signals[0] &&
+            (data.kind === "signal-forced" || data.kind === "signal-released"))
+          priorOverride = true;
+        continue;
+      }
+      if (events.length >= (signal.target.eventLimit ?? limit)) {
         signal.truncated = true;
         continue;
       }
@@ -3204,6 +3401,8 @@ export async function readExecutionEvidenceBatch(
   if (hashFingerprint(await stat(source, { bigint: true })) !== fingerprint)
     throw Error("Execution recording changed during playback.");
   operation?.throwIfAborted();
+  if (prefix && contiguous && checkedThrough !== undefined && checkedThrough >= upper)
+    prefix.remember(source, fingerprint, checkedThrough);
   if (checkpoints.length) {
     const current = replayIndex.get(indexKey);
     const merged = new Map(
@@ -3258,9 +3457,9 @@ export async function readExecutionEvidenceBatch(
       )
         gaps.push("unobservedCommit");
       const completeForCursor = coverage && !gaps.length;
-      const observationStart = observedSignals?.has(
-        executionSignalKey(signal.target),
-      )
+      const observedKey = executionSignalKey(signal.target);
+      const driverChangeMask = observedSignals?.get(observedKey)?.driverChangeMask;
+      const observationStart = observedSignals?.has(observedKey)
         ? header.observationCoverage.start
         : undefined;
       const observationGaps = gaps.filter(
@@ -3326,6 +3525,9 @@ export async function readExecutionEvidenceBatch(
                   ? ("partial" as const)
                   : ("complete" as const),
                 start: observationStart,
+                ...(verifyOverridePrefix && signal === signals[0] && observationStart === "0" &&
+                  !observationGaps.length && !priorOverride && { noPriorOverrides: true as const }),
+                ...(driverChangeMask && { driverChangeMask }),
                 checkedThrough: checkedThrough?.toString(),
                 gaps: observationGaps,
               },
@@ -3363,7 +3565,33 @@ function entryTargetText(event: ResolvedEvent) {
   return "Target at entry " + target + comparison;
 }
 
+// A site tag may arrive before or after its destination's shared tag. Only
+// associate it with the original same-slot evaluation, never with a commit.
+export function observedNbaTags(events: readonly ExecutionEvent[]) {
+  const tags = new Map<number, ExecutionEvent>();
+  if (!events.some(event => event.kind === "nba-tag-observed")) return tags;
+  const pending = new Map<number, ExecutionEvent>();
+  for (const event of events) {
+    if (event.kind === "assignment-evaluated" && event.writeKind === "nonblocking")
+      pending.set(event.ordinal, event);
+    if (event.kind !== "nba-tag-observed") continue;
+    const id = event.taggedEvaluationOrdinal!;
+    const evaluation = pending.get(id);
+    pending.delete(id);
+    if (evaluation && evaluation.tick === event.tick && evaluation.ordinal < event.ordinal &&
+        evaluation.signal === event.signal && evaluation.instance === event.instance &&
+        evaluation.statementId === event.statementId && evaluation.processId === event.processId &&
+        evaluation.targetRange?.[0] === event.targetRange?.[0] &&
+        evaluation.targetRange?.[1] === event.targetRange?.[1] &&
+        evaluation.value?.length === event.value?.length)
+      tags.set(id, event);
+    else tags.delete(id);
+  }
+  return tags;
+}
+
 export function executionEventLines(events: readonly ResolvedEvent[]) {
+  const tags = observedNbaTags(events);
   return events.flatMap((event) => {
     const source =
       event.source &&
@@ -3413,6 +3641,11 @@ export function executionEventLines(events: readonly ResolvedEvent[]) {
         (event.evaluationOrdinal === undefined
           ? ""
           : " · Evaluation " + event.evaluationOrdinal) +
+        (event.taggedEvaluationOrdinal === undefined
+          ? ""
+          : tags.get(event.taggedEvaluationOrdinal) === event
+            ? " · NBA site tag for evaluation " + event.taggedEvaluationOrdinal + " · Target readback"
+            : " · Unmatched NBA site tag") +
         (event.valueChangeOrdinal === undefined
           ? ""
           : " · Value-change callback " + event.valueChangeOrdinal) +
@@ -3438,6 +3671,7 @@ export function executionEventLines(events: readonly ResolvedEvent[]) {
         ({ direction, instance, signal }) =>
           "  - Interface " + direction + " · " + clean(instance + "." + signal),
       ),
+      ...(event.interfaceAccessesIncomplete ? ["  - Interface access capture incomplete"] : []),
       ...(event.interfaceBindings ?? []).map(
         ({ handle, instance }) =>
           "  - Virtual interface binding · " + clean(handle + " → " + instance),
@@ -3527,6 +3761,8 @@ export function executionReport(
       ...(coverage.gaps.length
         ? ["Observation coverage gaps · " + coverage.gaps.join(", ")]
         : []),
+      ...(coverage.driverChangeMask
+        ? ["Driver change callbacks, leftmost bit first · `" + coverage.driverChangeMask + "`"] : []),
       "",
     );
     if (
@@ -4010,7 +4246,7 @@ export function correlateExecutionTransitions(
   >();
   const initialNodes = new Map<string, { id: number; value?: string }>();
   for (const [id, point] of temporal.nodes.entries()) {
-    if (point.signal !== root || point.bit !== bit || point.sampleOnly)
+    if (point.signal !== root || point.bit !== bit || point.sampleOnly || point.unorderedMembers)
       continue;
     if (point.initialSample) {
       initialNodes.set(point.tick, { id, value: point.value });
@@ -4454,7 +4690,7 @@ export function correlateExecutionTransitions(
     if (!sequenceMatches && !unknownValue && packedNode && initial && observed && layout &&
         evaluations && completeCallbacks && callbacks.length === 1) {
       const callback = callbacks[0];
-      const packed = matchCoalescedPackedWrites(
+      const packed = matchPackedWrites(
         initial, observed, layout, callback, commits, evaluations, assignmentsByOrdinal,
       );
       if (packed) {
@@ -4563,6 +4799,13 @@ export function annotateRecordedValueChanges(
     }
   }
   for (const edge of temporal.edges) {
+    // A net can have matched input and output callbacks without a procedural
+    // write probe. A delayed drive links callbacks in different time slots.
+    const callbacks = edge.continuousCause ?? edge.driveDelay?.callbacks;
+    if (callbacks) {
+      temporal.nodes[edge.source].valueChangeOrdinal ??= callbacks.sourceOrdinal;
+      temporal.nodes[edge.target].valueChangeOrdinal ??= callbacks.targetOrdinal;
+    }
     if (
       edge.waitResumeCause === "orderedCallbacks" &&
       edge.waitResumeCallbackOrdinal !== undefined
@@ -4572,8 +4815,8 @@ export function annotateRecordedValueChanges(
   }
   for (const edge of temporal.edges) {
     if (edge.timing !== "sameTickUnordered") continue;
-    const source = temporal.nodes[edge.source].valueChangeOrdinal;
-    const target = temporal.nodes[edge.target].valueChangeOrdinal;
+    const source = traceCallbackOrdinal(temporal.nodes[edge.source]);
+    const target = traceCallbackOrdinal(temporal.nodes[edge.target]);
     if (source === undefined || target === undefined || source === target)
       continue;
     edge.callbackOrder =
@@ -4814,7 +5057,7 @@ export function matchNativeStatementWrites(
   observation: TraceObservation | undefined,
 ) {
   const matches = new Map<number, NativeStatementWrite>();
-  const changes = new Map<string, { before: string; callbacks: { ordinal: number; value: string }[] }>();
+  const changes = new Map<string, CallbackSlot>();
   const layout = observation && nativeStatementLayout(observation);
   if (!observation || !layout || observation.historyTruncated ||
       observation.width !== Math.abs(layout[0] - layout[1]) + 1)
@@ -5613,11 +5856,13 @@ type PackedBitAttribution = {
   bitLinks: { offset: number; ordinal: number; assignment: number }[];
 };
 
-function matchCoalescedPackedWrites(
+// A single callback can cover several disjoint components. Without a
+// callback, only a verified rewrite of every bit can explain a held word.
+function matchPackedWrites(
   before: string,
   after: string,
   layout: readonly [number, number],
-  callback: ExecutionEvent,
+  callback: ExecutionEvent | undefined,
   commits: readonly ExecutionEvent[],
   evaluations: ReadonlyMap<number, ExecutionEvent>,
   assignments: ReadonlyMap<number, number>,
@@ -5625,7 +5870,8 @@ function matchCoalescedPackedWrites(
   const width = Math.abs(layout[0] - layout[1]) + 1;
   if (commits.length < 2 || commits.length !== evaluations.size ||
       commits.length > width || before.length !== width ||
-      normalizeBits(callback.value, width) !== after) return;
+      (callback ? normalizeBits(callback.value, width) !== after : before !== after)) return;
+  const slot = callback ?? commits[0];
   const expected = [...before];
   const covered = new Set<number>();
   const bitLinks: PackedBitAttribution["bitLinks"] = [];
@@ -5636,11 +5882,12 @@ function matchCoalescedPackedWrites(
     const assignment = assignments.get(commit.ordinal);
     const range = commit.targetRange;
     const packed = commit.targetPackedRange;
-    if (commit.writeKind !== "nonblocking" || !evaluation || !matchesLiveEvaluation(commit, evaluation) ||
+    if (commit.timing !== "simulator-commit" || commit.writeKind !== commits[0].writeKind ||
+        !evaluation || !matchesLiveEvaluation(commit, evaluation) ||
         finished.has(evaluation.ordinal) || assignment === undefined || assignments.get(evaluation.ordinal) !== assignment ||
-        callback.instance !== commit.instance || callback.signal !== commit.signal || callback.tick !== commit.tick ||
-        evaluation.ordinal >= callback.ordinal || callback.ordinal >= commit.ordinal ||
-        (commit.valueChangeOrdinal !== undefined && commit.valueChangeOrdinal !== callback.ordinal) ||
+        slot.instance !== commit.instance || slot.signal !== commit.signal || slot.tick !== commit.tick ||
+        (callback && (evaluation.ordinal >= callback.ordinal || callback.ordinal >= commit.ordinal)) ||
+        (commit.valueChangeOrdinal !== undefined && commit.valueChangeOrdinal !== callback?.ordinal) ||
         !packed || packed[0] !== layout[0] || packed[1] !== layout[1] || !range || !rangeWithin(range, layout))
       return;
     finished.add(evaluation.ordinal);
@@ -5653,12 +5900,26 @@ function matchCoalescedPackedWrites(
       covered.add(offset);
       const value = bits[index];
       expected[offset] = value;
-      if (before[offset] === value) continue;
+      if (callback && before[offset] === value) continue;
       writers.add(commit.ordinal);
       bitLinks.push({ offset, ordinal: commit.ordinal, assignment });
     }
   }
-  if (writers.size > 1 && expected.join("") === after) return { layout, bitLinks };
+  if (writers.size > 1 && expected.join("") === after && (callback || covered.size === width))
+    return { layout, bitLinks };
+}
+
+function packedCursorWrite(
+  tick: string,
+  value: string,
+  packed: PackedBitAttribution,
+  slot: readonly ResolvedEvent[],
+  dirtySources?: ReadonlySet<string>,
+): RecordedCursorWrite {
+  const events = new Map(slot.map(event => [event.ordinal, event]));
+  const wordWriters = packedBitWriters(packed, events, dirtySources);
+  wordWriters.sort((a, b) => b.commitOrdinal - a.commitOrdinal);
+  return { tick, value, writer: wordWriters[0], wordWriters };
 }
 
 function packedBitWriters(
@@ -5891,17 +6152,22 @@ export async function prepareLiveWriteTrace(
         transitions.set(tick, matched);
       continue;
     }
-    if (!sampled && coversVcsRuntime && commits.length > 1 && changes.length === 1) {
+    if (!sampled && coversVcsRuntime && commits.length > 1 && changes.length <= 1) {
       const finalValue = normalizeBits(settled?.value, whole.width);
       const slotEvaluations = new Map(slot.filter(({ kind }) => kind === "assignment-evaluated")
         .map(event => [event.ordinal, event]));
       const packed = finalValue && whole.range &&
         verifiedLiveOperandOutcomes(slot, slotEvaluations, assignments) &&
-        matchCoalescedPackedWrites(
+        matchPackedWrites(
           value, finalValue, whole.range, changes[0], commits, slotEvaluations, assignments,
         );
-      if (packed) {
+      if (packed && changes.length) {
         coalesced.set(tick, { callback: changes[0], packed });
+        continue;
+      }
+      if (packed && target.id === trace.root && observation.bit === undefined &&
+          value === observation.value && stableOperand(whole, tick)?.bits === value) {
+        cursorWrite = packedCursorWrite(tick, value, packed, slot, dirtyFiles);
         continue;
       }
     }
@@ -5991,6 +6257,7 @@ export async function prepareLiveWriteTrace(
         if (
           held !== undefined &&
           held === observation.value &&
+          committedSelectionValue(commit, observation) === held &&
           assignment !== undefined &&
           assignment === assignments.get(evaluation.ordinal)
         )
@@ -6042,12 +6309,13 @@ export async function prepareLiveWriteTrace(
       !!vcsProbes,
     ) &&
     verifiedLiveOperandOutcomes(resolved, evaluations, assignments)
-      ? operandCommitHistory(resolved, links, evidence.historyStart, dirtyFiles)
+      ? operandCommitHistory(resolved, links, evidence.historyStart, dirtyFiles, whole.range)
       : undefined;
   return {
     expansion,
     cursorWrite,
     operandHistory,
+    resolved,
     match(temporal: ReturnType<typeof buildTemporalTrace>) {
       const writers = new Map<string, RecordedWriter | RecordedWordAttribution>();
       const callbacks = new Map<string, number>();
@@ -6057,6 +6325,7 @@ export async function prepareLiveWriteTrace(
         if (
           point.signal !== target.id ||
           point.initialSample ||
+          point.unorderedMembers ||
           point.sampleOnly ||
           point.executionOnly
         )
@@ -6168,6 +6437,7 @@ type LiveSourceStatement = {
   processId?: string;
   kind: string;
   source: SourceStatement;
+  targetRange?: readonly [number, number];
 };
 
 function coversLiveWriters(
@@ -6198,7 +6468,7 @@ function coversLiveWriters(
   )
     return false;
   const matched = new Set<number>();
-  for (const { statementId, processId, source, kind } of statements) {
+  for (const { statementId, processId, source, kind, targetRange } of statements) {
     if (
       !statementId ||
       !processId ||
@@ -6209,6 +6479,9 @@ function coversLiveWriters(
       return false;
     const candidates = drivers.flatMap((driver, index) => {
       const { uri, range } = driver.location;
+      // Components of a single packed assignment share the operator location.
+      if (targetRange && (driver.targetRange?.[0] !== targetRange[0] ||
+          driver.targetRange?.[1] !== targetRange[1])) return [];
       return driver.kind === kind &&
         uri.startsWith("file:") &&
         source.file === fileURLToPath(uri) &&
@@ -6355,6 +6628,28 @@ function committedSelectionValue(
   return normalizeBits(commit.value, root.width);
 }
 
+// The last commit on a packed bus may have updated a different lane.
+// Project a cursor only from commits that actually include the requested bit.
+function lastSelectionCommit(
+  recording: Awaited<ReturnType<typeof readExecutionEvidence>>,
+  bit?: number,
+) {
+  const latest = recording.cursor?.latestCommit;
+  if (!latest || unobservedWriteMayAffect(latest.targetRange, bit)) return latest;
+  return recording.events.findLast(event =>
+    event.kind === "assignment-committed" && unobservedWriteMayAffect(event.targetRange, bit));
+}
+
+export function recordedSelectionCommit(
+  recording: Awaited<ReturnType<typeof readExecutionEvidence>>,
+  root: Pick<TraceObservation, "bit" | "range" | "projected" | "width"> | undefined,
+) {
+  const commit = lastSelectionCommit(recording, root?.projected ? root.bit : undefined);
+  if (!commit || !root?.projected) return commit;
+  const value = committedSelectionValue(commit, root);
+  if (value !== undefined) return { ...commit, value };
+}
+
 export function recordedCursorWrite(
   trace: VideTrace,
   evidence: Awaited<ReturnType<typeof readTraceObservations>>,
@@ -6376,18 +6671,12 @@ export function recordedCursorWrite(
   );
   if (root?.status !== "observed" || !root.value) return;
 
-  const overlapsRoot = (event: ResolvedEvent) =>
-    !root.projected ||
-    root.bit === undefined ||
-    !event.targetRange ||
-    rangeWithin([root.bit, root.bit], event.targetRange);
-  const selected = overlapsRoot(latest) ? latest : recording.events.findLast(
-    (event) => event.kind === "assignment-committed" && overlapsRoot(event),
-  );
+  const bit = root.projected ? root.bit : undefined;
+  const selected = lastSelectionCommit(recording, bit);
   if (!selected) return;
   const slot = recording.events.filter(({ tick }) => tick === selected.tick);
   const commits = slot.filter((event) =>
-    event.kind === "assignment-committed" && overlapsRoot(event),
+    event.kind === "assignment-committed" && unobservedWriteMayAffect(event.targetRange, bit),
   ).reverse();
   if (!commits.length) commits.push(selected);
   const selectedTick = BigInt(selected.tick);
@@ -6422,6 +6711,18 @@ export function recordedCursorWrite(
       .filter(({ kind }) => kind === "assignment-evaluated")
       .map((event) => [event.ordinal, event]),
   );
+  if (multiple && !root.projected && root.range && !callbacks.length &&
+      commits.every(commit => commit.targetRange)) {
+    const before = stableOperand(root, selected.tick)?.bits;
+    if (before !== root.value || slot.some(event => event.kind === "assignment-unobserved"))
+      return;
+    const slotEvaluations = new Map(slot.filter(event => event.kind === "assignment-evaluated")
+      .map(event => [event.ordinal, event]));
+    const packed = matchPackedWrites(
+      before, root.value, root.range, undefined, commits, slotEvaluations, assignments,
+    );
+    if (packed) return packedCursorWrite(selected.tick, root.value, packed, slot, dirtySources);
+  }
   const writers: RecordedWriter[] = [];
   for (const commit of commits) {
     const nonblocking =
@@ -6522,6 +6823,7 @@ export function recordedOperandHistory(
   recording: Awaited<ReturnType<typeof readExecutionEvidence>>,
   links: ReturnType<typeof linkExecutionAssignments>,
   dirtySources?: ReadonlySet<string>,
+  observedRange?: TraceObservation["range"],
 ) {
   const declared = recording.coverage.declared;
   if (
@@ -6534,7 +6836,7 @@ export function recordedOperandHistory(
   if (recording.coverage.status !== "complete" &&
       !recording.events.some(({ kind }) => kind === "assignment-unobserved"))
     return;
-  return operandCommitHistory(recording.events, links, declared.start, dirtySources);
+  return operandCommitHistory(recording.events, links, declared.start, dirtySources, observedRange);
 }
 
 function operandCommitHistory(
@@ -6542,6 +6844,7 @@ function operandCommitHistory(
   links: ReturnType<typeof linkExecutionAssignments>,
   start: string,
   dirtySources?: ReadonlySet<string>,
+  observedRange?: TraceObservation["range"],
 ) {
   const commits = events.filter(
     (event) => event.kind === "assignment-committed",
@@ -6549,10 +6852,10 @@ function operandCommitHistory(
   const unobserved = events.filter(
     (event) => event.kind === "assignment-unobserved",
   );
-  const layout = commits.find(
+  const recordedRange = commits.find(
     ({ targetPackedRange }) => targetPackedRange,
   )?.targetPackedRange;
-  const width = layout && Math.abs(layout[0] - layout[1]) + 1;
+  const width = recordedRange && Math.abs(recordedRange[0] - recordedRange[1]) + 1;
   if (
     commits.some(
       (event) =>
@@ -6564,10 +6867,10 @@ function operandCommitHistory(
           !event.targetRange &&
           event.value.length !== width) ||
         (event.targetRange &&
-          (!layout || !rangeWithin(event.targetRange, layout))) ||
+          (!recordedRange || !rangeWithin(event.targetRange, recordedRange))) ||
         (event.targetPackedRange &&
-          (event.targetPackedRange[0] !== layout?.[0] ||
-            event.targetPackedRange[1] !== layout?.[1])),
+          (event.targetPackedRange[0] !== recordedRange?.[0] ||
+            event.targetPackedRange[1] !== recordedRange?.[1])),
     )
   )
     return;
@@ -6579,9 +6882,13 @@ function operandCommitHistory(
   );
   return (tick: string, ordinal: number, value: string, bit?: number) => {
     const time = BigInt(tick);
+    // Whole-variable probes omit targetPackedRange. A projected read can
+    // use the bound waveform's layout when every store has that full width.
+    const layout = recordedRange ?? (bit !== undefined ? observedRange : undefined);
     if (
       time < BigInt(start) ||
-      (width !== undefined && value.length !== width) ||
+      (layout && value.length !== Math.abs(layout[0] - layout[1]) + 1) ||
+      (!recordedRange && layout && commits.some(event => event.value.length !== value.length)) ||
       (bit !== undefined && (!layout || !rangeWithin([bit, bit], layout)))
     )
       return;
@@ -6694,6 +7001,7 @@ export function executionMermaidPages(evidence: {
   events: readonly ResolvedEvent[];
 }) {
   const graph = createMermaidFlowchart();
+  const tags = observedNbaTags(evidence.events);
   const processSteps = new Map<string, ExecutionEvent>();
   const visible = new Map(
     evidence.events.map((event) => [event.ordinal, event]),
@@ -6707,6 +7015,7 @@ export function executionMermaidPages(evidence: {
   }
   let lastCommit: number | undefined;
   for (const event of evidence.events) {
+    const site = event.source ?? event.statementSite;
     const label = [
       event.tick,
       event.ordinal,
@@ -6716,12 +7025,8 @@ export function executionMermaidPages(evidence: {
       event.attemptedTargetRange &&
         "attempted [" + event.attemptedTargetRange.join(":") + "]",
       event.signal && event.instance + "." + event.signal,
-      event.kind !== "signal-value-changed" ? event.statementId : undefined,
-      event.statementSite &&
-        path.basename(event.statementSite.file) +
-          ":" +
-          event.statementSite.line,
-      event.value,
+      site ? `${path.basename(site.file)}:${site.line}` : event.statementId,
+      event.kind === "nba-tag-observed" ? "target readback " + event.value : event.value,
       event.rhsSample && "RHS at entry " + event.rhsSample,
       entryTargetText(event),
     ]
@@ -6731,6 +7036,7 @@ export function executionMermaidPages(evidence: {
   }
   const lastSignalChanges = new Map<string, number>();
   let lastCallback: { signal: string; ordinal: number } | undefined;
+  let lastTag: ExecutionEvent | undefined;
   let previous: ResolvedEvent | undefined;
   for (const event of evidence.events) {
     const node = "e" + event.ordinal;
@@ -6753,6 +7059,15 @@ export function executionMermaidPages(evidence: {
       );
     previous = event;
     if (event.kind === "assignment-entered") continue;
+    if (event.kind === "nba-tag-observed") {
+      const evaluation = event.taggedEvaluationOrdinal!;
+      if (tags.get(evaluation) === event)
+        graph.edge("e" + evaluation, node, "NBA site tag", true);
+      if (lastTag?.tick === event.tick)
+        graph.edge("e" + lastTag.ordinal, node, "next tag callback", true);
+      lastTag = event;
+      continue;
+    }
     if (event.kind === "signal-value-changed") {
       const signal = JSON.stringify([event.instance, event.signal]);
       const previous = lastSignalChanges.get(signal);

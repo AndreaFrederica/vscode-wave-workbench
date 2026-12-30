@@ -4,8 +4,12 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import { randomUUID } from "node:crypto";
+import { setImmediate } from "node:timers/promises";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
+import { reportSourceLinks } from "./trace-markdown";
 import {
   selectTracePathNodes,
+  temporalEvidencePages,
   traceGraphPaths,
   tracePathReport,
 } from "./rtl-trace-path";
@@ -20,17 +24,22 @@ import {
   staticPathReport,
   type StaticPathGraph,
 } from "./rtl-static-path";
+import { createSignalLinks, staticEvidencePages, type StaticSignalLookup } from "./rtl-static-evidence";
 import {
   appendContinuationReport,
   automaticTraceContinuationLimit,
+  continuationLink,
   continuationMermaidPages,
   continuationReport,
+  continuationReportParts,
   combinedTemporalMermaid,
+  combinedTemporalMermaidPages,
   mergeTemporalContinuationGraph,
   followTemporalFrontier,
   TraceContextChanged,
   traceContinuationTimeout,
   traceReport,
+  type TraceSourceLink,
   type TraceDirection,
   type VideTrace,
   type ContinuationTrace,
@@ -42,10 +51,12 @@ import {
   mergedStaticMermaid,
   staticContinuationMermaid,
   staticContinuationReport,
+  staticContinuationReportParts,
   summarizeStaticWalk,
   type StaticWalk,
 } from "./rtl-static-continuations";
 import {
+  compactTemporalSources,
   staticGraphSnapshot,
   temporalGraphSnapshot,
   traceGraphPage,
@@ -55,11 +66,14 @@ import { mermaidOutput } from "./trace-mermaid";
 import type { AnalysisView } from "./wave-analysis-types";
 import type { TraceRequestProject } from "./wave-analysis-projects";
 import type { AnalysisBindings } from "./wave-analysis-bindings";
+import type { XEvidence } from "./wave-x-causes";
+
+type SignalTimingTrace = ContinuationTrace & { xEvidence?: XEvidence };
 
 type TraceContinuationState = {
   root: TemporalContinuation;
-  initial: ContinuationTrace;
-  rootReport: () => string;
+  initial: SignalTimingTrace;
+  rootReport: (link?: TraceSourceLink) => string;
   walk: ContinuationWalk;
   assertCurrent: () => Promise<void>;
   defaultHistoryStart?: string;
@@ -69,20 +83,23 @@ type TraceContinuationState = {
     requestProject: TraceRequestProject,
   ) => Promise<ContinuationTrace>;
 };
-type StaticContinuationState = Awaited<
-  ReturnType<AnalysisBindings<AnalysisView>["createStaticWalk"]>
+type StaticContinuationState = Pick<
+  Awaited<ReturnType<AnalysisBindings<AnalysisView>["createStaticWalk"]>>,
+  "run" | "assertCurrent"
 > & {
   kind: "static";
   root: string;
   initial: VideTrace;
   direction: TraceDirection;
   walk: StaticWalk;
+  sessionId?: string;
 };
 
 // A single request can visit many shallow frontiers while preserving the existing resume protocol.
 export function continuationLimit(
   args: Record<string, unknown>,
   fallback?: number,
+  automaticLimit = automaticTraceContinuationLimit,
 ) {
   const requested = args.followContinuations as number | undefined;
   const minimum = fallback === undefined ? 0 : 1;
@@ -96,7 +113,7 @@ export function continuationLimit(
       throw Error(
         "Choose either followAllContinuations or followContinuations.",
       );
-    return automaticTraceContinuationLimit;
+    return automaticLimit;
   }
   return requested ?? fallback;
 }
@@ -108,29 +125,150 @@ function continuationSections(walk: StaticWalk | ContinuationWalk) {
   };
 }
 
-export function createTraceGraphs() {
-  type RetainedContinuation = (
-    | (TraceContinuationState & { kind: "temporal" })
-    | (StaticContinuationState & { instance: string })
-  ) & {
-    waveform: string;
-    busy?: boolean;
-  };
+type RetainedContinuation = (
+  | (TraceContinuationState & { kind: "temporal" })
+  | (StaticContinuationState & { instance: string })
+) & {
+  waveform?: string;
+  busy?: boolean;
+};
+
+// Preserve the graph-page protocol's Unicode character limit without first
+// joining hundreds of megabytes of continuation prose into a single string.
+function* reportChunks(parts: Iterable<string>) {
+  let pending = "";
+  for (const part of parts) {
+    pending += part;
+    if (pending.length <= 32768) continue;
+    const batch = pending.match(/[\s\S]{1,32768}/gu)!;
+    pending = batch.pop()!;
+    yield* batch;
+  }
+  if (pending) yield pending;
+}
+
+// The MCP page count must be exact, even for a random first offset. Keep
+// small reports as strings and inflate only the requested pages of long ones.
+// Markdown is chunked by character count. Each diagram occupies its own page.
+class TextPages implements Iterable<string> {
+  private readonly pages: (string | Buffer)[] = [];
+  private chunks?: Iterator<string>;
+  private failure?: Error;
+
+  constructor(parts: Iterable<string>) {
+    this.chunks = parts[Symbol.iterator]();
+  }
+
+  get length() {
+    return this.pages.length;
+  }
+
+  at(index: number) {
+    const item = this.pages[index];
+    return typeof item === "string"
+      ? item
+      : inflateRawSync(item).toString("utf16le");
+  }
+
+  private append() {
+    if (this.failure) throw this.failure;
+    if (!this.chunks) return;
+    try {
+      const next = this.chunks.next();
+      if (next.done) {
+        this.chunks = undefined;
+        return;
+      }
+      const text = next.value;
+      if (this.pages.length < 32) this.pages.push(text);
+      else {
+        const data = deflateRawSync(Buffer.from(text, "utf16le"), { level: 1 });
+        // Detach from zlib's much larger scratch buffer.
+        this.pages.push(Buffer.from(data));
+      }
+      return text;
+    } catch (error) {
+      // A throwing generator is closed. Its partial output is never a report.
+      this.pages.length = 0;
+      this.failure = error instanceof Error ? error : new Error(String(error));
+      throw this.failure;
+    }
+  }
+
+  // Callers can share an in-progress index. Cancelling one reader leaves
+  // already indexed pages available to another reader of this snapshot.
+  advance(until = Infinity) {
+    do {
+      if (this.append() === undefined) return true;
+    } while (performance.now() < until);
+    return false;
+  }
+
+  async index(operation: AbortSignal) {
+    operation.throwIfAborted();
+    while (!this.advance(performance.now() + 10)) {
+      await setImmediate();
+      operation.throwIfAborted();
+    }
+    operation.throwIfAborted();
+  }
+
+  *[Symbol.iterator]() {
+    for (let index = 0; ; index++) {
+      const text = index < this.length ? this.at(index) : this.append();
+      if (text === undefined) return;
+      yield text;
+    }
+  }
+}
+
+type GraphSections = Record<string, readonly unknown[] | TextPages> & {
+  report?: TextPages;
+  mermaid?: TextPages;
+};
+
+type StaticSnapshot = {
+  graph: StaticPathGraph;
+  direction: TraceDirection;
+  bitExpressions?: Parameters<typeof staticBitPaths>[5];
+  bitEdges?: ReturnType<typeof staticBitPaths>["edges"];
+  evidence?: ReturnType<typeof staticEvidencePages>;
+};
+
+// Keep a signal report's three snapshots together while its asynchronous
+// walks and exports are running. Only publish successful batches.
+export function createTraceStorage(options?: { linkSignals: boolean }) {
   const retained = new Map<string, RetainedContinuation>();
   const graphs = new Map<
     string,
     {
-      sections: Record<string, readonly unknown[]>;
+      sections: GraphSections;
       temporal?: Parameters<typeof traceGraphPaths>[0];
-      staticTrace?: {
-        graph: StaticPathGraph;
-        direction: TraceDirection;
-        bitExpressions?: Parameters<typeof staticBitPaths>[5];
-      };
-      mermaid: () => readonly string[];
-      report: () => readonly string[];
+      evidence?: ReturnType<typeof temporalEvidencePages>;
+      staticLinks?: StaticSignalLookup;
+      staticTrace?: StaticSnapshot;
+      mermaid: () => TextPages;
+      reportParts: () => Iterable<string>;
     }
   >();
+  const links = options?.linkSignals ? createSignalLinks() : undefined;
+  return { retained, graphs, links };
+}
+
+export function createTraceGraphs(storage = createTraceStorage(), directory?: string) {
+  const { retained, graphs } = storage;
+  const link = directory ? reportSourceLinks(directory) : undefined;
+  function trim() {
+    while (graphs.size > 4) graphs.delete(graphs.keys().next().value!);
+    if (retained.size <= 4) return;
+    const idle = [...retained].filter(([, entry]) => !entry.busy);
+    for (const [cursor] of idle.slice(0, -4)) retained.delete(cursor);
+  }
+  function publish(batch: ReturnType<typeof createTraceStorage>) {
+    for (const [cursor, graph] of batch.graphs) graphs.set(cursor, graph);
+    for (const [cursor, state] of batch.retained) retained.set(cursor, state);
+    trim();
+  }
   function saveGraph(
     snapshot:
       | ReturnType<typeof staticGraphSnapshot>
@@ -138,36 +276,47 @@ export function createTraceGraphs() {
     options: {
       format: unknown;
       fullReport: boolean;
+      xEvidence?: XEvidence;
       temporal?: Parameters<typeof traceGraphPaths>[0];
-      staticTrace?: {
-        graph: StaticPathGraph;
-        direction: TraceDirection;
-        bitExpressions?: Parameters<typeof staticBitPaths>[5];
-      };
-      mermaid: () => string[];
-      report: (pages: () => string[]) => string;
+      staticTrace?: StaticSnapshot;
+      mermaid: () => Iterable<string>;
+      report: (pages: () => Iterable<string>) => Iterable<string>;
     },
     walk?: StaticWalk | ContinuationWalk,
   ) {
-    const sections: Record<string, readonly unknown[]> = {
+    const sections: GraphSections = {
       ...snapshot.sections,
+      ...(options.xEvidence && {
+        xCauses: options.xEvidence.causes,
+        xGaps: options.xEvidence.gaps,
+        ...(options.xEvidence.driverChanges && { xDriverChanges: options.xEvidence.driverChanges }),
+      }),
       ...(walk ? continuationSections(walk) : {}),
     };
-    let pages: string[] | undefined;
-    const mermaid = () => (pages ??= options.mermaid());
-    const report = () =>
-      options.report(mermaid).match(/[\s\S]{1,32768}/gu) ?? [];
-    if (options.format === "mermaid") sections.mermaid = mermaid();
-    if (options.fullReport) sections.report = report();
-    if (graphs.size >= 4) graphs.delete(graphs.keys().next().value!);
+    let pages: TextPages | undefined;
+    const mermaid = () => (pages ??= new TextPages(options.mermaid()));
+    const reportParts = () => {
+      const report = options.report(mermaid);
+      return typeof report === "string" ? [report] : report;
+    };
+    if (options.format === "mermaid") {
+      sections.mermaid = mermaid();
+      sections.mermaid.advance();
+    }
+    if (options.fullReport) {
+      sections.report = new TextPages(reportChunks(reportParts()));
+      sections.report.advance();
+    }
     const graphCursor = process.pid + "." + randomUUID();
     graphs.set(graphCursor, {
       sections,
       mermaid,
-      report,
+      reportParts,
       temporal: options.temporal,
+      staticLinks: options.temporal && storage.links?.get,
       staticTrace: options.staticTrace,
     });
+    trim();
     return {
       graphCursor,
       kind: snapshot.kind,
@@ -186,13 +335,9 @@ export function createTraceGraphs() {
       state.walk.stopReasons.includes("contextChanged")
     )
       return undefined;
-    if (retained.size >= 4) {
-      const replace = [...retained].find(([, entry]) => !entry.busy);
-      if (!replace) return undefined;
-      retained.delete(replace[0]);
-    }
     const cursor = process.pid + "." + randomUUID();
     retained.set(cursor, state);
+    trim();
     return cursor;
   };
   const continuationOutput = (
@@ -221,11 +366,44 @@ export function createTraceGraphs() {
         : undefined,
     };
   };
+  function pagedStatic(
+    initial: VideTrace,
+    direction: TraceDirection,
+    signal: string,
+    rootReport: (link?: TraceSourceLink) => string,
+    args: Record<string, unknown>,
+    walk?: StaticWalk,
+  ) {
+    const bitExpressions = new Map();
+    const graph = mergeStaticContinuationGraph(initial, walk, bitExpressions);
+    return saveGraph(
+      staticGraphSnapshot(graph),
+      {
+        format: args.format,
+        fullReport: args.detail === "full",
+        staticTrace: { graph, direction, bitExpressions },
+        mermaid: () => mergedStaticMermaid(graph),
+        *report(pages) {
+          const root = rootReport(link);
+          yield walk ? continuationLink(root, "Static trace continuations") : root;
+          if (walk)
+            yield* staticContinuationReportParts(
+              direction,
+              walk,
+              staticContinuationMermaid(signal, walk),
+              pages(),
+              link,
+            );
+        },
+      },
+      walk,
+    );
+  }
   function pagedTemporal(
-    initial: ContinuationTrace,
+    initial: SignalTimingTrace,
     format: unknown,
     fullReport: boolean,
-    rootReport: () => string,
+    rootReport: (link?: TraceSourceLink) => string,
     continuation?: { root: TemporalContinuation; walk: ContinuationWalk },
   ) {
     const walk = continuation?.walk ?? {
@@ -234,29 +412,96 @@ export function createTraceGraphs() {
       remaining: [],
       stopReasons: [],
     };
-    const graph = mergeTemporalContinuationGraph(initial, walk);
+    const graph = mergeTemporalContinuationGraph(initial, walk, storage.links?.observe);
+    compactTemporalSources(graph);
     return saveGraph(
       temporalGraphSnapshot(graph),
       {
         format,
         fullReport,
+        xEvidence: initial.xEvidence,
         temporal: graph,
-        mermaid: () => combinedTemporalMermaid(graph),
-        report: (pages) =>
-          appendContinuationReport(
-            rootReport(),
-            continuation &&
-              continuationReport(
-                walk,
-                continuationMermaidPages(continuation.root, walk),
-                graph,
-                undefined,
-                pages(),
-              ),
-          ),
+        mermaid: () => combinedTemporalMermaidPages(graph),
+        *report(pages) {
+          const root = rootReport(link);
+          yield continuation ? continuationLink(root, "Trace continuations") : root;
+          if (continuation)
+            yield* continuationReportParts(
+              walk,
+              continuationMermaidPages(continuation.root, walk),
+              graph,
+              undefined,
+              pages(),
+              link,
+            );
+        },
       },
       continuation?.walk,
     );
+  }
+
+  function getGraph(graphCursor: string) {
+    const graph = graphs.get(graphCursor);
+    if (!graph)
+      throw Error("This trace graph cursor is unavailable. Start a new trace.");
+    graphs.delete(graphCursor);
+    graphs.set(graphCursor, graph);
+    return graph;
+  }
+
+  function sectionPages(graph: ReturnType<typeof getGraph>, section: "report" | "mermaid") {
+    return (graph.sections[section] ??= section === "mermaid"
+      ? graph.mermaid()
+      : new TextPages(reportChunks(graph.reportParts())));
+  }
+
+  // Background exports need both documents. Finish each direction before
+  // starting the next and drop the generators that capture all local traces.
+  // The merged graph and any separately retained resume state stay available.
+  async function prepareExport(graphCursor: string, operation: AbortSignal) {
+    const graph = getGraph(graphCursor);
+    const diagrams = sectionPages(graph, "mermaid");
+    const report = sectionPages(graph, "report");
+    await diagrams.index(operation);
+    await report.index(operation);
+    graph.mermaid = () => diagrams;
+    graph.reportParts = () => report;
+  }
+
+  async function readGraph(
+    name: string,
+    args: Record<string, unknown>,
+    operation: AbortSignal,
+  ) {
+    const { section } = args;
+    if (args.stepOffset !== undefined && section !== "evidencePaths")
+      throw Error("stepOffset applies only to the evidencePaths section.");
+    if (args.nodeId !== undefined && section !== "inputs" && section !== "consumers" && section !== "gaps")
+      throw Error("nodeId applies only to the inputs, consumers and gaps sections.");
+    if (name !== "wave_trace_graph_page" || (section !== "report" && section !== "mermaid"))
+      return queryGraph(name, args, operation);
+    operation.throwIfAborted();
+    const graphCursor = String(args.graphCursor);
+    const graph = getGraph(graphCursor);
+    const pages = sectionPages(graph, section);
+    await pages.index(operation);
+    return graphPage(graphCursor, section, pages, args);
+  }
+
+  function graphPage(
+    graphCursor: string,
+    section: string,
+    data: Parameters<typeof traceGraphPage>[0],
+    args: Record<string, unknown>,
+  ) {
+    const page = traceGraphPage(data, Number(args.offset ?? 0), Number(args.limit ?? 64));
+    return { graphCursor, section, ...page };
+  }
+
+  function timingEvidence(graphCursor: string, operation: AbortSignal) {
+    const graph = getGraph(graphCursor);
+    if (!graph.temporal) throw Error("Select a time graph snapshot.");
+    return graph.evidence ??= temporalEvidencePages(graph.temporal, operation, graph.staticLinks);
   }
 
   function queryGraph(
@@ -266,14 +511,14 @@ export function createTraceGraphs() {
   ) {
     operation.throwIfAborted();
     const graphCursor = String(args.graphCursor);
-    const graph = graphs.get(graphCursor);
-    if (!graph)
-      throw Error("This trace graph cursor is unavailable. Start a new trace.");
+    const graph = getGraph(graphCursor);
     if (name === "wave_trace_graph_path") {
       const mode = args.mode === "all" ? "all" : "shortest";
       const ids = (args.nodeIds as number[] | undefined) ?? [];
       const selectors = (args.nodeSelectors as unknown[] | undefined) ?? [];
       if (graph.staticTrace) {
+        if (graph.staticTrace.bitEdges)
+          throw Error("Use the parent static graph to select another bit path.");
         const { graph: parent, direction, bitExpressions } = graph.staticTrace;
         if (selectors.some(isBitPathSelector)) {
           if (ids.length)
@@ -294,8 +539,9 @@ export function createTraceGraphs() {
           const graphSnapshot = saveGraph(bitSnapshot, {
             format: args.format,
             fullReport: args.detail === "full",
+            staticTrace: { graph: result.graph, direction, bitEdges: result.edges },
             mermaid: () => staticBitMermaid(result),
-            report: (pages) => staticBitReport(result, pages()),
+            report: (pages) => staticBitReport(result, pages(), directory),
           });
           return {
             graphSnapshot,
@@ -320,7 +566,7 @@ export function createTraceGraphs() {
           fullReport: args.detail === "full",
           staticTrace: { graph: focused, direction, bitExpressions },
           mermaid: () => mergedStaticMermaid(focused),
-          report: (pages) => staticPathReport(selection, direction, pages()),
+          report: (pages) => staticPathReport(selection, direction, pages(), directory),
         });
         return {
           graphSnapshot,
@@ -354,8 +600,8 @@ export function createTraceGraphs() {
         format: args.format,
         fullReport: args.detail === "full",
         temporal: focused,
-        mermaid: () => combinedTemporalMermaid(focused),
-        report: (pages) => tracePathReport(selection, pages()),
+        mermaid: () => combinedTemporalMermaidPages(focused),
+        report: (pages) => tracePathReport(selection, pages(), directory),
       });
       return {
         graphSnapshot,
@@ -366,16 +612,77 @@ export function createTraceGraphs() {
     }
     const section = String(args.section);
     const { sections } = graph;
-    if (section === "mermaid" || section === "report")
-      sections[section] ??= graph[section]();
+    if (section === "inputs" || section === "consumers" || (section === "gaps" && args.nodeId !== undefined)) {
+      if (typeof args.nodeId !== "number")
+        throw Error("Select a nodeId to read its connections.");
+      const snapshot = graph.staticTrace;
+      const evidence = snapshot
+        ? (snapshot.evidence ??= staticEvidencePages(snapshot.graph, snapshot.bitEdges, operation))
+        : timingEvidence(graphCursor, operation);
+      const records = evidence.adjacent(args.nodeId, section, operation);
+      const page = graphPage(graphCursor, section, records, args);
+      const staticSignals = graph.temporal && graph.staticLinks?.(graph.temporal.nodes[args.nodeId]);
+      return {
+        ...page,
+        nodeId: args.nodeId,
+        ...(staticSignals && { staticSignals }),
+        ...("references" in records && records.references && {
+          references: records.references(page.offset, page.items.length),
+        }),
+      };
+    }
+    if ((section === "endpoints" || section === "evidencePaths") && graph.temporal) {
+      const offset = args.stepOffset ?? 0;
+      if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+        throw Error("Invalid path step offset.");
+      const evidence = timingEvidence(graphCursor, operation);
+      const records = section === "endpoints" ? evidence.endpoints : evidence.evidencePaths(offset, operation);
+      return graphPage(graphCursor, section, records, args);
+    }
+    if (section === "mermaid" || section === "report") {
+      const pages = sectionPages(graph, section);
+      if (pages instanceof TextPages) pages.advance();
+    }
     if (!Object.hasOwn(sections, section))
       throw Error("This section is unavailable in the graph snapshot.");
-    const page = traceGraphPage(
-      sections[section],
-      Number(args.offset ?? 0),
-      Number(args.limit ?? 64),
-    );
-    return { graphCursor, section, ...page };
+    return graphPage(graphCursor, section, sections[section], args);
+  }
+
+  function available(cursor: string) {
+    const state = retained.get(cursor);
+    if (!state)
+      throw Error(
+        "This trace continuation cursor is unavailable. Start a new trace.",
+      );
+    if (state.busy) throw Error("This trace continuation is already running.");
+    return state;
+  }
+
+  // A failed export must leave the caller's cursor usable. Run the ordinary
+  // continuation in private storage until all files and source links are ready.
+  async function stageResume<T>(
+    cursor: string,
+    collect: (
+      draft: ReturnType<typeof createTraceStorage>,
+      verify: () => Promise<void>,
+    ) => Promise<T>,
+  ) {
+    const state = available(cursor);
+    const draft = createTraceStorage();
+    draft.retained.set(cursor, { ...state });
+    state.busy = true;
+    try {
+      const reply = await collect(draft, state.assertCurrent);
+      retained.delete(cursor);
+      publish(draft);
+      return reply;
+    } catch (error) {
+      if (error instanceof TraceContextChanged) retained.delete(cursor);
+      throw error;
+    } finally {
+      state.busy = false;
+      trim();
+    }
   }
 
   async function resume(
@@ -385,12 +692,7 @@ export function createTraceGraphs() {
     pagedGraph: boolean,
   ) {
     const cursor = String(args.continuationCursor);
-    const state = retained.get(cursor);
-    if (!state)
-      throw Error(
-        "This trace continuation cursor is unavailable. Start a new trace.",
-      );
-    if (state.busy) throw Error("This trace continuation is already running.");
+    const state = available(cursor);
     const indices = args.frontierIndices as number[] | undefined;
     if (indices !== undefined) {
       if (
@@ -442,43 +744,22 @@ export function createTraceGraphs() {
         );
         await state.assertCurrent();
         operation.throwIfAborted();
-        const bitExpressions = pagedGraph ? new Map() : undefined;
-        const graph = mergeStaticContinuationGraph(
-          state.initial,
-          walk,
-          bitExpressions,
-        );
-        const fullReport = reportOnly || args.detail === "full";
-        const buildReport = (pages: () => string[]) =>
-          appendContinuationReport(
-            traceReport(state.initial, state.direction, state.root),
-            staticContinuationReport(
-              state.direction,
-              walk,
-              staticContinuationMermaid(state.root, walk),
-              pages(),
-            ),
-          );
+        const rootReport = (source?: TraceSourceLink) =>
+          traceReport(state.initial, state.direction, state.root, undefined, undefined, source);
         if (pagedGraph) {
-          const graphSnapshot = saveGraph(
-            staticGraphSnapshot(graph),
-            {
-              format: args.format,
-              fullReport,
-              staticTrace: {
-                graph,
-                direction: state.direction,
-                bitExpressions,
-              },
-              mermaid: () => mergedStaticMermaid(graph),
-              report: buildReport,
-            },
+          const graphSnapshot = pagedStatic(
+            state.initial,
+            state.direction,
+            state.root,
+            rootReport,
+            args,
             walk,
           );
           retained.delete(cursor);
           return {
             output: "paged",
             waveform: state.waveform,
+            sessionId: state.sessionId,
             signal: state.root,
             instance: state.instance,
             direction: state.direction,
@@ -495,11 +776,23 @@ export function createTraceGraphs() {
             },
           };
         }
+        const graph = mergeStaticContinuationGraph(state.initial, walk);
+        const fullReport = reportOnly || args.detail === "full";
         const graphMermaid =
           fullReport || args.format === "mermaid"
             ? mergedStaticMermaid(graph)
             : [];
-        const report = fullReport ? buildReport(() => graphMermaid) : undefined;
+        const report = fullReport
+          ? appendContinuationReport(
+              rootReport(),
+              staticContinuationReport(
+                state.direction,
+                walk,
+                staticContinuationMermaid(state.root, walk),
+                graphMermaid,
+              ),
+            )
+          : undefined;
         const diagrams =
           args.format === "mermaid"
             ? mermaidOutput("staticContinuationGraphMermaid", graphMermaid)
@@ -508,6 +801,7 @@ export function createTraceGraphs() {
         return {
           output: reportOnly ? "report" : "graph",
           waveform: state.waveform,
+          sessionId: state.sessionId,
           signal: state.root,
           instance: state.instance,
           direction: state.direction,
@@ -622,16 +916,38 @@ export function createTraceGraphs() {
       throw error;
     } finally {
       state.busy = false;
+      trim();
     }
   }
 
   return {
     saveGraph,
+    prepareExport,
+    connectSignals(upstream?: string, downstream?: string) {
+      storage.links?.connect(
+        upstream ? getGraph(upstream).staticTrace?.graph : undefined,
+        downstream ? getGraph(downstream).staticTrace?.graph : undefined,
+      );
+    },
+    timingEvidence,
+    publish,
+    diagramPages: (graphCursor: string) => getGraph(graphCursor).mermaid(),
+    reportParts: (graphCursor: string) => getGraph(graphCursor).reportParts(),
+    combined(graphCursor: string) {
+      const graph = graphs.get(graphCursor);
+      return {
+        combined: graph?.temporal,
+        combinedStatic: graph?.staticTrace?.graph,
+      };
+    },
     retain,
     continuationOutput,
+    pagedStatic,
     pagedTemporal,
     queryGraph,
+    readGraph,
     resume,
+    stageResume,
   };
 }
 

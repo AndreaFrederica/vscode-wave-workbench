@@ -13,12 +13,17 @@ import type {
   TraceRequestProject,
 } from "./wave-analysis-projects";
 import type { AnalysisBindings } from "./wave-analysis-bindings";
-import type { AnalysisContext } from "./wave-analysis-context";
+import type { AnalysisContext, LiveContext } from "./wave-analysis-context";
 import type { AnalysisDesign } from "./wave-analysis-design";
-import { createTraceGraphs } from "./wave-analysis-graphs";
+import { createTraceGraphs, createTraceStorage } from "./wave-analysis-graphs";
+import { exportResumedTrace, exportSignalReport } from "./wave-signal-export";
 import { createTraceTool } from "./wave-analysis-trace-tool";
+import { traceSignalReport, type PresentSignalTrace } from "./wave-signal-report";
+import type { createTraceJobs, TraceJobProgress } from "./wave-trace-jobs";
+import type { createStaticTools } from "./wave-static-tools";
+import { summarizeDriverContributors, summarizeDrivers, traceDriverTarget } from "./wave-active-drivers";
 import { firstUnknown, packedUnknownOnsets, unknownOnsets, unknownPessimism, unknownTraceCandidates, type UnknownOnsetPosition } from "./wave-trace-unknown";
-import { declaredSignalName, traceSignalScope, type staticTraceCoverage, type VideTrace } from "./rtl-trace";
+import { declaredSignalName, traceContinuationTimeout, traceSignalName, traceSignalPath, traceSignalScope, type staticTraceCoverage, type VideTrace } from "./rtl-trace";
 import { tracePackedSelection } from "./rtl-trace-observations";
 import { findSignal } from "./signal-lookup";
 import { findPackedFragments, type PackedWaveFragment } from "./wave-compare";
@@ -27,11 +32,13 @@ import { coordinateEndpoint, packedBitCoverage, packedCoordinatesAtOffset, packe
 import { traceDesignScope } from "./wave-analysis-static";
 import type { Signal } from "./shared/protocol";
 import type { ObservedContext } from "./wave-analysis-observations";
-import { contentionByTimeRange, reportXCauses, type createXCausePages } from "./wave-x-causes";
+import { contentionByTimeRange, reportXCauses, type createXCausePages, type XEvidence } from "./wave-x-causes";
 import { readExecutionEvidence } from "./rtl-execution";
 import { resolve } from "node:path";
 import { clockObservationSignal, destinationClockEdges, observeClockCrossings } from "./wave-clock-observation";
 import type { applyClockSdc } from "./wave-clock-sdc";
+import { traceDownstream } from "./wave-downstream";
+import { femtosecondsPerTick, timeFs } from "./wave-time";
 
 type UnknownTrace = VideTrace & Pick<ObservedContext, "context" | "execution">;
 
@@ -60,6 +67,12 @@ type UnknownBitTrace = UnknownTraceEvidence & {
 type UnknownSummaryOnset = UnknownTraceEvidence & { observed: UnknownOnset; bitTraces?: UnknownBitTrace[] };
 type ReportedUnknownCause = UnknownCause & { kinds: string[] };
 export type UnknownContinuation = UnknownOnsetPosition & { signal: string };
+
+function driverSelector(args: Record<string, unknown>) {
+  if (typeof args.driverId === "string" && args.assignment === undefined) return args.driverId;
+  if (typeof args.assignment === "number" && args.driverId === undefined) return args.assignment;
+  throw Error("Specify either a driver ID or an assignment index.");
+}
 
 export type UnknownTraceSummary = {
   symptoms: (UnknownTraceEvidence & {
@@ -187,7 +200,7 @@ function unknownFanin(
       const signal = declarations.get(id);
       if (signal && !signal.parameterValue && !signal.instanceParameter && !signal.enumValue &&
           !signal.enumValueUnavailable && !signal.packageParameterValue && !signal.packageParameterValueUnavailable)
-        unmapped.add([traceSignalScope(signal), signal.name].filter(Boolean).join("."));
+        unmapped.add(traceSignalPath(signal));
       return;
     }
     mapped.add(path);
@@ -276,16 +289,18 @@ export function createAnalysisTools<V extends AnalysisView>(
   workspace: string,
   findView: (waveform?: unknown) => V | undefined,
   xCausePages: ReturnType<typeof createXCausePages>,
+  staticRtl: ReturnType<typeof createStaticTools>,
+  jobs: ReturnType<typeof createTraceJobs>,
   ensureDesign: (viewer: V) => Promise<unknown> = async () => {},
+  presentSignalTrace?: PresentSignalTrace<V>,
 ) {
-  const graphs = createTraceGraphs();
+  const sessionGraphs = createTraceGraphs(undefined, workspace);
   const queryTraceTool = createTraceTool(
     host,
     getLive,
     projects,
     bindings,
     evidence,
-    graphs,
     workspace,
   );
   async function request(
@@ -293,7 +308,11 @@ export function createAnalysisTools<V extends AnalysisView>(
     args: Record<string, unknown>,
     operation: AbortSignal,
     requestProject: TraceRequestProject,
+    graphs = sessionGraphs,
+    progress?: TraceJobProgress,
   ): Promise<unknown> {
+    if (name.startsWith("wave_static_"))
+      return staticRtl.request(name, args, operation, workspace);
     const viewer = findView(args.waveform);
     const pagedGraph =
       args.output === "paged" ||
@@ -306,13 +325,179 @@ export function createAnalysisTools<V extends AnalysisView>(
         "Paged graph output uses wave_trace_graph_page for page bounds.",
       );
     if (name === "wave_trace_graph_page" || name === "wave_trace_graph_path")
-      return graphs.queryGraph(name, args, operation);
-    if (name === "wave_trace_resume")
+      return graphs.readGraph(name, args, operation);
+    if (name === "wave_trace_resume") {
+      if (args.reportDirectory !== undefined)
+        return exportResumedTrace(workspace, args, graphs, operation, requestProject);
       return graphs.resume(args, operation, requestProject, pagedGraph);
+    }
+    if (name === "wave_trace_signal") {
+      if (args.sessionId === undefined) await viewer?.ready;
+      const storage = createTraceStorage({ linkSignals: true });
+      const batch = createTraceGraphs(storage, workspace);
+      const budget = progress?.continuationBudgetMs ?? Number(args.continuationBudgetMs ?? traceContinuationTimeout);
+      if (!progress && budget > traceContinuationTimeout)
+        throw Error("Use background tracing for a continuation budget over 100000 ms.");
+      const end = performance.now() + budget;
+      const deadline = AbortSignal.timeout(budget);
+      const show = (args.show === true || args.preview === true) && presentSignalTrace;
+      const queryPart = async (tool: string, params: Record<string, unknown>, output: typeof batch) => {
+        // Allocate the remaining time after indexing. Timing gets two shares,
+        // drivers and loads one each. A finished walk leaves its time to the next.
+        const timing = tool === "wave_live_trace" || tool === "wave_trace_context";
+        const later = Number(timing) + Number(tool !== "wave_trace_loads" && args.includeLoads !== false);
+        const shares = timing ? 2 : 1;
+        const walkDeadline = () => {
+          if (!later || deadline.aborted || args.maxStaticContinuations === 0) return deadline;
+          const ms = Math.floor((end - performance.now()) * shares / (shares + later));
+          return ms > 0 ? AbortSignal.any([deadline, AbortSignal.timeout(ms)]) : AbortSignal.abort();
+        };
+        requestProject.signalReportDeadline = walkDeadline;
+        const direction = timing ? "timing" : tool === "wave_trace_loads" ? "downstream" : "upstream";
+        requestProject.signalWalk = progress?.begin(direction);
+        const part = args.sessionId !== undefined
+          ? await staticRtl.traceGraph(params, direction === "downstream" ? "loads" : "drivers",
+              output, operation, walkDeadline, requestProject)
+          : await request(tool, params, operation, requestProject, output);
+        progress?.finish(direction, part);
+        if (progress && args.reportDirectory !== undefined) {
+          const snapshot = (part as { graphSnapshot?: { graphCursor: string } }).graphSnapshot;
+          if (snapshot) await output.prepareExport(snapshot.graphCursor, operation);
+        }
+        return part;
+      };
+      const collect = async (directory?: string) => {
+        const options = show || directory ? { ...args, detail: "full" } : args;
+        const output = directory ? createTraceGraphs(storage, directory) : batch;
+        const report = await traceSignalReport(
+          options, viewer, output, operation, directory ?? workspace,
+          (name, params) => queryPart(name, params, output),
+          args.liveSessionId !== undefined || args.mode === "live" ? getLive() : undefined,
+        );
+        await requestProject.assertSignalContext?.();
+        operation.throwIfAborted();
+        if (directory) progress?.exporting();
+        return report;
+      };
+      const { result: report, reportFiles } = args.reportDirectory === undefined
+        ? { result: await collect(), reportFiles: undefined }
+        : await exportSignalReport(workspace, args.reportDirectory, collect, batch,
+          operation, () => requestProject.assertSignalContext?.(), () => requestProject.fullXReport?.());
+      graphs.publish(storage);
+      if (show) {
+        const cursor = (report.timing ?? report.upstream).graphSnapshot?.graphCursor;
+        const preview = cursor && !report.localPreview ? graphs.combined(cursor) : undefined;
+        const recording = typeof args.executionLog === "string" ? resolve(workspace, args.executionLog) : undefined;
+        await presentSignalTrace(args.sessionId === undefined ? viewer : undefined, report,
+          requestProject.signalPreview, preview, recording, args.preview === true,
+          reportFiles?.index);
+      }
+      return reportFiles ? { ...report, reportFiles } : report;
+    }
     if (name === "wave_execution_trace")
       return design.readExecutionTrace(workspace, viewer, args, operation);
+    if (name === "wave_trace_downstream") {
+      const maxDepth = Number(args.maxDepth ?? 1);
+      const limit = Number(args.limit ?? 500);
+      const traceLimits = {
+        maxDepth: maxDepth + 1,
+        maxSignals: args.maxSignals ?? Math.min(4096, Math.max(1024, limit + 1)),
+        maxAssignments: args.maxAssignments,
+      };
+      if (args.sessionId !== undefined) {
+        if (args.tick !== undefined || args.end !== undefined)
+          throw Error("A static RTL session has no waveform time.");
+        const { signal, ...selection } = args;
+        const reply = await staticRtl.request("wave_static_trace", {
+          ...selection,
+          ...(selection.file === undefined && signal !== undefined
+            ? { path: signal } : { signal }),
+          ...traceLimits, direction: "loads",
+        }, operation, workspace);
+        if (!("trace" in reply)) throw Error("The static RTL session returned no trace.");
+        return traceDownstream(
+          { ...reply.trace, staticCoverage: reply.coverage },
+          { maxDepth, limit, path: traceSignalPath, operation },
+        );
+      }
+      if (!viewer?.meta) throw Error("Open a waveform or specify a static RTL session.");
+      if (typeof args.signal !== "string") throw Error("Specify the full signal path.");
+      const signal = args.signal;
+      if (args.end !== undefined && args.tick === undefined)
+        throw Error("Specify a starting tick when limiting the timing search.");
+      let timing: Parameters<typeof traceDownstream>[1]["timing"];
+      if (args.tick !== undefined) {
+        if (viewer.meta.axis && viewer.meta.axis !== "time")
+          throw Error("Downstream changes require a time-domain waveform.");
+        const wave = viewer.meta;
+        const parse = (value: unknown) => {
+          const text = String(value);
+          if (/^\d+$/.test(text)) return BigInt(text);
+          const fs = BigInt(timeFs(text));
+          const scale = femtosecondsPerTick(wave.scale);
+          if (fs % scale) throw Error("Time must align with the waveform tick.");
+          return fs / scale;
+        };
+        const tick = parse(args.tick);
+        const end = args.end === undefined ? BigInt(wave.end) : parse(args.end);
+        if (tick < BigInt(wave.start) || end < tick || end > BigInt(wave.end))
+          throw Error("The timing window must be within the recorded waveform interval.");
+        timing = { source: { backend: viewer.backend, meta: wave }, tick, end, maxEvents: Number(args.maxEvents ?? 100000) };
+      }
+      const trace = await request("wave_trace_loads",
+        { ...args, ...traceLimits, output: "trace", allowUndumped: true },
+        operation, requestProject) as VideTrace;
+      if (!trace.signals || !trace.assignments)
+        throw Error("A signal-level VIDE trace is required for downstream reachability.");
+      return traceDownstream(trace, {
+        maxDepth, limit, operation, timing,
+        path: row => row.id === trace.root
+          ? signal
+          : [projects.dumpScope(viewer, traceSignalScope(row)), traceSignalName(row)].filter(Boolean).join("."),
+      });
+    }
+    if ((name === "wave_driver_contributors" || name === "wave_trace_active_drivers") &&
+      args.sessionId !== undefined) {
+      if (args.tick !== undefined || args.changeOrder !== undefined || args.executionLog !== undefined)
+        throw Error("A static RTL session has no waveform time or execution recording.");
+      const selector = name === "wave_driver_contributors" ? driverSelector(args) : undefined;
+      const selection = args.file === undefined && args.path === undefined
+        ? {
+            path: args.signal ?? (typeof selector === "string" ? traceDriverTarget(selector) : undefined),
+            signal: undefined,
+          }
+        : {};
+      const reply = await staticRtl.request("wave_static_trace", { ...args, ...selection, direction: "drivers" }, operation, workspace);
+      if (!("trace" in reply)) throw Error("The static RTL session returned no trace.");
+      const trace = { ...reply.trace, staticCoverage: reply.coverage };
+      return selector === undefined
+        ? summarizeDrivers(trace, undefined, { maxDrivers: args.maxDrivers as number | undefined })
+        : summarizeDriverContributors(trace, selector);
+    }
     if (!viewer) throw Error("Open a waveform first");
-    if (name === "wave_trace_contention_range") {
+    if (name === "wave_trace_active_drivers" || name === "wave_driver_contributors") {
+      const { maxDrivers, ...query } = args;
+      const selector = name === "wave_driver_contributors" ? driverSelector(args) : undefined;
+      let signal = args.signal;
+      if (signal === undefined && typeof selector === "string") {
+        const target = traceDriverTarget(selector);
+        const split = target.lastIndexOf(".");
+        signal = split === -1 ? target : projects.dumpScope(viewer, target.slice(0, split)) + target.slice(split);
+      }
+      if (typeof signal !== "string") throw Error("Specify the full waveform signal path.");
+      if (args.changeOrder !== undefined && args.tick === undefined)
+        throw Error("Specify a tick when selecting a change order.");
+      const trace = await request(
+        args.tick === undefined ? "wave_trace_drivers" : "wave_trace_context",
+        { historyStart: "auto", ...query, signal, output: "trace" }, operation, requestProject,
+      ) as UnknownTrace;
+      if (!trace.signals || !trace.assignments)
+        throw Error("A signal-level VIDE trace is required for driver analysis.");
+      return selector !== undefined
+        ? summarizeDriverContributors(trace, selector)
+        : summarizeDrivers(trace, undefined, { maxDrivers: maxDrivers as number | undefined });
+    }
+    if (name === "wave_trace_contention_range" && args.liveSessionId === undefined) {
       const { from, to, resumeFrom, maxOnsets, ...traceArgs } = args;
       return contentionByTimeRange(viewer, args, async (signal, position) =>
         await request("wave_trace_context", {
@@ -329,15 +514,30 @@ export function createAnalysisTools<V extends AnalysisView>(
     }
     if (name === "wave_trace_x_causes") {
       const { maxCauses, continuationCursor, presentation, sampling, ...traceArgs } = args;
+      // A point sample has no incoming transitions when X began before the
+      // cursor. Anchor waveform history at the last change, as in a signal report.
+      const start = typeof traceArgs.executionLog === "string" ? String(viewer.meta.start) : "auto";
+      const live = args.liveSessionId === undefined ? undefined : getLive();
+      if (args.liveSessionId !== undefined && (!live || live.id !== args.liveSessionId))
+        throw Error("The live simulation session changed. Start a new X trace.");
       return xCausePages(viewer, args, async (tick) => await request(
         "wave_trace_context",
-        { ...traceArgs, ...(tick !== undefined && { tick, historyStart: undefined }), output: "trace", ...(typeof traceArgs.executionLog === "string" &&
-          traceArgs.historyStart === undefined ? { historyStart: String(viewer.meta.start) } : {}) },
+        { ...traceArgs, ...(tick !== undefined && { tick }), output: "trace",
+          historyStart: tick === undefined ? traceArgs.historyStart ?? start : start },
         operation,
         requestProject,
       ) as VideTrace & {
         context?: ObservedContext["context"];
-      }, operation);
+      }, operation, live && {
+        id: live.id,
+        query: async () => {
+          const reply = await request("wave_live_trace", { ...traceArgs, presentation, sampling, output: "trace" },
+            operation, requestProject) as { xEvidence?: XEvidence; context?: LiveContext["context"] };
+          const heldSample = reply.context?.heldSample;
+          if (!heldSample) return reply.xEvidence;
+          return { ...(reply.xEvidence ?? { causes: [], gaps: ["No X is observed at the selected point."] }), heldSample };
+        },
+      });
     }
     if (name === "wave_trace_x_fanin") {
       const { mode, faninDepth, ...traceArgs } = args;
@@ -345,10 +545,11 @@ export function createAnalysisTools<V extends AnalysisView>(
         throw Error("Choose all or active X fan-in.");
       if (faninDepth !== undefined && faninDepth !== "direct" && faninDepth !== "transitive")
         throw Error("Choose direct or transitive X fan-in.");
-      const trace = await request("wave_trace_context", {
+      const live = traceArgs.liveSessionId !== undefined;
+      const trace = await request(live ? "wave_live_trace" : "wave_trace_context", {
         ...traceArgs, output: "trace",
-        ...(typeof traceArgs.executionLog === "string" && traceArgs.historyStart === undefined &&
-          { historyStart: String(viewer.meta.start) }),
+        ...(!live && traceArgs.historyStart === undefined &&
+          { historyStart: typeof traceArgs.executionLog === "string" ? String(viewer.meta.start) : "auto" }),
       }, operation, requestProject) as Parameters<typeof unknownFanin>[0];
       return unknownFanin(trace, mode === "active", faninDepth === "direct");
     }
@@ -601,6 +802,7 @@ export function createAnalysisTools<V extends AnalysisView>(
       name === "wave_trace_drivers" ||
       name === "wave_trace_loads" ||
       name === "wave_trace_context" ||
+      name === "wave_trace_contention_range" ||
       name === "wave_live_trace"
     )
       return queryTraceTool(
@@ -611,6 +813,7 @@ export function createAnalysisTools<V extends AnalysisView>(
         requestProject,
         pagedGraph,
         request,
+        graphs,
       );
     throw Error("Unknown RTL analysis tool: " + name);
   }
@@ -656,35 +859,64 @@ export function createAnalysisTools<V extends AnalysisView>(
       throw Error("Bit onset tracing requires a known packed range.");
     return { descriptor, bitPath: offset => `${base}[${range[0] + offset * Math.sign(range[1] - range[0])}]` };
   }
-  return async (
+  async function execute(
     name: string,
     args: Record<string, unknown>,
     operation: AbortSignal,
-  ) => {
+    progress?: TraceJobProgress,
+  ) {
     const requestProject: TraceRequestProject = {};
+    let succeeded = false;
     try {
-      return await request(name, args, operation, requestProject);
+      const result = await request(name, args, operation, requestProject, sessionGraphs, progress);
+      succeeded = true;
+      return result;
     } finally {
       await Promise.all(
         [requestProject.pending, requestProject.build?.pending].map((pending) =>
           pending?.then(
-            ({ session }) => session.dispose(),
+            async ({ session }) => {
+              if (succeeded && !operation.aborted &&
+                  await requestProject.keepSession?.(session).catch(() => false)) return;
+              session.dispose();
+            },
             () => undefined,
           ),
         ),
       );
     }
+  }
+
+  return async (name: string, args: Record<string, unknown>, operation: AbortSignal) => {
+    operation.throwIfAborted();
+    if (name === "wave_trace_job") return jobs.query(args);
+    if (name === "wave_trace_signal") {
+      if (args.background === true) {
+        const continuationBudgetMs = args.continuationBudgetMs ?? host.workspace
+          .getConfiguration("waveWorkbench", findView(args.waveform)?.uri)
+          .get<number>("traceBackgroundBudgetMs");
+        return jobs.start({ ...args, continuationBudgetMs },
+          (signal, progress) => execute(name, args, signal, progress));
+      }
+      if (args.maxContinuations !== undefined)
+        throw Error("maxContinuations requires background tracing.");
+      if (args.maxStaticContinuations !== undefined)
+        throw Error("maxStaticContinuations requires background tracing.");
+    }
+    return execute(name, args, operation);
   };
 }
 
 export function isAnalysisTool(name: string) {
   return (
     name.startsWith("wave_trace_") ||
+    name.startsWith("wave_static_") ||
     [
       "wave_schematic",
       "wave_module_schematic",
       "wave_clock_domains",
       "wave_source",
+      "wave_driver_contributors",
       "wave_execution_map",
       "wave_execution_trace",
       "wave_live_trace",

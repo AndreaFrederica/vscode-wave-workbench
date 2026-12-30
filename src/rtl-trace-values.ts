@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import type { AssignmentValue } from "./rtl-trace";
+import type { AssignmentValue, GuardExpression } from "./rtl-trace";
 import type { DesignPortLink, IndexedPartSelect } from "./shared/protocol";
 import { packedCoordinateRange, packedCoordinateSelectionWidth } from "./wave-compare-project";
 
@@ -39,6 +39,7 @@ export function caseEntryOperandIds(expression: AssignmentValue, fourState = fal
   switch (expression.op) {
     case "signal":
       return [expression.args];
+    case "unsignedLookup":
     case "select":
       return [expression.args[0]];
     case "literal":
@@ -69,6 +70,7 @@ export function caseEntryOperandIds(expression: AssignmentValue, fourState = fal
       parts = [...expression.args[1], expression.args[3]];
       break;
     case "unary":
+    case "repeat":
       parts = [expression.args[1]];
       break;
     case "cast":
@@ -131,6 +133,41 @@ export function sliceTraceBits(
 
 function truth(bits: string) {
   return bits.includes("1") ? "1" : /[xz]/.test(bits) ? "x" : "0";
+}
+
+export function guardTruth(bits: string | undefined): Truth | undefined {
+  if (!bits || !/^[01xz]+$/i.test(bits)) return undefined;
+  return bits.includes("1") ? 1 : /[xz]/i.test(bits) ? "x" : 0;
+}
+
+type Truth = 0 | 1 | "x";
+
+export function evaluateGuard(
+  expr: GuardExpression,
+  read: (signal: number) => TraceOperand | undefined,
+): Truth | undefined {
+  switch (expr.op) {
+    case "signal": {
+      const operand = read(expr.args);
+      return operand?.sampledRange ? undefined : guardTruth(operand?.bits);
+    }
+    case "value":
+      return guardTruth(evaluateTraceValue(expr.args, undefined, read)?.bits);
+    case "not": {
+      const value = evaluateGuard(expr.args, read);
+      return value === 0 ? 1 : value === 1 ? 0 : value;
+    }
+    case "and":
+    case "or": {
+      const left = evaluateGuard(expr.args[0], read);
+      const right = evaluateGuard(expr.args[1], read);
+      const decisive = expr.op === "and" ? 0 : 1;
+      if (left === decisive || right === decisive) return decisive;
+      if (left === undefined || right === undefined) return undefined;
+      if (left === "x" || right === "x") return "x";
+      return left;
+    }
+  }
 }
 
 function invert(bit: string) {
@@ -358,6 +395,8 @@ export function traceValueShapes(
       }
       case "unsignedBit":
         return { width: 32, signed: true };
+      case "unsignedLookup":
+        return { width: 32, signed: false };
       case "fillBit":
         return { width: 1, signed: false, fill: node.args ? "1" : "0" };
       case "fillUnknown":
@@ -413,6 +452,7 @@ export function traceValueShapes(
       }
       case "unary": {
         const [op] = node.args;
+        if (op === "clog2") return { width: 32, signed: true };
         if (op !== "bitNot" && op !== "negate")
           return { width: 1, signed: false };
         const input = shape(node.args[1]);
@@ -525,6 +565,18 @@ export function evaluateTraceValue(
     switch (node.op) {
       case "signal":
         return fit(read(node.args), width, signed);
+      case "unsignedLookup": {
+        const [selector, first, values] = node.args;
+        const bits = read(selector);
+        const key = bits && traceInteger(bits, false);
+        // Unknown and out-of-range keys have no proven table entry. Never
+        // coerce X/Z into the first row of an encoding table.
+        if (typeof key !== "bigint" || !Number.isSafeInteger(first) || first < 0 ||
+            key < BigInt(first) || key >= BigInt(first + values.length)) return;
+        const value = values[Number(key) - first];
+        if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) return;
+        return fit(value.toString(2).padStart(32, "0"), width, signed);
+      }
       case "unsignedBit":
         return (node.args ? "1" : "0").padStart(width, "0");
       case "literal":
@@ -630,6 +682,12 @@ export function evaluateTraceValue(
             ? evalBits(item, width, signed)
             : natural(item);
         if (!bits) return undefined;
+        if (op === "clog2") {
+          if (/[xz]/.test(bits)) return undefined;
+          const argument = BigInt("0b" + bits);
+          const levels = argument <= 1n ? 0 : (argument - 1n).toString(2).length;
+          return fit(levels.toString(2).padStart(32, "0"), width, signed);
+        }
         if (op === "bitNot") return Array.from(bits, invert).join("");
         if (op === "negate")
           return /[xz]/.test(bits)
@@ -719,6 +777,13 @@ export function evaluateTraceValue(
         const operandSigned = comparison ? types.signed : signed;
         const left = evalBits(lhs, operandWidth, operandSigned);
         const right = evalBits(rhs, operandWidth, operandSigned);
+        // A two-state function result cannot contain X/Z, even when the
+        // selected table entry is unavailable. A zero lane therefore has
+        // zero shift. Four-state multipliers still need both operands.
+        if (op === "multiply" && (
+          (rhs.op === "cast" && rhs.args[2] && left && /^0+$/.test(left)) ||
+          (lhs.op === "cast" && lhs.args[2] && right && /^0+$/.test(right))
+        )) return "0".repeat(width);
         if (!left || !right) return undefined;
         if (caseComparison) {
           const wild =

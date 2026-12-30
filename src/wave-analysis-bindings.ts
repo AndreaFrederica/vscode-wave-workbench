@@ -7,13 +7,15 @@ import type { BackendProtocol, Signal } from "./shared/protocol";
 import * as path from "node:path";
 import { type TraceProjectSelection } from "./project";
 import { findExactSignal, findRtlSignals, fsdbGenerateScope } from "./signal-lookup";
-import { packedCoordinateLayouts } from "./wave-compare-project";
+import { packedCoordinateLayouts, packedCoordinateSelectionWidth } from "./wave-compare-project";
 import { findPackedFragments } from "./wave-compare";
 import { isMissingKdbDeclaration } from "./kdb";
 import { resolveBoundSource } from "./rtl-project-binding";
 import {
   declaredSignalName,
+  matchesSignalDeclaration,
   TraceContextChanged,
+  traceUriKey,
   selectionText,
   isStaticBudgetStop,
   traceSignalScope,
@@ -28,8 +30,10 @@ import {
   type StaticWalk,
 } from "./rtl-static-continuations";
 import {
+  packedBitBinding,
   readTraceObservations,
   tracePackedSelection,
+  tracePartSelection,
   type PackedTraceBinding,
 } from "./rtl-trace-observations";
 import { focusPackedTrace, hasPackedSelection } from "./rtl-trace-bits";
@@ -48,6 +52,108 @@ import type {
   WaveTraceResult,
 } from "./wave-analysis-projects";
 
+type Matches = BackendProtocol["matchNames"]["result"];
+const staticDeclarations = new Set([
+  "npiReg", "npiNet", "npiEnumVar", "npiEnumNet", "npiParameter", "npiPackedArrayParameter", "npiArrayVar",
+  "npiPackedArrayVar", "npiPackedArrayNet", "npiStructVar", "npiStructNet", "npiStringVar",
+]);
+
+export function staticDeclarationKind(kind: string) {
+  return staticDeclarations.has(kind);
+}
+
+const traceNames = new WeakMap<
+  NonNullable<AnalysisView["meta"]>,
+  Map<string, Promise<Matches>>
+>();
+
+function matchTraceNames(viewer: AnalysisView, query: string, names: string[]) {
+  const meta = viewer.meta;
+  if (!meta) return viewer.backend.request("matchNames", { query, names });
+  let cache = traceNames.get(meta);
+  if (!cache) traceNames.set(meta, (cache = new Map()));
+  const key = JSON.stringify([query, [...names].sort()]);
+  const existing = cache.get(key);
+  if (existing) {
+    cache.delete(key);
+    cache.set(key, existing);
+    return existing;
+  }
+  const matches = viewer.backend.request("matchNames", { query, names });
+  cache.set(key, matches);
+  if (cache.size > 256) cache.delete(cache.keys().next().value!);
+  const discard = () => {
+    if (cache.get(key) === matches) cache.delete(key);
+  };
+  void matches.then((result) => {
+    if (result.truncated) discard();
+  }, discard);
+  return matches;
+}
+
+async function findStructMember(viewer: AnalysisView, full: string, width: number) {
+  const boundary = full.lastIndexOf(".");
+  const scope = full.slice(0, boundary);
+  const name = full.slice(boundary + 1);
+  const alias = fsdbGenerateScope(scope);
+  let matches = (await matchTraceNames(viewer, scope, [name])).matches[name]
+    ?.filter(signal => signal.scope === scope);
+  if (!matches?.length && alias !== scope)
+    matches = (await matchTraceNames(viewer, alias, [name])).matches[name]
+      ?.filter(signal => signal.scope === alias);
+  matches = matches?.filter(signal => signal.supported && !signal.real && signal.width === width);
+  return matches?.length === 1 ? matches[0] : undefined;
+}
+
+export function hasFsdbMembers(viewer: AnalysisView) {
+  return viewer.meta?.backend === "native-fsdb" || viewer.meta?.backend === "rust-independent-fsdb";
+}
+
+export async function bindStructPieces(
+  viewer: AnalysisView,
+  name: string,
+  leaves: NonNullable<BackendProtocol["kdbPackedStruct"]["result"]>,
+  operation?: AbortSignal,
+  dimensions?: [number, number][],
+): Promise<PackedTraceBinding | undefined> {
+  const pieces: PackedTraceBinding["pieces"] = [];
+  let width = 0;
+  // The last declared field contains the least significant bits. Retain
+  // the offset even when the simulator omitted a member from the dump.
+  for (const [member, size] of [...leaves].reverse()) {
+    operation?.throwIfAborted();
+    const path = member.startsWith("[") ? name + member : name + "." + member;
+    const signal = await findStructMember(viewer, path, size);
+    if (signal) pieces.push({ offset: width, signal });
+    width += size;
+  }
+  if (dimensions && packedCoordinateSelectionWidth(dimensions, 0) !== width) return;
+  if (pieces.length)
+    return { name, width, dimensions: dimensions ?? [[width - 1, 0]], pieces, struct: true };
+}
+
+// A selected row is the cursor target. Feedback can read a different row
+// or field, so retain the declaration's verified physical records too.
+export async function bindPackedFeedback(
+  viewer: AnalysisView,
+  result: WaveTraceResult,
+  operation?: AbortSignal,
+): Promise<PackedTraceBinding | undefined> {
+  const { packedRoot: packed, trace, design } = result;
+  if (!packed || packed.width > 4096 ||
+      !trace.assignments.some(site => site.inputs.some(input => input.signal === trace.root))) return;
+  const { name, dimensions, width } = packed;
+  let binding: PackedTraceBinding | undefined;
+  if (packed.member && hasFsdbMembers(viewer)) {
+    const leaves = await design?.packedStruct?.(result.instance + "." + packed.declaration);
+    if (leaves?.length) binding = await bindStructPieces(viewer, name, leaves, operation, dimensions);
+  } else {
+    const pieces = await findPackedFragments(viewer.backend, name, dimensions, operation);
+    binding = { name, dimensions, width, pieces };
+  }
+  if (binding?.pieces.some(piece => piece.signal.id === result.signal.id)) return binding;
+}
+
 export function createAnalysisBindings<V extends AnalysisView>(
   host: TraceHost,
   projects: Pick<
@@ -56,34 +162,23 @@ export function createAnalysisBindings<V extends AnalysisView>(
   >,
 ) {
   const { dumpScope, traceWaveSignal, createContinuationGuard } = projects;
-  type Matches = BackendProtocol["matchNames"]["result"];
-  const traceNames = new WeakMap<
-    NonNullable<V["meta"]>,
-    Map<string, Promise<Matches>>
-  >();
-
-  function matchTraceNames(viewer: V, query: string, names: string[]) {
-    const meta = viewer.meta;
-    if (!meta) return viewer.backend.request("matchNames", { query, names });
-    let cache = traceNames.get(meta);
-    if (!cache) traceNames.set(meta, (cache = new Map()));
-    const key = JSON.stringify([query, [...names].sort()]);
-    const existing = cache.get(key);
-    if (existing) {
-      cache.delete(key);
-      cache.set(key, existing);
-      return existing;
-    }
-    const matches = viewer.backend.request("matchNames", { query, names });
-    cache.set(key, matches);
-    if (cache.size > 256) cache.delete(cache.keys().next().value!);
-    const discard = () => {
-      if (cache.get(key) === matches) cache.delete(key);
-    };
-    void matches.then((result) => {
-      if (result.truncated) discard();
-    }, discard);
-    return matches;
+  async function verifiedDeclaration(
+    viewer: V,
+    design: WaveTraceResult["design"],
+    candidate: VideTrace["signals"][number],
+    scope: string,
+    sourceMappings?: Record<string, string>,
+  ) {
+    if (!candidate.declaration) return;
+    const name = scope + "." + candidate.name;
+    const object = await design.resolve(name).catch((error) => {
+      if (!isMissingKdbDeclaration(error)) throw error;
+      return undefined;
+    });
+    if (object?.fullname !== name || !object.file) return;
+    const source = resolveBoundSource(object.file, path.dirname(design.path),
+      viewer.document?.rtlBinding, sourceMappings);
+    if (matchesSignalDeclaration(candidate, host.file(source).toString(), object.line - 1)) return object;
   }
 
   async function resolvePackedStruct(
@@ -93,45 +188,21 @@ export function createAnalysisBindings<V extends AnalysisView>(
     scope: string,
     sourceMappings?: Record<string, string>,
   ) {
-    if (viewer.meta?.backend !== "native-fsdb" || !design.packedStruct || !candidate.declaration)
-      return null;
-    const name = scope + "." + candidate.name;
-    const object = await design.resolve(name).catch((error) => {
-      if (!isMissingKdbDeclaration(error)) throw error;
-      return undefined;
-    });
-    if (object?.fullname !== name || !object.file ||
-        object.line !== candidate.declaration.range.start.line + 1)
-      return null;
-    const source = resolveBoundSource(object.file, path.dirname(design.path),
-      viewer.document?.rtlBinding, sourceMappings);
-    if (host.file(source).toString() !== candidate.declaration.uri) return null;
-    return design.packedStruct(name);
-  }
-
-  async function findStructMember(viewer: V, full: string, width: number) {
-    const boundary = full.lastIndexOf(".");
-    const scope = full.slice(0, boundary);
-    const name = full.slice(boundary + 1);
-    const alias = fsdbGenerateScope(scope);
-    let matches = (await matchTraceNames(viewer, scope, [name])).matches[name]
-      ?.filter(signal => signal.scope === scope);
-    if (!matches?.length && alias !== scope)
-      matches = (await matchTraceNames(viewer, alias, [name])).matches[name]
-        ?.filter(signal => signal.scope === alias);
-    matches = matches?.filter(signal => signal.supported && !signal.real && signal.width === width);
-    return matches?.length === 1 ? matches[0] : undefined;
+    if (!hasFsdbMembers(viewer) || !design.packedStruct) return null;
+    const record = await verifiedDeclaration(viewer, design, candidate, scope, sourceMappings);
+    return record ? design.packedStruct(record.fullname) : null;
   }
 
   async function bindTraceObservations(
     viewer: V,
-    result: Pick<WaveTraceResult, "instance" | "design" | "signal" | "aggregateRoot"> & {
+    result: Pick<WaveTraceResult, "instance" | "design" | "instanceDesign" | "signal" | "aggregateRoot"> & {
       trace: Pick<VideTrace, "root" | "signals">;
     },
     selected?: ReadonlySet<number>,
     operation?: AbortSignal,
   ) {
-    const { trace, instance, design, signal, aggregateRoot } = result;
+    const { trace, instance, signal, aggregateRoot } = result;
+    const design = result.instanceDesign ?? result.design;
     const bindings = new Map(aggregateRoot ? [] : [[trace.root, signal]]);
     const packedRanges = new Map<number, [number, number]>();
     const packedBindings = new Map<number, PackedTraceBinding>();
@@ -142,7 +213,7 @@ export function createAnalysisBindings<V extends AnalysisView>(
     const dirtyUris = new Set(
       host.workspace.textDocuments
         .filter((document) => document.isDirty)
-        .map((document) => document.uri.toString()),
+        .map((document) => traceUriKey(document.uri.toString())),
     );
     const issues = new Map<number, TraceBindingIssue>();
     const byInstance = new Map<string, VideTrace["signals"]>();
@@ -154,6 +225,7 @@ export function createAnalysisBindings<V extends AnalysisView>(
         candidate.packageParameterValue ||
         candidate.packageParameterValueUnavailable ||
         candidate.instanceParameter ||
+        candidate.proceduralLoopVariable ||
         candidate.parameterValue ||
         (selected && !selected.has(candidate.id))
       )
@@ -210,22 +282,13 @@ export function createAnalysisBindings<V extends AnalysisView>(
           );
           const exact = scoped?.filter((entry) => entry.supported);
           const dimensions = candidate.packedDimensions;
-          if (!scoped?.length && !dimensions) {
+          if (!scoped?.length) {
             const leaves = await resolvePackedStruct(viewer, design, candidate, instance, sourceMappings);
             if (leaves?.length) {
-              const pieces: PackedTraceBinding["pieces"] = [];
-              let width = 0;
-              for (const [member, size] of [...leaves].reverse()) {
-                operation?.throwIfAborted();
-                const signal = await findStructMember(viewer, full + "." + member, size);
-                if (signal) pieces.push({ offset: width, signal });
-                width += size;
-              }
-              if (pieces.length) {
-                packedBindings.set(candidate.id, {
-                  name: full, width, dimensions: [[width - 1, 0]], pieces, struct: true,
-                });
-                packedRanges.set(candidate.id, [width - 1, 0]);
+              const packed = await bindStructPieces(viewer, full, leaves, operation, dimensions);
+              if (packed) {
+                packedBindings.set(candidate.id, packed);
+                packedRanges.set(candidate.id, [packed.width - 1, 0]);
                 continue;
               }
             }
@@ -260,13 +323,12 @@ export function createAnalysisBindings<V extends AnalysisView>(
             continue;
           }
           if (
-            (object.instance !== instance &&
-              !(
-                candidate.lexicalScope?.length &&
-                object.fullname === designPath &&
-                instance.startsWith(object.instance + ".")
-              )) ||
-            object.line !== candidate.declaration!.range.start.line + 1
+            object.instance !== instance &&
+            !(
+              candidate.lexicalScope?.length &&
+              object.fullname === designPath &&
+              instance.startsWith(object.instance + ".")
+            )
           ) {
             issues.set(candidate.id, "declarationMismatch");
             continue;
@@ -277,7 +339,7 @@ export function createAnalysisBindings<V extends AnalysisView>(
             viewer.document?.rtlBinding,
             sourceMappings,
           );
-          if (host.file(mapped).toString() === candidate.declaration!.uri) {
+          if (matchesSignalDeclaration(candidate, host.file(mapped).toString(), object.line - 1)) {
             if (dimensions && viewer.meta) {
               const layout = packedCoordinateLayouts(dimensions, dimensions.map(([, right]) => right))?.at(-1);
               if (!layout || layout.width > 4096 ||
@@ -303,7 +365,7 @@ export function createAnalysisBindings<V extends AnalysisView>(
               object.packedRange &&
               !candidate.packedRange &&
               !object.interfaceRange &&
-              !dirtyUris.has(candidate.declaration!.uri)
+              !dirtyUris.has(traceUriKey(candidate.declaration!.uri))
             )
               packedRanges.set(candidate.id, object.packedRange);
           } else issues.set(candidate.id, "declarationMismatch");
@@ -338,7 +400,7 @@ export function createAnalysisBindings<V extends AnalysisView>(
   async function bindStaticFrontier(
     viewer: V,
     result: WaveTraceResult,
-    existingBindings?: ReadonlyMap<number, Signal>,
+    existingBindings?: Pick<TraceBindings, "bindings" | "packedBindings">,
   ) {
     const { trace, design } = result;
     const selected = new Set(
@@ -348,16 +410,67 @@ export function createAnalysisBindings<V extends AnalysisView>(
     );
     if (!selected.size) return trace;
     const backend = viewer.backend;
-    const bindings =
-      existingBindings ??
-      (await bindTraceObservations(viewer, result, selected)).bindings;
+    const { bindings, packedBindings } =
+      existingBindings ?? await bindTraceObservations(viewer, result, selected);
+    // A depth limit can land on an elaborated parameter or an unpacked
+    // declaration. Verify the instance, source and line before using it for
+    // another static query. Never add a declaration to the sample bindings.
+    const declarations = new Map<number, { signal: string; range?: [number, number] }>();
+    const objects = result.instanceDesign ?? design;
+    const mappings = host.workspace.getConfiguration("waveWorkbench", viewer.uri)
+      .get<Record<string, string>>("sourcePathMappings");
+    const dirty = new Set(host.workspace.textDocuments
+      .filter(document => document.isDirty).map(document => traceUriKey(document.uri.toString())));
+    const mismatched = trace.frontier.some(({ reason }) =>
+      reason === "mismatchedDesign" || reason === "unverifiedVcsParameterPath");
+    if (!mismatched) {
+      for (const candidate of trace.signals) {
+        const { id, declaration } = candidate;
+        if (!selected.has(id) || !declaration || candidate.proceduralLoopVariable || bindings.get(id)?.supported ||
+            packedBindings.get(id)?.pieces.length || dirty.has(traceUriKey(declaration.uri)) ||
+            candidate.selectedElement !== undefined) continue;
+        const scope = traceSignalScope(candidate, result.instance);
+        const object = await verifiedDeclaration(viewer, objects, candidate, scope, mappings);
+        if (object && staticDeclarationKind(object.kind)) {
+          const range = !candidate.packedDimensions && !object.packedDimensions &&
+            object.kind !== "npiArrayVar" ? candidate.packedRange ?? object.packedRange : undefined;
+          declarations.set(id, { signal: dumpScope(viewer, scope) + "." + candidate.name, range });
+        }
+      }
+    }
     if (viewer.disposed || viewer.backend !== backend || viewer.kdb !== design)
       throw Error("The waveform design changed during the trace query.");
     const frontier = trace.frontier.flatMap<VideTrace["frontier"][number]>(
       (item) => {
         if (!isStaticBudgetStop(item.reason)) return [item];
+        const packed = packedBindings.get(item.signal);
+        if (packed?.pieces.length) {
+          if (!item.bits?.length)
+            return [{ ...item, continuation: { signal: packed.name } }];
+          const paths: Record<number, string> = {};
+          const missing: number[] = [];
+          for (const bit of item.bits) {
+            const path = packedBitBinding(packed, bit);
+            if (path) paths[bit] = path.coordinate ?? path.waveform;
+            else missing.push(bit);
+          }
+          const bits = item.bits.filter(bit => paths[bit] !== undefined);
+          return [
+            ...(bits.length
+              ? [{ ...item, bits, continuation: { signal: packed.name, bits, paths } }]
+              : []),
+            ...(missing.length ? [{ ...item, bits: missing, continuation: null }] : []),
+          ];
+        }
         const binding = bindings.get(item.signal);
-        if (!binding?.supported) return [{ ...item, continuation: null }];
+        if (!binding?.supported) {
+          const declaration = declarations.get(item.signal);
+          const range = declaration?.range;
+          const canSelect = !item.bits?.length || (range && item.bits.every(bit =>
+            bit >= Math.min(...range) && bit <= Math.max(...range)));
+          return [{ ...item, continuation: declaration && canSelect
+            ? { signal: declaration.signal, bits: item.bits, declarationOnly: true } : null }];
+        }
         const { bit, projected, range } = tracePackedSelection(binding);
         const base = binding.scope + "." + declaredSignalName(binding.name);
         const projectedBit = projected ? (bit ?? binding.bitOffset) : undefined;
@@ -393,10 +506,14 @@ export function createAnalysisBindings<V extends AnalysisView>(
     result: WaveTraceResult,
     fullname: string,
     direction: TraceDirection,
+    mode: "static" | "temporal" = "static",
   ) {
     if (result.aggregateRoot) return result;
     const { bit, range, projected } = tracePackedSelection(result.signal);
-    const match = /\[\s*(-?\d+)\s*:\s*(-?\d+)\s*\]$/.exec(fullname);
+    const member = result.packedRoot?.member;
+    const fragment = result.packedRoot && result.signal.width < result.packedRoot.width;
+    const displayed = member?.range ?? result.packedRoot?.dimensions.at(-1) ?? range;
+    const part = tracePartSelection(fullname, result.signal, displayed);
     const alias = result.interfaceRange;
     const matchesAlias =
       range &&
@@ -405,40 +522,18 @@ export function createAnalysisBindings<V extends AnalysisView>(
       range[1] === alias[1] &&
       Math.abs(alias[0] - alias[1]) + 1 === result.signal.width;
     let selection: number | [number, number] | undefined =
-      bit ?? (matchesAlias ? alias : undefined);
-    if (match && !projected) {
-      const left = Number(match[1]);
-      const right = Number(match[2]);
-      const displayed = result.packedRoot?.dimensions.at(-1) ?? range;
-      if (
-        !range ||
-        !displayed ||
-        Math.abs(range[0] - range[1]) + 1 !== result.signal.width ||
-        !Number.isSafeInteger(left) ||
-        !Number.isSafeInteger(right) ||
-        left < Math.min(...displayed) ||
-        left > Math.max(...displayed) ||
-        right < Math.min(...displayed) ||
-        right > Math.max(...displayed) ||
-        (left - right) * (displayed[0] - displayed[1]) < 0
-      )
-        throw Error(
-          "Packed selection does not match the dumped range for " + fullname,
-        );
-      // An exact declaration suffix is also a canonical name for the whole bus.
-      if (left !== displayed[0] || right !== displayed[1]) {
-        const map = (index: number) => range[1] + Math.abs(index - displayed[1]) *
-          (range[0] >= range[1] ? 1 : -1);
-        selection = [map(left), map(right)];
-      }
+      bit ?? ((member || fragment) && range ? [range[0], range[1]] : matchesAlias ? alias : undefined);
+    if (part && range && displayed) {
+      const map = (index: number) => range[1] + Math.abs(index - displayed[1]) *
+        (range[0] >= range[1] ? 1 : -1);
+      selection = [map(part[0]), map(part[1])];
     }
     if (
       selection === undefined &&
-      (direction !== "drivers" ||
-        projected ||
-        result.signal.width !== 1 ||
-        !result.trace.assignments.some(({ value }) =>
-          hasPackedSelection(value),
+      (projected || result.signal.width !== 1 ||
+        !result.trace.assignments.some(({ value, primitive, inputs, targetRange }) =>
+          direction === "drivers" && hasPackedSelection(value) ||
+          primitive && (targetRange || inputs.some(input => input.readBits?.length)),
         ))
     )
       return result;
@@ -455,6 +550,7 @@ export function createAnalysisBindings<V extends AnalysisView>(
         selection,
         direction,
         bindings,
+        mode,
       ),
     };
   }
@@ -514,8 +610,7 @@ export function createAnalysisBindings<V extends AnalysisView>(
         });
       if (
         !location?.file ||
-        location.instance !== scope ||
-        location.line !== candidate.declaration.range.start.line + 1
+        location.instance !== scope
       )
         continue;
       const source = resolveBoundSource(
@@ -524,7 +619,7 @@ export function createAnalysisBindings<V extends AnalysisView>(
         viewer.document?.rtlBinding,
         mappings,
       );
-      if (host.file(source).toString() !== candidate.declaration.uri) continue;
+      if (!matchesSignalDeclaration(candidate, host.file(source).toString(), location.line - 1)) continue;
       words.push({ id, array: signal, index, name, instance: scope });
       bindings.set(id++, binding);
     }
@@ -540,7 +635,7 @@ export function createAnalysisBindings<V extends AnalysisView>(
     filename: string | undefined,
     operation?: AbortSignal,
   ) {
-    const dumped = viewer.meta.backend === "native-fsdb" && design.packedStruct;
+    const dumped = hasFsdbMembers(viewer) && design.packedStruct;
     const bindings = new Map<number, Signal>();
     const fields: RecordedTraceField[] = [];
     const observations: typeof evidence.observations = [];
@@ -567,13 +662,15 @@ export function createAnalysisBindings<V extends AnalysisView>(
         });
       return requested.get(key);
     }
-    for (const { kind, targets, fieldRead } of trace.assignments) {
-      if (
-        kind === "continuous" &&
-        fieldRead &&
-        targets.some((target) => reached.has(target))
-      )
-        request(fieldRead.signal, fieldRead.field);
+    for (const { kind, targets, fieldRead, value } of trace.assignments) {
+      if (kind !== "continuous" || !fieldRead || !targets.some((target) => reached.has(target))) continue;
+      // A resolved selection already addresses the physical fragment.
+      // A second, synthetic operand would lose its bit and upstream writers.
+      const select = value?.op === "cast" ? value.args[3] : value;
+      if (select?.op === "select" && select.args[0] === fieldRead.signal &&
+          evidence.packedFragments?.get(fieldRead.signal)?.some(({ range }) =>
+            range && range[0] === select.args[1] && range[1] === select.args[2])) continue;
+      request(fieldRead.signal, fieldRead.field);
     }
     const ports = new Map<number, number[]>();
     for (const { target, source } of packedStructPorts(trace)) {
@@ -754,7 +851,7 @@ export function createAnalysisBindings<V extends AnalysisView>(
                 viewer,
                 direction,
                 signal,
-                options,
+                { ...options, allowUndumped: true },
                 cancellation.token,
                 override,
                 result.buildManifest,
@@ -782,6 +879,7 @@ export function createAnalysisBindings<V extends AnalysisView>(
         assertCurrent,
         previous,
         selected,
+        requestProject?.signalWalk,
       );
     return { run, assertCurrent, checkpoint: guard.checkpoint };
   }

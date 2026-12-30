@@ -1,21 +1,31 @@
 // SPDX-License-Identifier: MPL-2.0
 
+import { memorySourceLabel } from "./rtl-runtime-inputs";
+import type { StaticSignalLookup } from "./rtl-static-evidence";
+
 import {
+  assignmentReference,
   declaredSignalName,
   guardEntryLabels,
   recordedTaskReport,
+  staticDriverLabel,
   temporalEdgeLabel,
   temporalFeedbackReport,
   temporalGapLabel,
+  loopIndexLabel,
   temporalGapUseLabel,
+  traceCallbackOrdinal,
   wordWriteLabel,
   type mergeTemporalContinuationGraph,
 } from "./rtl-trace";
 import type { RecordedWriter } from "./rtl-trace-candidates";
 import { temporalFeedback } from "./rtl-trace-feedback";
+import { summarizeTemporalGaps, timeZeroGapNotes } from "./rtl-trace-gaps";
 import { mermaidMarkdown } from "./trace-mermaid";
+import { sourcePosition } from "./trace-markdown";
 
 type TimeGraph = ReturnType<typeof mergeTemporalContinuationGraph>;
+export const evidenceDiagramNodeLimit = 32;
 export type TracePathMode = "shortest" | "all";
 type TracePathSelector = {
   signal: string;
@@ -67,10 +77,11 @@ export function selectTracePathNodes(
         (changeOrder !== undefined &&
           (point.sampleOnly ||
             point.initialSample ||
+            point.unorderedMembers ||
             point.executionOnly ||
             (point.orderAtTick ?? 1) !== changeOrder)) ||
         (callbackOrdinal !== undefined &&
-          point.valueChangeOrdinal !== callbackOrdinal)
+          traceCallbackOrdinal(point) !== callbackOrdinal)
       )
         continue;
       candidates.push(id);
@@ -95,6 +106,8 @@ export function selectTracePathNodes(
 type PathLink = {
   source: number;
   target: number;
+  offset: number;
+  feedback: boolean;
 } & ({ edge: TimeGraph["edges"][number] } | { gap: TimeGraph["gaps"][number] });
 
 export function dependencyPaths<
@@ -172,6 +185,415 @@ export function dependencyPaths<
   return { paths, selected, links, roots };
 }
 
+function incomingDependencies(graph: TimeGraph, operation?: AbortSignal) {
+  const incoming = new Map<number, PathLink[]>();
+  const feedback = new Set<number>();
+  const joins = new Map<number, Set<number>>();
+  for (const item of graph.feedbackEdges ?? []) {
+    if (item.edge !== undefined) feedback.add(item.edge);
+    else {
+      const targets = joins.get(item.gap) ?? new Set<number>();
+      targets.add(item.target);
+      joins.set(item.gap, targets);
+    }
+  }
+  function add(link: PathLink) {
+    const links = incoming.get(link.target);
+    if (links) links.push(link);
+    else incoming.set(link.target, [link]);
+  }
+  for (const [index, edge] of graph.edges.entries()) {
+    if (index % 1024 === 0) operation?.throwIfAborted();
+    add({ source: edge.source, target: edge.target, offset: index, feedback: feedback.has(index), edge });
+  }
+  for (const [index, gap] of graph.gaps.entries()) {
+    if (index % 1024 === 0) operation?.throwIfAborted();
+    if (gap.status !== "joined" || gap.source === undefined) continue;
+    for (const target of new Set([gap.target, gap.anchor])) {
+      if (target !== undefined && target !== gap.source)
+        add({ source: gap.source, target, offset: index, feedback: joins.get(index)?.has(target) ?? false, gap });
+    }
+  }
+  return incoming;
+}
+
+type Route = {
+  root: number;
+  input: number;
+  hops: number;
+  terminal: boolean;
+  link?: PathLink;
+};
+
+// Keep one parent link per reachable node for shortest paths. The fan-in
+// lists retain the other branches, including parallel uses and feedback.
+function temporalRoutes(graph: TimeGraph, operation?: AbortSignal) {
+  operation?.throwIfAborted();
+  const incoming = incomingDependencies(graph, operation);
+  const routes = new Map<number, Route>();
+  for (const root of graph.roots)
+    routes.set(root, { root, hops: 0, input: root, terminal: !incoming.has(root) });
+  const orderedInputs = new Set<number>();
+  // Map iteration visits newly appended nodes in the same breadth-first
+  // order as dependencyPaths, including ties between two roots.
+  for (const [nodeId, { root, hops, input }] of routes) {
+    if (nodeId % 128 === 0) operation?.throwIfAborted();
+    for (const link of incoming.get(nodeId) ?? []) {
+      const { source } = link;
+      if (!hops && linkEvidence(link)?.continuousCause)
+        orderedInputs.add(source);
+      if (!routes.has(source))
+        routes.set(source, {
+          root, hops: hops + 1, input: hops ? input : source, link, terminal: !incoming.has(source),
+        });
+    }
+  }
+  return { routes, orderedInputs, incoming };
+}
+
+// A terminal sample describes the limit of the available evidence. Even a
+// non-terminal can have a missing input, so retain those boundaries as well.
+export function temporalEndpoints(
+  graph: TimeGraph,
+  operation?: AbortSignal,
+  { routes, orderedInputs } = temporalRoutes(graph, operation),
+) {
+  const gaps = new Map<number, Set<string>>();
+  for (const gap of graph.gaps) {
+    if (gap.status === "joined") continue;
+    for (const node of [gap.target, gap.anchor]) {
+      if (node === undefined) continue;
+      const reasons = gaps.get(node) ?? new Set<string>();
+      reasons.add(gap.evidence.reason);
+      gaps.set(node, reasons);
+    }
+  }
+  const endpoints = [];
+  for (const [nodeId, { hops, terminal }] of routes) {
+    if (nodeId % 128 === 0) operation?.throwIfAborted();
+    const reasons = gaps.get(nodeId);
+    if (!terminal && !reasons) continue;
+    const { signal, waveformSignal, point } = graph.nodes[nodeId];
+    endpoints.push({
+      nodeId,
+      signal,
+      waveformSignal,
+      hops,
+      tick: point.tick,
+      value: point.value,
+      bit: point.bit,
+      changeOrder: point.orderAtTick,
+      ...(point.unorderedMembers && { unorderedMembers: true }),
+      beforeTick: point.beforeTick,
+      elaboratedParameter: point.elaboratedParameter,
+      loopIndex: point.loopIndex,
+      memorySources: point.memorySources,
+      packageParameter: point.packageParameter,
+      enumConstant: point.enumConstant,
+      observation: point.loopIndex ? "loopIndexCandidate" : point.executionOnly
+        ? "execution"
+        : point.initialSample
+          ? "initial"
+          : point.sampleOnly
+            ? "sample"
+            : "transition",
+      terminal,
+      gaps: [...(reasons ?? [])],
+    });
+  }
+  // A single control input can have thousands of nearer boundaries. Give
+  // each observed branch a place before the remaining breadth-first entries.
+  // This changes display order only, never edge confidence.
+  type Endpoint = (typeof endpoints)[number];
+  const representatives = new Map<number, Endpoint>();
+  const observed = new Set<Endpoint>();
+  const samples: Endpoint[] = [];
+  const constants: Endpoint[] = [];
+  function rank(endpoint: Endpoint) {
+    if (endpoint.hops >= evidenceDiagramNodeLimit) return 3;
+    if (endpoint.memorySources?.some(({ word }) => word.comparison === "match"))
+      return 0;
+    return endpoint.tick === "0" ? 2 : 1;
+  }
+  for (const endpoint of endpoints) {
+    if (
+      endpoint.elaboratedParameter ||
+      endpoint.loopIndex ||
+      endpoint.enumConstant ||
+      endpoint.packageParameter
+    ) {
+      constants.push(endpoint);
+    } else if (
+      endpoint.observation === "transition" ||
+      endpoint.observation === "execution"
+    ) {
+      observed.add(endpoint);
+      const { input } = routes.get(endpoint.nodeId)!;
+      const current = representatives.get(input);
+      if (!current || rank(endpoint) < rank(current))
+        representatives.set(input, endpoint);
+    } else {
+      samples.push(endpoint);
+    }
+  }
+  const ordered: Endpoint[] = [];
+  const other: Endpoint[] = [];
+  for (const [input, endpoint] of representatives) {
+    observed.delete(endpoint);
+    if (orderedInputs.has(input)) ordered.push(endpoint);
+    else other.push(endpoint);
+  }
+  return ordered.concat(other, [...observed], samples, constants);
+}
+
+// A continued sample can be connected both to the consuming assignment
+// and to a local history anchor. Only the former inherits the use evidence.
+function linkEvidence(link: PathLink) {
+  if ("edge" in link) return link.edge;
+  return link.gap.target === link.target ? link.gap.evidence?.use?.evidence : undefined;
+}
+
+function assignmentSites(graph: TimeGraph, segment: number, ids: number[]) {
+  return ids.flatMap(id => {
+    const site = graph.assignmentSources?.[segment]?.[id];
+    if (!site?.location) return [];
+    const { uri, range } = site.location;
+    return [{ assignment: id, kind: site.kind, uri, line: range.start.line + 1 }];
+  });
+}
+
+function gapReference(graph: TimeGraph, offset: number, node: number, lookup?: StaticSignalLookup) {
+  const { segment, target, evidence } = graph.gaps[offset];
+  const staticSignals = lookup?.(graph.gaps[offset]);
+  const use = target === node ? evidence.use : undefined;
+  const drivers = evidence.staticDrivers;
+  return {
+    record: { section: "gaps", offset },
+    ...(staticSignals && { staticSignals }),
+    segment,
+    ...(target !== node && { historyAnchor: true }),
+    ...(use && { sites: assignmentSites(graph, segment, [use.assignment]) }),
+    ...(drivers && { staticSites: assignmentSites(graph, segment, drivers.assignments) }),
+  };
+}
+
+function temporalEvidenceStep(graph: TimeGraph, node: number, link: PathLink) {
+  // One value change can cross many parallel assignments. Keep the overview
+  // bounded even when a wide bus is driven by a separate gate on each bit.
+  const additionalSiteLimit = 7;
+  const edge = "edge" in link ? link.edge : undefined;
+  const gap = "gap" in link ? link.gap : undefined;
+  const evidence = linkEvidence(link);
+  const use = gap?.target === link.target ? gap.evidence?.use : undefined;
+  const segment = edge?.segment ?? gap?.segment;
+  const assignment = edge?.assignment ?? use?.assignment;
+  const alsoAssignments = edge?.alsoAssignments?.slice(0, additionalSiteLimit);
+  const sites = segment === undefined || assignment === undefined ? [] :
+    assignmentSites(graph, segment, [assignment, ...(alsoAssignments ?? [])]);
+  const source = graph.nodes?.[node];
+  const target = graph.nodes?.[link.target];
+  return {
+    source: node,
+    target: link.target,
+    record: { section: edge ? "edges" : "gaps", offset: link.offset },
+    ...(link.feedback && { feedback: true }),
+    sourceSignal: source?.signal,
+    sourceTick: source?.point.tick,
+    sourceCallbackOrdinal: source && traceCallbackOrdinal(source.point),
+    ...(source?.point.initialCallbackOrdinal !== undefined && { sourceInitialSample: true }),
+    targetSignal: target?.signal,
+    targetTick: target?.point.tick,
+    targetCallbackOrdinal: target && traceCallbackOrdinal(target.point),
+    ...(target?.point.initialCallbackOrdinal !== undefined && { targetInitialSample: true }),
+    kind: evidence?.kind ?? use?.kind,
+    role: edge ? (edge.role ?? edge.kind) : "continuation",
+    segment,
+    assignment,
+    ...(gap && { continuation: {
+      gap: gap.gap,
+      reason: gap.evidence?.reason,
+      role: use?.evidence?.role ?? use?.kind,
+      ...(gap.target !== link.target && { anchor: true }),
+      ...(use?.edge && { edge: use.edge }),
+      ...(gap.evidence?.historyCutoff !== undefined && { historyCutoff: gap.evidence.historyCutoff }),
+    } }),
+    ...(sites.length && { sites }),
+    ...(edge?.alsoAssignments?.length && {
+      alsoAssignments,
+      ...(edge.alsoAssignments.length > additionalSiteLimit && {
+        omittedAssignments: edge.alsoAssignments.length - additionalSiteLimit,
+      }),
+    }),
+    confidence: evidence?.confidence,
+    timing: evidence?.timing,
+    callbackOrder: evidence?.callbackOrder,
+    continuousCause: evidence?.continuousCause,
+    portTransfer: evidence?.portTransfer,
+    driveDelay: evidence?.driveDelay,
+    rhsSample: evidence?.rhsSample,
+    rhsSampleEvidence: evidence?.rhsSampleEvidence,
+    sourceWriteEvidence: evidence?.sourceWriteEvidence,
+    controlSampleEvidence: evidence?.controlSampleEvidence,
+    branchEntry: evidence?.branchEntry,
+    waitResumeCause: evidence?.waitResumeCause,
+    waitResumeCallbackOrdinal: evidence?.waitResumeCallbackOrdinal,
+    recordedCommitOrdinal: evidence?.recordedCommitOrdinal,
+    arrayIndexEvidence: evidence?.arrayIndexEvidence,
+    packedIndexEvidence: evidence?.packedIndexEvidence,
+  };
+}
+
+// Return one shortest dependency chain per boundary in the original snapshot's
+// numbering. Only the overview is bounded. The graph cursor retains every link.
+export function temporalEvidencePaths(
+  graph: TimeGraph,
+  nodeIds: readonly number[],
+  operation?: AbortSignal,
+  { routes } = temporalRoutes(graph, operation),
+  stepOffset = 0,
+) {
+  operation?.throwIfAborted();
+  return nodeIds.flatMap((nodeId) => {
+    const path = routes.get(nodeId);
+    if (!path) return [];
+    const steps = [];
+    let node = nodeId;
+    const start = Math.min(stepOffset, path.hops);
+    for (let i = 0; i < start; i++) {
+      if (i % 128 === 0) operation?.throwIfAborted();
+      node = routes.get(node)!.link!.target;
+    }
+    while (node !== path.root && steps.length < 32) {
+      const link = routes.get(node)!.link!;
+      steps.push(temporalEvidenceStep(graph, node, link));
+      node = link.target;
+    }
+    return [
+      {
+        nodeId,
+        root: path.root,
+        hops: path.hops,
+        steps,
+        ...(stepOffset && { stepOffset: start }),
+        ...(start + steps.length < path.hops && { nextStepOffset: start + steps.length }),
+        omitted: path.hops - start - steps.length,
+      },
+    ];
+  });
+}
+
+export function temporalEvidencePages(graph: TimeGraph, operation?: AbortSignal, lookup?: StaticSignalLookup) {
+  const tree = temporalRoutes(graph, operation);
+  const endpoints = temporalEndpoints(graph, operation, tree);
+  let consumers: Map<number, PathLink[]> | undefined;
+  let gaps: Map<number, number[]> | undefined;
+
+  function consumerIndex(signal: AbortSignal) {
+    const result = new Map<number, PathLink[]>();
+    for (const inputs of tree.incoming.values()) {
+      signal.throwIfAborted();
+      for (const link of inputs) {
+        const list = result.get(link.source);
+        if (list) list.push(link);
+        else result.set(link.source, [link]);
+      }
+    }
+    return result;
+  }
+
+  function gapIndex(signal: AbortSignal) {
+    const result = new Map<number, number[]>();
+    for (const [offset, gap] of graph.gaps.entries()) {
+      signal.throwIfAborted();
+      for (const id of new Set([gap.target, gap.anchor])) {
+        if (id === undefined) continue;
+        const list = result.get(id);
+        if (list) list.push(offset);
+        else result.set(id, [offset]);
+      }
+    }
+    return result;
+  }
+
+  return {
+    roots: graph.roots,
+    endpoints,
+    adjacent(node: number, section: "inputs" | "consumers" | "gaps", signal: AbortSignal) {
+      signal.throwIfAborted();
+      if (!Number.isSafeInteger(node) || !graph.nodes[node])
+        throw Error("Select a valid nodeId in the time graph snapshot.");
+      if (section === "gaps") {
+        const offsets = (gaps ??= gapIndex(signal)).get(node) ?? [];
+        return {
+          length: offsets.length,
+          at: (i: number) => graph.gaps[offsets[i]],
+          references: (start: number, count: number) =>
+            offsets.slice(start, start + count).map(offset => gapReference(graph, offset, node, lookup)),
+        };
+      }
+      const index = section === "inputs" ? tree.incoming : (consumers ??= consumerIndex(signal));
+      const links = index.get(node) ?? [];
+      return {
+        length: links.length,
+        at(offset: number) {
+          const link = links.at(offset);
+          if (!link) return;
+          return {
+            ...temporalEvidenceStep(graph, link.source, link),
+            sourceValue: graph.nodes[link.source].point.value,
+            targetValue: graph.nodes[link.target].point.value,
+          };
+        },
+      };
+    },
+    // Export each shared suffix once. Every upstream and downstream link
+    // refers to the same stable node IDs as timing.json and the MCP pages.
+    *pathNodes(signal: AbortSignal) {
+      const offsets = new Map<number, number>();
+      for (const [offset, endpoint] of endpoints.entries()) offsets.set(endpoint.nodeId, offset);
+      for (const [id, node] of graph.nodes.entries()) {
+        if (id % 128 === 0) signal.throwIfAborted();
+        const route = tree.routes.get(id);
+        if (!route) continue;
+        const { link, hops } = route;
+        const offset = offsets.get(id);
+        const inputs = tree.incoming.get(id) ?? [];
+        const endpoint = offset === undefined ? undefined : endpoints[offset];
+        const records = endpoint?.gaps.length ? (gaps ??= gapIndex(signal)).get(id) : undefined;
+        yield {
+          id, node, hops, offset,
+          staticSignals: lookup?.(node),
+          endpoint,
+          gaps: (records ?? []).flatMap(index => {
+            const gap = graph.gaps[index];
+            return gap.status === "joined" ? [] : [{ gap, ...gapReference(graph, index, id, lookup) }];
+          }),
+          inputs: inputs.map(input => {
+            const source = graph.nodes[input.source];
+            return {
+              id: input.source, signal: source.signal, tick: source.point.tick,
+              // A tree link already has its evidence on the source node's
+              // return arrow. Other uses need the site at this end instead.
+              other: tree.routes.get(input.source)?.link !== input
+                ? () => temporalEvidenceStep(graph, input.source, input) : undefined,
+            };
+          }),
+          step: link && temporalEvidenceStep(graph, id, link),
+        };
+      }
+    },
+    evidencePaths(stepOffset: number, signal: AbortSignal) {
+      return {
+        length: endpoints.length,
+        at(index: number) {
+          const endpoint = endpoints.at(index);
+          if (endpoint) return temporalEvidencePaths(graph, [endpoint.nodeId], signal, tree, stepOffset)[0];
+        },
+      };
+    },
+  };
+}
+
 export function traceGraphPaths(
   graph: TimeGraph & {
     nodes: (TimeGraph["nodes"][number] & { sourceNode?: number })[];
@@ -184,26 +606,10 @@ export function traceGraphPaths(
   if (requested.some((id) => !Number.isSafeInteger(id) || !graph.nodes[id]))
     throw Error("A requested node is outside the trace graph snapshot.");
 
-  const incoming = new Map<number, PathLink[]>();
-  function add(link: PathLink) {
-    const links = incoming.get(link.target);
-    if (links) links.push(link);
-    else incoming.set(link.target, [link]);
-  }
-  for (const edge of graph.edges)
-    add({ source: edge.source, target: edge.target, edge });
-  for (const gap of graph.gaps) {
-    if (gap.status !== "joined" || gap.source === undefined) continue;
-    for (const target of new Set([gap.target, gap.anchor])) {
-      if (target !== undefined && target !== gap.source)
-        add({ source: gap.source, target, gap });
-    }
-  }
-
   const { paths, selected, links, roots } = dependencyPaths(
     graph.roots,
     requested,
-    incoming,
+    incomingDependencies(graph, operation),
     mode,
     operation,
   );
@@ -233,6 +639,11 @@ export function traceGraphPaths(
       retainAssignment(edge.segment, edge.assignment);
       for (const assignment of edge.alsoAssignments ?? [])
         retainAssignment(edge.segment, assignment);
+      for (const origin of edge.additionalSources ?? []) {
+        retainAssignment(origin.segment, origin.assignment);
+        for (const assignment of origin.alsoAssignments ?? [])
+          retainAssignment(origin.segment, assignment);
+      }
     } else {
       const { gap } = link;
       const selectedGap = joinedGaps.get(gap) ?? {
@@ -259,8 +670,6 @@ export function traceGraphPaths(
         node.point.recordedWriter.assignment,
       );
   }
-  const byReason: TimeGraph["gapSummary"]["byReason"] = {};
-  const byBindingIssue: TimeGraph["gapSummary"]["byBindingIssue"] = {};
   const otherGaps: TimeGraph["gaps"] = [];
   for (const gap of graph.gaps) {
     const source = gap.source === undefined ? undefined : local.get(gap.source);
@@ -282,21 +691,15 @@ export function traceGraphPaths(
     }
     if (gap.evidence.use)
       retainAssignment(gap.segment, gap.evidence.use.assignment);
+    for (const id of gap.evidence.staticDrivers?.assignments ?? [])
+      retainAssignment(gap.segment, id);
+    for (const origin of gap.additionalSources ?? []) {
+      retainAssignment(origin.segment, origin.assignment);
+      for (const id of origin.staticDriverAssignments ?? [])
+        retainAssignment(origin.segment, id);
+    }
   }
   const gaps = [...joinedGaps.values(), ...otherGaps];
-  const counts = { joined: 0, pending: 0, unmatched: 0, unresolved: 0 };
-  for (const { evidence, status } of gaps) {
-    counts[status]++;
-    (byReason[evidence.reason] ??= {
-      joined: 0,
-      pending: 0,
-      unmatched: 0,
-      unresolved: 0,
-    })[status]++;
-    if (evidence.bindingIssue)
-      byBindingIssue[evidence.bindingIssue] =
-        (byBindingIssue[evidence.bindingIssue] ?? 0) + 1;
-  }
   return {
     mode,
     paths,
@@ -308,18 +711,15 @@ export function traceGraphPaths(
       gaps,
       feedbackEdges: temporalFeedback(nodes.length, edges, gaps),
       assignmentSources,
-      gapSummary: {
-        ...counts,
-        byReason,
-        byBindingIssue,
-      },
+      gapSummary: summarizeTemporalGaps(gaps, nodes),
     },
   };
 }
 
 export function tracePathReport(
   { graph, mode, paths }: ReturnType<typeof traceGraphPaths>,
-  pages: readonly string[],
+  pages: Iterable<string>,
+  workspace?: string,
 ) {
   const code = (value: string) => "`" + value.replace(/[`\r\n]/g, " ") + "`";
   function writerLines(writer: RecordedWriter, segment?: number) {
@@ -371,11 +771,7 @@ export function tracePathReport(
         kind +
         (instance ? " · " + code(instance) : "") +
         " · " +
-        code(location.uri) +
-        " L" +
-        (location.range.start.line + 1) +
-        ":" +
-        (location.range.start.character + 1),
+        sourcePosition(location, workspace),
     ),
   );
   return [
@@ -420,12 +816,23 @@ export function tracePathReport(
         graph.scale +
         "/tick" +
         (node.point.value === undefined ? "" : " · " + code(node.point.value)) +
+        (node.point.unorderedMembers ? " · settled value, member order unknown" : "") +
         (node.point.orderAtTick === undefined
           ? ""
           : " · Change " + node.point.orderAtTick) +
         (node.point.valueChangeOrdinal === undefined
           ? ""
-          : " · Value-change callback " + node.point.valueChangeOrdinal),
+          : " · Value-change callback " + node.point.valueChangeOrdinal) +
+        (node.point.initialCallbackOrdinal === undefined
+          ? ""
+          : " · Initial sample callback " + node.point.initialCallbackOrdinal),
+      ...(node.point.loopIndex ? ["  - " + loopIndexLabel(node.point.loopIndex)] : []),
+      ...(node.point.memorySources ?? []).map(load =>
+        "  - " + code(memorySourceLabel(load)) + " · " + code(load.path) +
+        " · SHA-256 " + code(load.sha256) +
+        (load.word.bits ? " · file " + code(load.word.bits) : "") +
+        (load.word.observedBits ? " · tick 0 " + code(load.word.observedBits) : ""),
+      ),
       ...(node.point.recordedWriter
         ? writerLines(node.point.recordedWriter)
         : []),
@@ -460,10 +867,9 @@ export function tracePathReport(
         edge.target +
         " · " +
         temporalEdgeLabel(edge) +
-        " · S" +
-        edge.segment +
-        "/A" +
-        (edge.assignment + 1),
+        " · " +
+        [edge.assignment, ...(edge.alsoAssignments ?? [])]
+          .map(assignment => assignmentReference(edge.segment, assignment)).join(" "),
     ),
     ...graph.gaps
       .filter(({ status }) => status === "joined")
@@ -491,6 +897,7 @@ export function tracePathReport(
           "",
           "## Evidence gaps on these paths",
           "",
+          ...timeZeroGapNotes(graph.gapSummary),
           ...graph.gaps.flatMap((gap) => {
             if (gap.status === "joined") return [];
             const { evidence } = gap;
@@ -508,7 +915,8 @@ export function tracePathReport(
                 gap.status +
                 " · " +
                 temporalGapLabel(evidence) +
-                (reference ? " · " + reference : ""),
+                (reference ? " · " + reference : "") +
+                staticDriverLabel(evidence, id => assignmentReference(gap.segment, id)),
             ];
             if (evidence.continuation) {
               const { signal, tick, changeOrder, historyStart } =

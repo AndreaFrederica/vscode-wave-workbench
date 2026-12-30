@@ -352,7 +352,7 @@ impl Session {
                 }
                 Selection::read(view, expression)?
             }
-            0x240123 | 0x260123 => {
+            0x240123 | 0x260123 | 0x310123 | 0x320123 => {
                 if view.pointer(expression + 16)? != Some(owner) {
                     return Ok(None);
                 }

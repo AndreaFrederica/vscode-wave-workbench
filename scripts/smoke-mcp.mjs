@@ -20,6 +20,9 @@ if (process.platform !== "win32") await mkdir(longTemp);
 const mcp = resolve("dist/mcp.js");
 const hosts = [];
 const windows = process.platform === "win32";
+// Launching Node under ARM emulation can take over five seconds. Give all
+// new processes the same startup budget, separate from IPC cancellation.
+const startupTimeoutMs = 10_000;
 const { socketDirectory: workspaceSocketDirectory } = createRequire(
   import.meta.url,
 )(resolve("dist/mcp-stdio.js"));
@@ -35,7 +38,13 @@ if (process.argv[4]) {
 const server = serveWaveMcp(
   process.argv[2],
   async (name, args, signal) => {
-    if (name === "wave_list") return { selected: waveform, views: [waveform] };
+    if (name === "wave_list") {
+      if (require("node:fs").existsSync(require("node:path").join(process.argv[2], "busy")))
+        throw Error("Window discovery unavailable during export");
+      if (require("node:fs").existsSync(require("node:path").join(process.argv[2], "opening-report")))
+        await new Promise(resolve => setTimeout(resolve, 3200));
+      return { selected: waveform, views: [waveform] };
+    }
     if (args.signal === "cancel.me") {
       await new Promise((resolve) => {
         signal.addEventListener("abort", resolve, { once: true });
@@ -65,17 +74,17 @@ async function startHost(waveform) {
   const exited = once(child, "exit");
   hosts.push({ child, exited });
   const [message] = await once(child, "message", {
-    signal: AbortSignal.timeout(5000),
+    signal: AbortSignal.timeout(startupTimeoutMs),
   });
   assert.match(message, /^MCP socket /);
   return { child, exited, socket: message.slice("MCP socket ".length) };
 }
 
-function call(name, args) {
+function call(name, args, timeout = startupTimeoutMs) {
   const child = spawnSync(process.execPath, [mcp, workspace], {
     encoding: "utf8",
     env,
-    timeout: 10000,
+    timeout,
     input:
       JSON.stringify({
         jsonrpc: "2.0",
@@ -137,11 +146,18 @@ try {
     waveform: second,
     signal: "dut.q",
   });
+  const busy = join(workspace, "busy");
+  await writeFile(busy, "");
   const resumed = call("wave_trace_resume", {
     continuationCursor:
       primary.child.pid + ".7b87c4bc-79fb-4bec-8ac3-ce5174fdc3ec",
   });
   assert.deepEqual(JSON.parse(resumed.content[0].text), { waveform: first });
+  const job = call("wave_trace_job", {
+    jobId: primary.child.pid + ".7b87c4bc-79fb-4bec-8ac3-ce5174fdc3ec",
+    action: "status",
+  });
+  assert.deepEqual(JSON.parse(job.content[0].text), { waveform: first });
   const page = call("wave_trace_graph_page", {
     graphCursor: other.child.pid + ".7b87c4bc-79fb-4bec-8ac3-ce5174fdc3ec",
     section: "nodes",
@@ -152,6 +168,7 @@ try {
     nodeIds: [1, 2],
   });
   assert.deepEqual(JSON.parse(focus.content[0].text), { waveform: second });
+  await rm(busy);
   assert.match(
     call("wave_trace_resume", { continuationCursor: "invalid" }).content[0]
       .text,
@@ -205,7 +222,7 @@ try {
     client.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...payload }) + "\n");
   try {
     const start = once(other.child, "message", {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(startupTimeoutMs),
     });
     request({
       id: "trace",
@@ -235,13 +252,15 @@ try {
   other.child.send("stop");
   assert.deepEqual(await other.exited, [0, null]);
   assert(!(await registrations()).includes(registration(other)));
+  // Opening a report can take longer than the multi-window discovery timeout.
+  await writeFile(join(workspace, "opening-report"), "");
   const playback = call("wave_execution_trace", {
     instance: "dut",
     signal: "q",
     executionLog: "trace.jsonl",
     tick: "1",
     recordingOnly: true,
-  });
+  }, startupTimeoutMs + 3200);
   assert.deepEqual(JSON.parse(playback.content[0].text), {
     waveform: first,
     signal: "q",

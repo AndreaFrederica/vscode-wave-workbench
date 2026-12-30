@@ -117,6 +117,10 @@ interface PortConnections {
   loads: Set<string>;
 }
 
+function isRtlParameter(node: AstNode) {
+  return node.isParam || node.varType === "GPARAM" || node.varType === "LPARAM";
+}
+
 function packedPortConstant(expression: AstNode) {
   if (expression.type !== "CONST") return undefined;
   const parsed = /^(\d+)'(s?)([bh])([0-9a-fxz]+)$/i.exec(expression.name ?? "");
@@ -243,10 +247,12 @@ export class VerilatorDesign implements DesignSession {
   private interfaceTypes = new Map<string, AstNode>();
   private packedRanges = new Map<string, [number, number]>();
   private arrayTypes = new Map<string, AstNode>();
+  private declarationTypes = new Map<string, AstNode>();
   private integralTypes = new Map<string, LocalOperandShape & { width: number; twoState: boolean }>();
   private scopes = new Map<string, Scope>();
   private roots: Scope[] = [];
   private contents = new WeakMap<AstNode, Contents>();
+  private declaredVariables = new WeakMap<AstNode, Map<string, AstNode>>();
   private generateLabelsByDefinition = new WeakMap<
     AstNode,
     DesignGenerateLabel[]
@@ -262,6 +268,8 @@ export class VerilatorDesign implements DesignSession {
   >();
   private byModule?: Map<string, Location[]>;
   private sourceFiles = new Map<string, string>();
+  private internalSourceFiles = new Set<string>();
+  private fileModules = new Map<string, Set<string>>();
   readonly librarySourceFiles: readonly string[];
   private top: Scope;
 
@@ -311,6 +319,8 @@ export class VerilatorDesign implements DesignSession {
   ) {
     this.path = filename;
     for (const type of types) {
+      if (type.addr && (type.type === "REFDTYPE" || type.type === "ENUMDTYPE"))
+        this.declarationTypes.set(type.addr, type);
       if (type.type === "BASICDTYPE" && type.addr &&
           /^(?:bit|logic|reg|byte|shortint|int|longint|integer|time)$/.test(type.keyword ?? "")) {
         const bounds = /^(-?\d+):(-?\d+)$/.exec(type.range ?? "");
@@ -348,9 +358,17 @@ export class VerilatorDesign implements DesignSession {
         )
         .find((candidate) => existsSync(candidate));
       this.sourceFiles.set(id, source || original);
+      if (file.filename?.startsWith("<"))
+        this.internalSourceFiles.add(source || original);
     }
     for (const definition of definitions) {
       if (!definitionKinds[definition.type] || !definition.name) continue;
+      const file = this.location(definition.loc).file;
+      if (file) {
+        let modules = this.fileModules.get(file);
+        if (!modules) this.fileModules.set(file, (modules = new Set()));
+        modules.add(rtlName(definition));
+      }
       if (definition.addr) this.definitions.set(definition.addr, definition);
       this.definitionsByName.set(
         definition.name,
@@ -370,10 +388,11 @@ export class VerilatorDesign implements DesignSession {
           .filter(Boolean),
       ),
     ];
+    const topModules = definitions.filter(
+      (node) => node.type === "MODULE" && node.level === 1 && !node.inLibrary,
+    );
     const top =
-      definitions.find(
-        (node) => node.type === "MODULE" && node.level === 1 && !node.inLibrary,
-      ) ||
+      topModules[0] ||
       definitions.find((node) => node.type === "MODULE" && !node.inLibrary);
     if (!top) throw Error("Verilator JSON contains no elaborated top module");
     const name = rtlName(top);
@@ -387,6 +406,15 @@ export class VerilatorDesign implements DesignSession {
       ) || (dumpedScopes.has("TOP") ? "TOP" : name);
     this.top = this.makeScope(topPath, "", top, top);
     this.roots.push(this.top);
+    for (const root of topModules.slice(1)) {
+      const name = rtlName(root);
+      const waveName = "TOP." + name;
+      const fullname = [...dumpedScopes].some(
+        (scope) => scope === waveName || scope.startsWith(waveName + "."),
+      ) ? waveName : name;
+      if (!this.scopes.has(fullname))
+        this.roots.push(this.makeScope(fullname, "", root, root));
+    }
     for (const node of definitions) {
       if (
         node.type !== "PACKAGE" ||
@@ -1358,8 +1386,125 @@ export class VerilatorDesign implements DesignSession {
     const scope = this.lookup(instance);
     if (!scope) return [];
     return [...this.scopeContents(scope).variables]
-      .filter(([, node]) => !node.isParam && node.varType !== "GPARAM" && node.varType !== "LPARAM")
+      .filter(([, node]) => !isRtlParameter(node))
       .map(([name]) => name);
+  }
+
+  private rtlVariables(owner: AstNode) {
+    const cached = this.declaredVariables.get(owner);
+    if (cached) return cached;
+    const variables = new Map<string, AstNode>();
+    for (const item of [...(owner.stmtsp ?? []), ...(owner.itemsp ?? [])]) {
+      const name = rtlName(item);
+      if (item.type === "VAR" && name && !item.isTemp) variables.set(name, item);
+    }
+    this.declaredVariables.set(owner, variables);
+    return variables;
+  }
+
+  rtlSignals(instance: string, includeParameters: boolean) {
+    const scope = this.lookup(instance);
+    if (!scope) return [];
+    return [...this.rtlVariables(scope.node.type === "CELL" ? scope.definition : scope.node)]
+      .filter(([, node]) =>
+        includeParameters || !isRtlParameter(node)
+      )
+      .map(([name]) => name);
+  }
+
+  get rtlTopModule() {
+    return this.top.record.module;
+  }
+
+  get rtlTopModules() {
+    return this.roots
+      .filter(({ record }) => record.kind === "npiModule")
+      .map(({ record }) => record.module);
+  }
+
+  hasRtlScope(instance: string) {
+    return this.lookup(instance) !== undefined;
+  }
+
+  rtlFiles() {
+    return [...new Set(this.sourceFiles.values())]
+      .filter(
+        (file) =>
+          !this.internalSourceFiles.has(file) &&
+          (this.fileModules.has(file) || /\.(?:svh?|vh?)$/i.test(file)),
+      )
+      .sort()
+      .map((file) => ({
+        file,
+        modules: [...(this.fileModules.get(file) ?? [])],
+      }));
+  }
+
+  rtlScope(instance: string) {
+    const scope = this.lookup(instance);
+    if (!scope) return;
+    const record = scope.record;
+    return {
+      path: record.fullname,
+      kind: record.kind,
+      module: record.module || rtlName(scope.definition),
+      parent: scope.parent,
+      declaration: this.sourcePosition(scope.definition.loc),
+      instantiation: scope.node !== scope.definition && scope.node.type === "CELL"
+        ? this.sourcePosition(scope.node.loc)
+        : undefined,
+    };
+  }
+
+  rtlSignal(instance: string, name: string) {
+    const scope = this.lookup(instance);
+    const node = scope && this.rtlVariables(scope.node.type === "CELL" ? scope.definition : scope.node).get(name);
+    if (!node) return;
+    const parameter = isRtlParameter(node);
+    const direction = portDirection(node);
+    const kind = parameter ? "Parameter" : direction ? "Port" :
+      node.varType === "WIRE" ? "Internal-wire" : "Internal-register";
+    let type = node.dtypep;
+    let enumValues: { name: string; bits: string }[] | undefined;
+    const visited = new Set<string>();
+    for (;;) {
+      const declaration = this.declarationTypes.get(type);
+      if (!declaration || visited.has(type)) break;
+      visited.add(type);
+      if (declaration.type === "ENUMDTYPE") {
+        enumValues = (declaration.itemsp ?? []).flatMap((entry) => {
+          const literal = entry.valuep?.[0];
+          const encoding = literal && packedPortConstant(literal);
+          const name = rtlName(entry);
+          return name && encoding ? [{ name, bits: encoding.bits }] : [];
+        });
+      }
+      type = declaration.refDTypep;
+    }
+    const declaration = this.sourcePosition(node.loc);
+    return {
+      path: instance + "." + name,
+      name,
+      instance,
+      module: rtlName(scope.definition),
+      direction,
+      kind,
+      type: parameter ? "Parameter" : direction ? "Port" : "Internal",
+      ...this.sampledIntegralType(type),
+      ...declaration,
+      declaration,
+      ...(enumValues?.length && { enumValues }),
+    };
+  }
+
+  rtlSignalDeclaration(name: string, includeParameters = true) {
+    for (const definition of this.definitionsByName.values()) {
+      if (definition?.type !== "MODULE") continue;
+      const signal = this.rtlVariables(definition).get(name);
+      if (!signal || (!includeParameters && isRtlParameter(signal))) continue;
+      const declaration = this.sourcePosition(signal.loc);
+      if (declaration.line) return declaration;
+    }
   }
 
   async instances(module: string) {

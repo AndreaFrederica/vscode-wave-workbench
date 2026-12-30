@@ -3,6 +3,57 @@
 import type { mergeStaticContinuationGraph } from "./rtl-static-continuations";
 import type { mergeTemporalContinuationGraph } from "./rtl-trace";
 
+type TimeGraph = ReturnType<typeof mergeTemporalContinuationGraph>;
+type Relation = TimeGraph["edges"][number] | TimeGraph["gaps"][number];
+type Origins = NonNullable<Relation["additionalSources"]>;
+
+// Overlapping cones can contribute millions of segment-local references to
+// a single snapshot. Store triples densely and expand only the relations a
+// page or selected path actually reads. Keep the original list for wide IDs.
+function packOrigins(sources: Origins) {
+  const edges = "edge" in sources[0];
+  const ids = new Uint32Array(3 * sources.length);
+  let others: number[][] | undefined;
+  for (const [index, source] of sources.entries()) {
+    const local = "edge" in source ? source.edge : source.gap;
+    const additional = "edge" in source ? source.alsoAssignments : source.staticDriverAssignments;
+    const offset = 3 * index;
+    ids[offset] = source.segment;
+    ids[offset + 1] = local;
+    ids[offset + 2] = source.assignment;
+    if (ids[offset] !== source.segment || ids[offset + 1] !== local || ids[offset + 2] !== source.assignment)
+      return;
+    if (additional) (others ??= [])[index] = additional;
+  }
+
+  return () => {
+    const result = [];
+    for (let offset = 0; offset < ids.length; offset += 3) {
+      const segment = ids[offset];
+      const local = ids[offset + 1];
+      const assignment = ids[offset + 2];
+      const additional = others?.[offset / 3];
+      result.push(edges
+        ? { segment, edge: local, assignment, alsoAssignments: additional }
+        : { segment, gap: local, assignment, ...(additional && { staticDriverAssignments: additional }) });
+    }
+    return result;
+  };
+}
+
+// The merge has finished writing these lists. Preserve the enumerable array
+// property used by JSON export, graph pages and focused-path copies.
+export function compactTemporalSources(graph: TimeGraph) {
+  for (const rows of [graph.edges, graph.gaps]) {
+    for (const row of rows) {
+      const sources = row.additionalSources;
+      if (!sources || sources.length < 32) continue;
+      const get = packOrigins(sources);
+      if (get) Object.defineProperty(row, "additionalSources", { get });
+    }
+  }
+}
+
 export function staticGraphSnapshot(
   graph: ReturnType<typeof mergeStaticContinuationGraph>,
 ) {
@@ -27,9 +78,7 @@ export function staticGraphSnapshot(
   };
 }
 
-export function temporalGraphSnapshot(
-  graph: ReturnType<typeof mergeTemporalContinuationGraph>,
-) {
+export function temporalGraphSnapshot(graph: TimeGraph) {
   const { nodes, edges, gaps, feedbackEdges, assignmentSources, ...metadata } =
     graph;
   return {
@@ -58,7 +107,7 @@ export function temporalGraphSnapshot(
 }
 
 export function traceGraphPage(
-  section: readonly unknown[],
+  section: Pick<readonly unknown[], "length" | "at">,
   offset: number,
   limit: number,
 ) {
@@ -80,7 +129,7 @@ export function traceGraphPage(
     index < Math.min(offset + limit, section.length);
     index++
   ) {
-    const item = section[index];
+    const item = section.at(index);
     const itemBytes = Buffer.byteLength(JSON.stringify(item)) + 1;
     if (items.length && bytes + itemBytes > maximumBytes) break;
     items.push(item);

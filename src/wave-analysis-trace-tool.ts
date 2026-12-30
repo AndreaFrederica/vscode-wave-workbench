@@ -4,7 +4,6 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import * as path from "node:path";
-import { type TraceProjectSelection } from "./project";
 import {
   appendContinuationReport,
   declaredSignalName,
@@ -15,13 +14,14 @@ import {
   staticTracePage,
   temporalMermaidOutput,
   temporalContinuationHistoryStart,
-  temporalSignalName,
+  temporalNames,
   temporalTraceReferences,
   temporalWaveformSignals,
   traceFeedback,
   traceContinuationTimeout,
   traceMermaidPages,
   traceReport,
+  type TraceSourceLink,
   type TraceOptions,
   type TemporalContinuation,
 } from "./rtl-trace";
@@ -34,10 +34,9 @@ import {
   summarizeStaticWalk,
   type StaticWalk,
 } from "./rtl-static-continuations";
-import { staticGraphSnapshot } from "./rtl-trace-graph-page";
 import type { TemporalLimits } from "./rtl-trace-candidates";
 import { executionReport } from "./rtl-execution";
-import { mermaidOutput } from "./trace-mermaid";
+import { mermaidMarkdown, mermaidOutput } from "./trace-mermaid";
 import { readTraceBuildManifest } from "./rtl-build-verification";
 
 import type {
@@ -45,14 +44,20 @@ import type {
   GetLiveTrace,
   TraceHost,
 } from "./wave-analysis-types";
-import type {
-  AnalysisProjects,
-  TraceRequestProject,
+import {
+  type AnalysisProjects,
+  type TraceRequestProject,
+  traceProjectOverride,
 } from "./wave-analysis-projects";
 import type { AnalysisBindings } from "./wave-analysis-bindings";
 import type { ObservedContext } from "./wave-analysis-observations";
 import type { AnalysisContext, LiveContext } from "./wave-analysis-context";
 import { continuationLimit, type TraceGraphs } from "./wave-analysis-graphs";
+import { signalDrivers, signalLoads } from "./wave-signal-report";
+import { contentionByTimeRange, type XEvidence } from "./wave-x-causes";
+import { liveContentionWindow, liveXCauses } from "./wave-live-x";
+import { traceableLiveSnapshot } from "./wave-live-tools";
+import { previewXCauses, xDiagrams, xExplanation, xPreviewClipped } from "./wave-x-report";
 import {
   traceExecutionComparisonReport,
   traceExecutionGraph,
@@ -78,14 +83,11 @@ export function createTraceTool<V extends AnalysisView>(
     "createStaticWalk" | "bindStaticFrontier" | "focusWaveTrace"
   >,
   context: AnalysisContext<V>,
-  graphs: TraceGraphs,
   workspace: string,
 ) {
   const { traceWaveSignal, createContinuationGuard } = projects;
   const { createStaticWalk, bindStaticFrontier, focusWaveTrace } = bindings;
-  const { traceWaveContext, verifyWaveTrace, traceLiveContext } = context;
-  const { saveGraph, retain, continuationOutput, pagedTemporal } = graphs;
-
+  const { traceWaveContext, verifyWaveTrace, traceLiveContext, traceWaveX } = context;
   return async function queryTraceTool(
     name: string,
     args: Record<string, unknown>,
@@ -94,9 +96,13 @@ export function createTraceTool<V extends AnalysisView>(
     requestProject: TraceRequestProject,
     pagedGraph: boolean,
     request: AnalysisRequest,
+    graphs: TraceGraphs,
   ): Promise<unknown> {
-    const live = name === "wave_live_trace" ? getLive() : undefined;
-    if (name === "wave_live_trace" && !live)
+    const { pagedStatic, retain, continuationOutput, pagedTemporal } = graphs;
+    const liveRange = name === "wave_trace_contention_range";
+    const useLive = name === "wave_live_trace" || liveRange;
+    const live = useLive ? getLive() : undefined;
+    if (useLive && !live)
       throw Error("Start a live simulation harness first.");
     if (
       live &&
@@ -109,7 +115,9 @@ export function createTraceTool<V extends AnalysisView>(
           historyStart?: string;
         })
       | undefined;
-    const requestedFollowLimit = continuationLimit(args);
+    // A continuation queries one segment with both follow flags cleared.
+    // Only the outer walk owns the long-running job's budget.
+    const requestedFollowLimit = continuationLimit(args, undefined, requestProject.signalWalk?.limit);
     const decimalTick = (value: unknown) =>
       typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value);
     if (
@@ -138,20 +146,14 @@ export function createTraceTool<V extends AnalysisView>(
         "The continuation history must start at or before its transition.",
       );
     const followLimit = anchor ? 1 : requestedFollowLimit;
+    const overview = requestProject.signalReportDeadline !== undefined;
     const continuationDeadline =
       followLimit === undefined
         ? undefined
-        : AbortSignal.timeout(traceContinuationTimeout);
+        : requestProject.signalReportDeadline ?? AbortSignal.timeout(traceContinuationTimeout);
     const direction = name === "wave_trace_loads" ? "loads" : "drivers";
     const signal = String(args.signal);
-    const filelist =
-      typeof args.filelist === "string"
-        ? path.resolve(workspace, args.filelist)
-        : undefined;
-    const videManifest =
-      typeof args.videManifest === "string"
-        ? path.resolve(workspace, args.videManifest)
-        : undefined;
+    const override = traceProjectOverride(workspace, args);
     const buildManifest =
       typeof args.buildManifest === "string"
         ? await readTraceBuildManifest(
@@ -176,17 +178,6 @@ export function createTraceTool<V extends AnalysisView>(
       includeCompilation:
         buildManifest || followLimit !== undefined ? true : undefined,
     };
-    const override: TraceProjectSelection | undefined = filelist
-      ? {
-          filelist,
-          workingDirectory:
-            typeof args.simulationDirectory === "string"
-              ? path.resolve(workspace, args.simulationDirectory)
-              : path.dirname(filelist),
-        }
-      : videManifest
-        ? { videManifest }
-        : undefined;
     const limits = {
       nodes: args.maxTemporalNodes as number | undefined,
       edges: args.maxTemporalEdges as number | undefined,
@@ -194,26 +185,59 @@ export function createTraceTool<V extends AnalysisView>(
       changeOrder: args.changeOrder as number | undefined,
       clockSample: args.clockSample as TemporalLimits["clockSample"],
     };
-    let result = await traceWaveSignal(
+    const staticQuery =
+      name === "wave_trace_drivers" || name === "wave_trace_loads";
+    // A focused timing pass retains rejected writer candidates. Recompute
+    // that projection for the static graph, which can exclude entire lanes.
+    const preview = overview && pagedGraph && name === "wave_trace_drivers" &&
+      !requestProject.signalPreview?.result.trace.bitSelection
+      ? requestProject.signalPreview : undefined;
+    let result = await (preview ? Promise.resolve(preview.result) : traceWaveSignal(
       viewer,
       direction,
-      signal,
+      // Bind a part to the recorded declaration before [i:i] can become
+      // a projected bit. The range scanner filters the original selection.
+      liveRange ? declaredSignalName(signal) : signal,
       traceOptions,
       cancellation.token,
       override,
       buildManifest,
       requestProject,
-    ).finally(() => {
+    )).finally(() => {
       operation.removeEventListener("abort", cancel);
       cancellation.dispose();
     });
     operation.throwIfAborted();
-    if (result.undumped) return result.trace;
-    if (!live) result = await focusWaveTrace(viewer, result, signal, direction);
+    if (preview) await requestProject.assertSignalContext();
+    const recording = typeof args.executionLog === "string"
+      ? path.resolve(workspace, args.executionLog) : undefined;
+    // Timing, drivers and loads must refer to the same compilation and dump.
+    const reportGuard = overview && pagedGraph && !requestProject.assertSignalContext
+      ? await createContinuationGuard(viewer, result, live, recording) : undefined;
+    if (reportGuard) requestProject.assertSignalContext = reportGuard.assertCurrent;
+    // A range scan uses the declaration's change ordinals, then filters lanes.
+    // Focusing a [bit:bit] part here would renumber the callback sequence.
+    if (!preview && !liveRange && (!live ||
+        /\[\s*-?\d+\s*:\s*-?\d+\s*\]$/.test(signal) || result.trace.assignments.some(site => site.primitive)))
+      result = await focusWaveTrace(viewer, result, signal, direction, staticQuery ? "static" : "temporal");
     operation.throwIfAborted();
-    const trace = await bindStaticFrontier(viewer, result);
+    const trace = preview ? result.trace : await bindStaticFrontier(viewer, result);
     operation.throwIfAborted();
     result = { ...result, trace };
+    if (liveRange && live) {
+      const snapshot = traceableLiveSnapshot(live);
+      if (!snapshot) throw Error("Pause at the end of a simulation time slot to scan live contention.");
+      const guard = await createContinuationGuard(viewer, result, live, recording);
+      const evidence = await traceLiveContext(viewer, result, live, operation, undefined, recording,
+        expand, limits, await live.rangeTraceEnd(args.to, operation), args.from as string);
+      const window = liveContentionWindow(trace, evidence, live, operation);
+      const page = await contentionByTimeRange(viewer, args, window, operation);
+      await guard.assertCurrent();
+      operation.throwIfAborted();
+      if (traceableLiveSnapshot(live) !== snapshot)
+        throw Error("The live simulation changed during the contention scan.");
+      return page;
+    }
     const { instance } = result;
     const feedbackEdges = traceFeedback(trace);
     const staticCoverage = staticTraceCoverage(trace);
@@ -231,8 +255,6 @@ export function createTraceTool<V extends AnalysisView>(
       staticContinuationGraphMermaid?: string;
       staticContinuationGraphMermaidPages?: string[];
     } = {};
-    const staticQuery =
-      name === "wave_trace_drivers" || name === "wave_trace_loads";
     const graphOnly = staticQuery && args.output === "graph";
     const paginating =
       args.pageSize !== undefined || args.pageCursor !== undefined;
@@ -249,7 +271,7 @@ export function createTraceTool<V extends AnalysisView>(
       staticWalk = await state.run(
         followLimit,
         operation,
-        continuationDeadline,
+        typeof continuationDeadline === "function" ? continuationDeadline() : continuationDeadline,
         undefined,
         requestProject,
       );
@@ -267,44 +289,20 @@ export function createTraceTool<V extends AnalysisView>(
         });
     }
     if (staticQuery && pagedGraph) {
-      const bitExpressions = new Map();
-      const graph = mergeStaticContinuationGraph(
-        trace,
-        staticWalk,
-        bitExpressions,
-      );
+      if (overview && direction === "drivers" && !requestProject.signalPreview)
+        requestProject.signalPreview = { result };
       return {
         output: "paged",
         signal,
         instance,
         direction,
         buildVerification: verification,
+        ...(overview && { summary: direction === "loads" ? signalLoads(trace) : signalDrivers({ ...trace, signal, staticCoverage }) }),
         continuationCursor: staticOutput.continuationCursor,
-        graphSnapshot: saveGraph(
-          staticGraphSnapshot(graph),
-          {
-            format: args.format,
-            fullReport: args.detail === "full",
-            staticTrace: { graph, direction, bitExpressions },
-            mermaid: () => mergedStaticMermaid(graph),
-            report: (pages) =>
-              appendContinuationReport(
-                traceReport(
-                  trace,
-                  direction,
-                  signal,
-                  feedbackEdges,
-                  staticCoverage,
-                ),
-                staticWalk &&
-                  staticContinuationReport(
-                    direction,
-                    staticWalk,
-                    staticContinuationMermaid(signal, staticWalk),
-                    pages(),
-                  ),
-              ),
-          },
+        graphSnapshot: pagedStatic(
+          trace, direction, signal,
+          link => traceReport(trace, direction, signal, feedbackEdges, staticCoverage, link),
+          args,
           staticWalk,
         ),
         ...(staticWalk
@@ -449,6 +447,23 @@ export function createTraceTool<V extends AnalysisView>(
       args.output === "temporal" ||
       (args.output === undefined && followLimit !== undefined);
     const fullReport = reportOnly || args.detail === "full";
+    const includeX = overview ? pagedGraph : fullReport;
+    function describeX(x: XEvidence | undefined) {
+      if (!includeX || !x) return;
+      const directory = trace.simulationProject?.workingDirectory ??
+        (live ? workspace : path.dirname(recording ?? viewer.uri.fsPath));
+      const preview = previewXCauses(x, 16, host, viewer, directory);
+      // The combined signal report renders its own X section ahead of the drivers.
+      if (overview) {
+        if (xPreviewClipped(preview))
+          requestProject.fullXReport = () => previewXCauses(x, Infinity, host, viewer, directory);
+        return { preview };
+      }
+      const diagrams = args.format === "mermaid" && preview.causes.length ? xDiagrams(signal, preview) : [];
+      const markdown = "\n\n" + xExplanation(preview, workspace) +
+        (diagrams.length ? "\n\n" + mermaidMarkdown(diagrams) : "");
+      return { preview, markdown, graphs: diagrams.length ? mermaidOutput("xMermaid", diagrams) : undefined };
+    }
     const temporalOutput = (
       context: ObservedContext["context"] | LiveContext["context"],
     ) => {
@@ -478,6 +493,7 @@ export function createTraceTool<V extends AnalysisView>(
           tick,
           historyStart,
           historyEnd,
+          ...("heldSample" in context && { heldSample: context.heldSample }),
           scale,
           provider,
           mode,
@@ -491,18 +507,21 @@ export function createTraceTool<V extends AnalysisView>(
           runtimeInputSource,
           runtimeMismatches,
           waveformBindings,
+          ...("packedSignalIds" in context && { packedSignalIds: context.packedSignalIds }),
         },
       };
     };
     const follow = async (
       context: Parameters<typeof temporalOutput>[0],
-      rootReport: () => string,
+      rootReport: (link?: TraceSourceLink) => string,
+      xEvidence?: XEvidence,
     ) => {
+      const initialTrace = () => ({ ...temporalOutput(context), ...(xEvidence && { xEvidence }) });
       if (followLimit === undefined || !continuationDeadline) {
         if (pagedGraph) {
           return {
             graphSnapshot: pagedTemporal(
-              temporalOutput(context),
+              initialTrace(),
               args.format,
               fullReport,
               rootReport,
@@ -518,21 +537,18 @@ export function createTraceTool<V extends AnalysisView>(
         changeOrder: limits.changeOrder,
         liveSessionId: live?.id,
       };
-      const recording =
-        typeof args.executionLog === "string"
-          ? path.resolve(workspace, args.executionLog)
-          : undefined;
-      const { assertCurrent } = await createContinuationGuard(
+      const { assertCurrent } = reportGuard ?? await createContinuationGuard(
         viewer,
         result,
         live,
         recording,
       );
-      const initial = temporalOutput(context);
+      const initial = initialTrace();
       const defaultHistoryStart = args.historyStart as string | undefined;
       const graph = initial.context.temporalTrace;
       let selected: TemporalContinuation[] | undefined;
       if (anchor) {
+        const names = temporalNames(context, trace.signals, initial.waveformSignals);
         const matches = graph?.nodes.flatMap((point, index) => {
           const waveform = initial.waveformSignals[point.signal];
           if (
@@ -544,10 +560,10 @@ export function createTraceTool<V extends AnalysisView>(
             point.value === undefined ||
             point.tick !== anchor.tick ||
             (anchor.changeOrder !== undefined &&
-              (point.orderAtTick ?? 1) !== anchor.changeOrder)
+              (point.unorderedMembers || (point.orderAtTick ?? 1) !== anchor.changeOrder))
           )
             return [];
-          const name = temporalSignalName(waveform, point.bit);
+          const name = names.point(point);
           return name === anchor.signal ||
             (point.bit === undefined &&
               declaredSignalName(name) === anchor.signal)
@@ -560,7 +576,8 @@ export function createTraceTool<V extends AnalysisView>(
           );
         const [{ index, point, name }] = matches;
         const continuation = {
-          signal: name,
+          signal: ("waveformCoordinates" in context &&
+            context.waveformCoordinates?.[point.signal + ":" + (point.bit ?? "")]) || name,
           tick: point.tick,
           changeOrder: point.orderAtTick,
           liveSessionId: live?.id,
@@ -620,9 +637,9 @@ export function createTraceTool<V extends AnalysisView>(
         operation,
         anchor
           ? AbortSignal.timeout(traceContinuationTimeout)
-          : continuationDeadline,
+          : typeof continuationDeadline === "function" ? continuationDeadline() : continuationDeadline,
         (point, abort) => query(point, abort, requestProject),
-        { assertCurrent, defaultHistoryStart, selected },
+        { assertCurrent, defaultHistoryStart, selected, progress: requestProject.signalWalk },
       );
       operation.throwIfAborted();
       if (pagedGraph) {
@@ -699,10 +716,17 @@ export function createTraceTool<V extends AnalysisView>(
         executionTransitions,
         upstreamExecution,
       } = evidence;
-      const report = () =>
-        traceReport(trace, "drivers", signal, feedbackEdges, staticCoverage) +
-        liveTraceReport(evidence, trace);
-      const { walkReport, ...continuations } = await follow(context, report);
+      const x = includeX || args.output === "trace"
+        ? await liveXCauses(trace, evidence, live, operation, args.presentation === "declaration",
+          args.sampling === "transition" || args.sampling === "endOfTick" ? args.sampling : undefined) : undefined;
+      operation.throwIfAborted();
+      if (live !== getLive()) throw Error("The live simulation session changed.");
+      const details = describeX(x);
+      const report = (link?: TraceSourceLink) =>
+        traceReport(trace, "drivers", signal, feedbackEdges, staticCoverage, link) +
+        liveTraceReport(evidence, trace, link) + (details?.markdown ?? "");
+      const { walkReport, ...continuations } = await follow(context, report, x);
+      if (overview && pagedGraph) requestProject.signalPreview = { result, context };
       if (pagedGraph)
         return {
           output: "paged",
@@ -714,6 +738,8 @@ export function createTraceTool<V extends AnalysisView>(
           executionCoverage,
           liveWriterCount,
           executionReplayMatch,
+          ...(overview && { summary: signalDrivers({ ...trace, signal, context, staticCoverage }, evidence,
+            details?.preview) }),
           ...continuations,
         };
       return {
@@ -726,6 +752,7 @@ export function createTraceTool<V extends AnalysisView>(
                 feedbackEdges,
                 context,
                 execution,
+                ...(x && { xEvidence: x }),
                 executionAssignments,
                 executionTransitions,
                 upstreamExecution,
@@ -739,6 +766,7 @@ export function createTraceTool<V extends AnalysisView>(
         liveWriterCount,
         executionReplayMatch,
         ...continuations,
+        ...details?.graphs,
         ...(reportOnly
           ? {
               tick: context.tick,
@@ -786,9 +814,7 @@ export function createTraceTool<V extends AnalysisView>(
             verification,
             undefined,
             operation,
-            typeof args.executionLog === "string"
-              ? path.resolve(workspace, args.executionLog)
-              : undefined,
+            recording,
             expand,
             limits,
           )
@@ -800,14 +826,22 @@ export function createTraceTool<V extends AnalysisView>(
       executionTransitions,
       upstreamExecution,
     } = evidence ?? {};
-    const report = () =>
-      traceReport(trace, direction, signal, feedbackEdges, staticCoverage) +
-      (context ? observationReport(context, trace) : "") +
+    const x = includeX && evidence
+      ? await traceWaveX(viewer, result, evidence, operation, verification, recording, expand, limits,
+          args.historyStart === "auto")
+      : undefined;
+    const details = describeX(x);
+    const report = (link?: TraceSourceLink) =>
+      traceReport(trace, direction, signal, feedbackEdges, staticCoverage, link) +
+      (context ? observationReport(context, trace, link) : "") +
       (execution ? executionReport(execution) : "") +
-      traceExecutionComparisonReport(evidence, execution?.events);
+      traceExecutionComparisonReport(evidence, execution?.events) + (details?.markdown ?? "");
+    const observed = { ...trace, signal, context, execution, staticCoverage };
     const { walkReport, ...continuations } = context
-      ? await follow(context, report)
+      ? await follow(context, report, x)
       : { walkReport: undefined };
+    if (overview && pagedGraph && context)
+      requestProject.signalPreview = { result, context };
     if (pagedGraph && context)
       return {
         output: "paged",
@@ -816,6 +850,7 @@ export function createTraceTool<V extends AnalysisView>(
         direction,
         tick: context.tick,
         buildVerification: verification,
+        ...(overview && { summary: signalDrivers(observed, evidence, details?.preview) }),
         ...continuations,
       };
     return {
@@ -838,6 +873,7 @@ export function createTraceTool<V extends AnalysisView>(
       staticCoverage,
       ...staticOutput,
       ...continuations,
+      ...details?.graphs,
       ...(verification ? { buildVerification: verification } : {}),
       ...(reportOnly
         ? {

@@ -42,10 +42,27 @@ function filelistFingerprint(info: BigIntStats) {
   return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
 }
 
+// Include dependencies are discovered by VIDE after indexing. Avoid caching
+// a project if any of those files may have changed while it was loading.
+export async function indexedInputFingerprint(filename: string, started: number) {
+  const info = await stat(filename, { bigint: true });
+  if (info.ctimeMs >= BigInt(started)) return;
+  return { path: filename, fingerprint: filelistFingerprint(info) };
+}
+
 export async function simulationInputFingerprint(filename: string) {
   let fingerprint: string | null;
   try {
-    fingerprint = filelistFingerprint(await stat(filename, { bigint: true }));
+    const info = await stat(filename, { bigint: true });
+    if (info.isDirectory() && path.basename(filename) === "kdb.elab++") {
+      // Verdi creates and removes .lock on every read-only open. Directory
+      // timestamps therefore change when another viewer opens the same KDB.
+      // The continuation guard fingerprints the database entries themselves.
+      const names = (await readdir(filename)).filter((name) => name !== ".lock").sort();
+      fingerprint = `${info.dev}:${info.ino}:` + JSON.stringify(names);
+    } else {
+      fingerprint = filelistFingerprint(info);
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     fingerprint = null;
@@ -632,6 +649,29 @@ export async function readSimulationFilelist(
   let workLibrary = "work";
   const sourceLibraries = new Map<string, string>();
   const libraryMaps = new Map<string, string>();
+  async function addVcsUvm(option: string) {
+    // KDB records the library used at build time. Prefer that path when
+    // analysis runs with another VCS version on PATH.
+    const packages = inventoryHdlFiles.filter(file => path.basename(file) === "uvm_pkg.sv");
+    const matching = packages.filter(file =>
+      option === "uvm" || path.basename(path.dirname(file)) === option);
+    const directory = matching.length === 1 ? path.dirname(matching[0]) :
+      !packages.length && process.env.VCS_HOME && option !== "uvm"
+        ? path.resolve(process.env.VCS_HOME, "etc", option)
+        : undefined;
+    if (!directory) return false;
+    const header = path.join(directory, "uvm_macros.svh");
+    const source = path.join(directory, "uvm_pkg.sv");
+    const inputs = await Promise.all([source, header].map(simulationInputFingerprint));
+    manifest.filelists.push(...inputs);
+    if (inputs.some(input => input.fingerprint === null)) return false;
+    if (!manifest.includeDirectories.includes(directory))
+      manifest.includeDirectories.push(directory);
+    if (!manifest.sources.some(file => file.path === source))
+      await addSource(source, manifest.sources);
+    return true;
+  }
+
   async function addSource(
     source: string,
     files: SimulationManifest["sources"],
@@ -719,9 +759,21 @@ export async function readSimulationFilelist(
         };
         if (buildCommand && ["-o", "-l", "-Mdir", "-j"].includes(arg)) {
           option(arg);
+        } else if (!unit && arg === "-ntb_opts") {
+          const value = option(arg);
+          if (!/^uvm(?:-1\.[12]|-ieee(?:-2020)?)?$/.test(value) || !(await addVcsUvm(value)))
+            diagnostics.add(`${arg} ${value}`);
+        } else if (!unit && ["-CFLAGS", "-LDFLAGS", "-Xcflags"].includes(arg)) {
+          // The compiler/linker argument can itself start with -I or -D.
+          // Passing it into the RTL preprocessor changes include resolution.
+          const value = args[++index];
+          if (!value) throw Error("Missing value for " + arg + " in " + filename);
+          diagnostics.add(`${arg} ${value}`);
+        } else if (buildCommand && ["-assert", "-xlrm"].includes(arg)) {
+          diagnostics.add(`${arg} ${option(arg)}`);
         } else if (
           buildCommand &&
-          (["-full64", "-64bit", "-kdb", "-sverilog"].includes(arg) ||
+          (["-full64", "-64bit", "-kdb", "-sverilog", "-genid_db", "-nogenid_db"].includes(arg) ||
             /^-debug_(?:access|region)(?:\+.*)?$/.test(arg))
         ) {
           continue;
@@ -884,7 +936,7 @@ export async function readSimulationFilelist(
         } else {
           const source = resolveInputPath(arg, base, filename);
           if (!source) continue;
-          if (!/\.(?:sv|v|svh|vh|svi)$/i.test(source)) {
+          if (!/\.(?:sv|v|svh|vh|svi|svp)$/i.test(source)) {
             diagnostics.add(arg);
             continue;
           }

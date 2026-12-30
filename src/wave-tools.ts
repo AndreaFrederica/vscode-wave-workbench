@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
-import { clipProperties, tool, validateCall } from "./mcp-stdio";
+import { waveMcpTools } from "./wave-mcp-schema";
+import { clipProperties, McpArgumentError, tool, validateCall } from "./mcp-stdio";
 import { mathActions } from "./wave-math-runtime";
+import { digitalQueryTools } from "./wave-query-tools";
+import { convertFstTool } from "./wave-convert-fst";
+import { runDiffTools } from "./wave-run-diff";
+import { staticTools } from "./wave-static-tools";
+import { maxTraceJobBudgetMs } from "./wave-trace-jobs";
+import { maxVcsWatches } from "./shared/live-wave";
 import type { TclNode } from "./tcl";
 
 const followAllContinuations = {
@@ -66,6 +73,10 @@ const traceProperties = {
 };
 const pagedTraceProperties = {
   ...traceProperties,
+  allowUndumped: {
+    type: "boolean",
+    description: "Allow a static query from a verified RTL declaration missing from the waveform.",
+  },
   signal: {
     type: "string",
     description:
@@ -102,7 +113,7 @@ const temporalLimits = {
   maxTemporalGaps: {
     type: "integer",
     minimum: 1,
-    maximum: 16384,
+    maximum: 65536,
     description:
       "Maximum gap records per time graph segment. Defaults to the edge budget and prioritizes distinct continuation requests.",
   },
@@ -120,7 +131,32 @@ const temporalLimits = {
       "Return the full trace, its report, the time graph with source references, or a cursor for paged graph output.",
   },
 } as const;
+const driverProperties = {
+  waveform: traceProperties.waveform,
+  signal: traceProperties.signal,
+  filelist: traceProperties.filelist,
+  simulationDirectory: traceProperties.simulationDirectory,
+  videManifest: traceProperties.videManifest,
+  buildManifest: traceProperties.buildManifest,
+  maxDepth: traceProperties.maxDepth,
+  maxSignals: traceProperties.maxSignals,
+  maxAssignments: traceProperties.maxAssignments,
+  changeOrder: temporalLimits.changeOrder,
+  maxTemporalNodes: temporalLimits.maxTemporalNodes,
+  maxTemporalEdges: temporalLimits.maxTemporalEdges,
+  maxTemporalGaps: temporalLimits.maxTemporalGaps,
+  tick: { type: "string", description: "Observation tick in this waveform." },
+  historyStart: { type: "string", description: "First history tick. Defaults to auto." },
+  executionLog: { type: "string", description: "Execution recording matching this waveform." },
+};
+const presentationProperties = {
+  apply: { type: "boolean", description: "Add traced signals, move cursor A and place an independent marker in the view." },
+  show: { type: "boolean", description: "Open the schematic panel in the foreground. Headless mode returns the same graph as data." },
+  maxNodes: { type: "integer", minimum: 1, maximum: 512 },
+  maxViewSignals: { type: "integer", minimum: 1, maximum: 64 },
+};
 export const toolDefinitions = [
+  ...waveMcpTools,
   tool(
     "wave_clock_domains",
     "Extract clock domains and structural crossings from the elaborated design and its simulation sources.",
@@ -212,7 +248,7 @@ export const toolDefinitions = [
       program: { type: "string" },
       cwd: { type: "string" },
       backend: { type: "string", enum: ["harness", "vcs"] },
-      signals: { type: "array", items: { type: "string" }, maxItems: 64 },
+      signals: { type: "array", items: { type: "string" }, maxItems: maxVcsWatches },
       statementScopes: {
         type: "array",
         items: { type: "string" },
@@ -306,6 +342,82 @@ export const toolDefinitions = [
       arguments: { type: "object" },
     },
     ["command"],
+  ),
+  ...digitalQueryTools,
+  convertFstTool,
+  ...runDiffTools,
+  ...staticTools,
+  tool(
+    "wave_present_trace",
+    "Build a bounded upstream schematic with driver evidence and source links. Supply contentionCallback to display a specific recorded X cause or driver handoff.",
+    {
+      ...driverProperties, ...presentationProperties, markerName: { type: "string" },
+      contentionCallback: {
+        type: "integer", minimum: 0,
+        description: "Use the callbackOrdinal, exact signal bit and tick from an X cause or driver change. Supply executionLog or liveSessionId. For a transient onset also pass the bit's changeOrder.",
+      },
+      liveSessionId: { type: "string", description: "Draw the upstream graph from this paused or finished session's retained samples and callbacks. Add contentionCallback to focus on one driver handoff." },
+    },
+    ["signal", "tick"],
+  ),
+  tool(
+    "wave_diff_trace",
+    "Compare runs, open the reference and first differing run at their earliest observed divergence and trace their upstream RTL.",
+    {
+      ...runDiffTools[0].inputSchema.properties,
+      ...presentationProperties,
+      projects: {
+        type: "array", minItems: 2, maxItems: 8,
+        description: "Optional RTL configuration per input path, in the same order. Use {} for automatic discovery.",
+        items: {
+          type: "object",
+          properties: {
+            design: { type: "string", description: "Matching Verilator tree or KDB path." },
+            filelist: driverProperties.filelist,
+            videManifest: driverProperties.videManifest,
+            simulationDirectory: driverProperties.simulationDirectory,
+            buildManifest: driverProperties.buildManifest,
+            executionLog: driverProperties.executionLog,
+            historyStart: driverProperties.historyStart,
+            maxDepth: traceProperties.maxDepth,
+            maxSignals: traceProperties.maxSignals,
+            maxAssignments: traceProperties.maxAssignments,
+          },
+        },
+      },
+    },
+    ["paths"],
+  ),
+  tool(
+    "wave_trace_active_drivers",
+    "Inspect direct RTL drivers and obtain stable driver IDs. With a waveform tick, include settled values and guards alongside evidence about the selected or preceding transition.",
+    {
+      ...driverProperties,
+      maxDrivers: { type: "integer", minimum: 1, maximum: 4096 },
+      sessionId: { type: "string", description: "Open static RTL session ID. Supply an elaborated path or source coordinates to list structural drivers." },
+      path: { type: "string", description: "Elaborated signal path in a static RTL session." },
+      file: { type: "string", description: "Source file in a static RTL session." },
+      line: { type: "integer", minimum: 1 },
+      column: { type: "integer", minimum: 1 },
+    },
+    [],
+  ),
+  tool(
+    "wave_driver_contributors",
+    "Inspect one driver assignment's data, control, trigger and index dependencies. Select an assignment from a matching driver trace.",
+    {
+      ...driverProperties,
+      signal: { type: "string", description: "Full waveform path, or the local identifier on the source line in a static session." },
+      assignment: { type: "integer", minimum: 0, maximum: 8191,
+        description: "Zero-based assignment index in the matching wave_trace_active_drivers, wave_trace_drivers or wave_static_trace result." },
+      driverId: { type: "string", description: "Stable driver ID returned by wave_trace_active_drivers. Supply this or assignment." },
+      sessionId: { type: "string", description: "Open static session ID. Supply a driver ID, an elaborated path, or valid source coordinates." },
+      path: { type: "string", description: "Elaborated signal path in a static session." },
+      file: { type: "string", description: "Source file relative to the static project's working directory or absolute." },
+      line: { type: "integer", minimum: 1, description: "One-based source line in a static session." },
+      column: { type: "integer", minimum: 1, description: "One-based UTF-16 source column in a static session." },
+    },
+    [],
   ),
   tool(
     "wave_find_event",
@@ -936,7 +1048,7 @@ export const toolDefinitions = [
       tick: {
         type: "string",
         description:
-          "Optional retained end-of-slot snapshot tick. Defaults to the latest snapshot.",
+          "Optional retained tick. Defaults to the latest end-of-slot snapshot. Between VCS snapshots, heldSample identifies values held under uninterrupted ordered callback coverage.",
       },
       liveSessionId: {
         type: "string",
@@ -955,22 +1067,117 @@ export const toolDefinitions = [
     ["signal"],
   ),
   tool(
+    "wave_trace_signal",
+    "Trace one signal automatically. Return upstream drivers, downstream loads, time-specific write evidence, reachable boundaries and a Mermaid overview. For an X observation, inspect timing.summary.x and page xCauses, xDriverChanges or xGaps on the timing graph. Graph cursors support full paths, reports and continuation. Specify a static sessionId for RTL without a waveform.",
+    {
+      ...traceProperties,
+      ...driverProperties,
+      maxDepth: { ...traceProperties.maxDepth, description: "Depth per traversal segment. Defaults to 3, or 256 with expandReachable." },
+      maxTemporalGaps: {
+        ...temporalLimits.maxTemporalGaps,
+        description: "Maximum gap records per timing segment. Defaults to 16384 for background jobs or the edge budget for synchronous requests.",
+      },
+      mode: { type: "string", enum: ["static", "waveform", "live"],
+        description: "Defaults to waveform at its final tick, static with sessionId, or live with liveSessionId." },
+      sessionId: { type: "string", description: "Elaborated wave_static_open session for static-only tracing." },
+      vcsWatch: {
+        type: "object",
+        description: "Plan VCS watches from the collected SystemVerilog drivers. Pass {} to include upstream candidates. The live launch list and missing inputs have priority. Returns vcsWatchPlan.signals and exports vcs-signals.json.",
+        properties: {
+          signals: { type: "array", items: { type: "string" }, maxItems: maxVcsWatches,
+            description: "Retain these fully qualified signals, such as the simulation clock." },
+          limit: { type: "integer", minimum: 1, maximum: maxVcsWatches,
+            description: "Cap the list at the target probe capacity. A live plan also respects the current probe limit." },
+        },
+      },
+      liveSessionId: { type: "string", description: "Require this live session. The latest retained snapshot is used by default. Missing VCS inputs can return vcsWatchPlan.signals for the next wave_live_start." },
+      includeLoads: { type: "boolean", description: "Include downstream static connections. Defaults to true." },
+      show: { type: "boolean", description: "Open the report and its trace in VS Code when using foreground MCP." },
+      preview: { type: "boolean", description: "Open the rendered Markdown report in foreground VS Code. Implies show." },
+      reportDirectory: {
+        type: "string",
+        description: "Export Markdown, Mermaid diagrams and all collected graph sections as JSON into a new wave-trace-* folder under this existing directory. Relative paths use the workspace. Returns reportFiles.index and reportFiles.summary, plus reportFiles.x for X evidence longer than the preview.",
+      },
+      background: {
+        type: "boolean",
+        description: "Run an extended traversal in this host. Returns jobId immediately. Keep this server open and use wave_trace_job for progress, cancellation and results.",
+      },
+      maxContinuations: {
+        type: "integer", minimum: 1, maximum: 100000,
+        description: "Background traversal limit per direction. Defaults to 16384. Read the final frontier and coverage for budget stops.",
+      },
+      maxStaticContinuations: {
+        type: "integer", minimum: 0, maximum: 100000,
+        description: "Optional lower cap per static direction in a background job, up to maxContinuations. Set 0 to keep local drivers and loads with resumable frontiers while following the full timing budget, e.g. to plan additional VCS watches.",
+      },
+      continuationBudgetMs: {
+        type: "integer", minimum: 1, maximum: maxTraceJobBudgetMs,
+        description: "Shared traversal time in milliseconds. Synchronous calls allow up to 100000 (default). Background jobs use waveWorkbench.traceBackgroundBudgetMs (default 3600000) and accept up to 86400000.",
+      },
+      followContinuations: temporalLimits.followContinuations,
+      followAllContinuations: { ...followAllContinuations, description: "Follow all reachable branches within the continuation budget. On by default unless followContinuations is supplied." },
+      allowUndumped: { type: "boolean", description: "Allow an undumped RTL signal in static mode." },
+      format: { ...traceProperties.format, description: "Return an inline Mermaid overview by default. Choose json for just structured evidence." },
+      detail: { ...traceProperties.detail, description: "Full includes Markdown. Long sections are available in wave_trace_graph_page with section report." },
+    },
+    ["signal"],
+  ),
+  tool(
     "wave_trace_drivers",
-    "Trace upstream RTL assignments from a dumped signal. VHDL FSDB members with an attached VCS KDB return Verdi static source locations.",
+    "Trace upstream RTL assignments from a signal. VHDL FSDB members with an attached VCS KDB return Verdi static source locations.",
     pagedTraceProperties,
     ["signal"],
   ),
   tool(
     "wave_trace_loads",
-    "Trace downstream RTL assignments from a dumped signal. VHDL FSDB members with an attached VCS KDB return Verdi static source locations.",
+    "Trace downstream RTL assignments from a signal. VHDL FSDB members with an attached VCS KDB return Verdi static source locations.",
     pagedTraceProperties,
     ["signal"],
   ),
   tool(
-    "wave_execution_map",
-    "Generate stable statement and process IDs for direct assignments to a signal in a Verilator or VCS design.",
+    "wave_trace_downstream",
+    "Walk downstream RTL dependencies across hierarchy. With a tick, report the first change after the starting tick and time-correlated changes along each successive hop.",
     {
       waveform: traceProperties.waveform,
+      signal: {
+        type: "string",
+        description: "Full signal path, or the local source identifier when file and line are supplied.",
+      },
+      filelist: traceProperties.filelist,
+      videManifest: traceProperties.videManifest,
+      simulationDirectory: traceProperties.simulationDirectory,
+      buildManifest: traceProperties.buildManifest,
+      maxSignals: traceProperties.maxSignals,
+      maxAssignments: traceProperties.maxAssignments,
+      maxDepth: { type: "integer", minimum: 1, maximum: 8 },
+      limit: { type: "integer", minimum: 1, maximum: 4096, description: "Maximum downstream signals returned. Defaults to 500." },
+      tick: { type: "string", description: "Starting waveform tick or aligned physical time such as 230ns. Omit for static reachability." },
+      end: { type: "string", description: "Last tick or aligned physical time to search. Defaults to the end of the recording." },
+      maxEvents: { type: "integer", minimum: 1, maximum: 1000000, description: "Maximum waveform events examined across all signals. Defaults to 100000." },
+      sessionId: { type: "string", description: "Open static RTL session ID. Supply an elaborated path or source coordinates." },
+      path: { type: "string", description: "Elaborated signal path in a static RTL session." },
+      file: { type: "string", description: "Source file in a static RTL session." },
+      line: { type: "integer", minimum: 1 },
+      column: { type: "integer", minimum: 1 },
+    },
+    [],
+  ),
+  tool(
+    "wave_execution_map",
+    "Generate stable statement and process IDs for Verilator, VCS or Xcelium execution probes.",
+    {
+      waveform: traceProperties.waveform,
+      filelist: traceProperties.filelist,
+      simulationDirectory: traceProperties.simulationDirectory,
+      videManifest: traceProperties.videManifest,
+      taggedNba: {
+        type: "boolean",
+        description: "Use the modified VIDE to map tagged NBA probes for Xcelium from a Verilator JSON tree. This mapping is automatic for VCS KDB.",
+      },
+      captureNbaSchedule: {
+        type: "boolean",
+        description: "Request extra VCS tag callbacks and target readbacks for repeated fixed NBA destinations. Use generate-vcs-nba with this map.",
+      },
       instance: {
         type: "string",
         description: "Elaborated RTL instance path.",
@@ -983,17 +1190,17 @@ export const toolDefinitions = [
       captureOperands: {
         type: "boolean",
         description:
-          "For VCS, capture operands at eligible fixed-target blocking and nonblocking assignments.",
+          "For tagged probes, capture operands at eligible fixed-target blocking and nonblocking assignments.",
       },
       captureGuards: {
         type: "boolean",
         description:
-          "For VCS, sample eligible local guard operands at fixed-target or array-word NBA evaluations.",
+          "For tagged probes, sample eligible local guard operands at fixed-target or array-word NBA evaluations.",
       },
       captureGuardEntry: {
         type: "boolean",
         description:
-          "For VCS, capture local operands at eligible if, else or case entries and wait resumptions for fixed-target or array-word NBAs.",
+          "For tagged probes, capture local operands at eligible if, else or case entries and wait resumptions for fixed-target or array-word NBAs.",
       },
       captureProcessEntries: {
         type: "boolean",
@@ -1091,9 +1298,10 @@ export const toolDefinitions = [
   ),
   tool(
     "wave_trace_x_causes",
-    "Trace X at a waveform transition or using end-of-tick values. Supply signal and tick to start, or continuationCursor for the next page.",
+    "Trace X at a waveform transition, end of tick or retained live snapshot. Supply signal and tick to start, or continuationCursor for the next page. Each page includes up to maxCauses sources and maxCauses driver changes while X persisted. driverDelta compares recorded drives. driverInputs and switchInputs link matching input transitions, fixed drive or switch delays and possible RTL writes.",
     {
       ...traceProperties,
+      liveSessionId: { type: "string", description: "Use this live session's sampled values and VPI callbacks. Repeat the ID when paging." },
       tick: { type: "string" },
       changeOrder: temporalLimits.changeOrder,
       historyStart: { type: "string" },
@@ -1115,11 +1323,12 @@ export const toolDefinitions = [
   ),
   tool(
     "wave_trace_contention_range",
-    "Find contention associated with X at the range start, new X onsets, and recorded driver changes during X.",
+    "Find contention at the range start, new X onsets and recorded driver changes during X. driverDelta, driverInputs and switchInputs identify changed drivers, matching transitions and fixed drive or switch delays when available. Pass nextOnset back as resumeFrom to continue.",
     {
       ...traceProperties,
       from: { type: "string", description: "First tick of the inclusive range. An X from earlier contention is marked with carriedIntoRangeAt." },
       to: { type: "string", description: "Last tick to scan." },
+      liveSessionId: { type: "string", description: "Scan retained live samples and callbacks of a paused or finished simulation. Repeat the ID when paging. Supply executionLog to verify replay." },
       executionLog: { type: "string" },
       maxOnsets: { type: "integer", minimum: 1, maximum: 32 },
       resumeFrom: {
@@ -1136,6 +1345,7 @@ export const toolDefinitions = [
     {
       ...traceProperties,
       tick: { type: "string", description: "Selected observation tick." },
+      liveSessionId: { type: "string", description: "Use the retained samples of this live simulation session." },
       mode: { type: "string", enum: ["all", "active"] },
       faninDepth: {
         type: "string", enum: ["direct", "transitive"],
@@ -1194,6 +1404,15 @@ export const toolDefinitions = [
     ["signals", "tick"],
   ),
   tool(
+    "wave_trace_job",
+    "Check an extended wave_trace_signal traversal. Completed jobs expose coverage and saved report paths. Request result to include the signal report, graph cursors and resumable frontiers.",
+    {
+      jobId: { type: "string", description: "Job ID returned by wave_trace_signal with background enabled." },
+      action: { type: "string", enum: ["status", "result", "cancel"], description: "Defaults to status. Cancellation removes unfinished report files." },
+    },
+    ["jobId"],
+  ),
+  tool(
     "wave_trace_resume",
     "Follow another batch of dependencies and extend the combined graph from an earlier trace.",
     {
@@ -1201,6 +1420,10 @@ export const toolDefinitions = [
         type: "string",
         description:
           "Continuation cursor returned by a static, waveform, or live trace.",
+      },
+      reportDirectory: {
+        type: "string",
+        description: "Save the accumulated graph for this direction, Markdown with source links and Mermaid pages under an existing directory. Implies paged output. Returns reportFiles and the next cursor if available.",
       },
       followContinuations: {
         ...temporalLimits.followContinuations,
@@ -1230,7 +1453,7 @@ export const toolDefinitions = [
   ),
   tool(
     "wave_trace_graph_page",
-    "Read a page of a dependency graph snapshot, including Mermaid or Markdown generated from the saved graph on request.",
+    "Read a graph page, Mermaid or Markdown. Select a nodeId for inputs, consumers or gaps. Both static directions show RTL data flow. In timing graphs evidencePaths follows endpoints in order. For wave_trace_signal, staticSignals points to matching upstream and downstream signal IDs. Filtered timing gaps include references to the original records and RTL sites.",
     {
       graphCursor: {
         type: "string",
@@ -1245,13 +1468,28 @@ export const toolDefinitions = [
           "bitEdges",
           "nodes",
           "edges",
+          "inputs",
+          "consumers",
+          "endpoints",
+          "evidencePaths",
           "gaps",
+          "xCauses",
+          "xGaps",
+          "xDriverChanges",
           "assignmentSources",
           "frontier",
           "queryFailures",
           "mermaid",
           "report",
         ],
+      },
+      nodeId: {
+        type: "integer", minimum: 0,
+        description: "Use signals[].id in a static graph or the node index in a timing graph. Required on inputs and consumers. Optional on gaps to keep only records for this node.",
+      },
+      stepOffset: {
+        type: "integer", minimum: 0,
+        description: "For evidencePaths, start this many hops from each endpoint. Use nextStepOffset with the same offset and limit 1 to follow a long path.",
       },
       offset: { type: "integer", minimum: 0 },
       limit: { type: "integer", minimum: 1, maximum: 128 },
@@ -1393,11 +1631,17 @@ export function tclWaveTool(
   if (name === "wave_tcl")
     throw Error("A Tcl script cannot invoke wave_tcl recursively.");
   const args = JSON.parse(input ?? "{}");
-  validateCall(names, name, args);
+  try {
+    validateCall(names, name, args);
+  } catch (error) {
+    if (error instanceof McpArgumentError) return JSON.stringify(error.reply());
+    throw error;
+  }
   const definition = names.find((entry) => entry.name === name);
   if (
     waveform &&
     definition &&
+    !(name === "wave_trace_signal" && args.sessionId !== undefined) &&
     Object.hasOwn(definition.inputSchema.properties, "waveform") &&
     !Object.hasOwn(args, "waveform")
   )

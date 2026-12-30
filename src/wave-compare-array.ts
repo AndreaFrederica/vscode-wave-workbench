@@ -2,7 +2,7 @@
 
 import type { Backend } from "./backend";
 import type { Signal } from "./shared/protocol";
-import { normalName } from "./signal-lookup";
+import { fsdbGenerateScope, normalName } from "./signal-lookup";
 
 export type ComparisonArray = Signal & { members: Signal[]; declaration: string; vhdlAggregate?: true };
 
@@ -20,6 +20,42 @@ export function vhdlAggregateShape(aggregate: Pick<ComparisonArray, "declaration
 
 const elementLimit = 512;
 const elementSuffix = /^(?:\[-?\d+\])+$/;
+
+// VCS registers a packed struct as one value. FSDB can instead expose only
+// its fields, including indexed and nested structs. Retain the field ranges
+// so two runs cannot silently match different layouts of the same width.
+export async function findFsdbPackedMembers(backend: Backend, declaration: string, width: number) {
+  const members = new Map<string, Signal>();
+  const names = new Set<string>();
+  let bits = 0;
+  for (const root of new Set([declaration, fsdbGenerateScope(declaration)])) {
+    for (const query of [root + ".", root + "["]) {
+      let offset = 0;
+      for (;;) {
+        const page = await backend.request("search", { query, startsWith: true, offset, limit: elementLimit });
+        for (const signal of page.signals) {
+          const full = signal.scope + "." + signal.name;
+          if (!full.startsWith(query)) continue;
+          const suffix = full.slice(root.length);
+          if (!/^(?:\[-?\d+\])*\./.test(suffix)) continue;
+          const key = normalName(suffix, ".");
+          if (!signal.supported || signal.real || signal.text || signal.objectReference ||
+              names.has(key) || signal.width < 1 || bits + signal.width > width)
+            throw Error("Invalid packed FSDB member: " + full);
+          names.add(key);
+          members.set(suffix, signal);
+          bits += signal.width;
+        }
+        offset += page.signals.length;
+        if (offset >= page.total) break;
+        if (!page.signals.length || offset >= 10000)
+          throw Error("Incomplete packed FSDB member search: " + declaration);
+      }
+    }
+  }
+  if (bits !== width) throw Error(`Packed FSDB members cover ${bits} of ${width} bits: ${declaration}`);
+  return members;
+}
 
 export function vhdlComparisonAggregate(declaration: string, members: Signal[]): ComparisonArray | undefined {
   if (!members.length || members.length > elementLimit ||

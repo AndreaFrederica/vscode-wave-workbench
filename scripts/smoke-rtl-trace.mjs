@@ -22,12 +22,27 @@ if (args.length !== 4)
 const [code, wavePackage, videPackage, fixture] = args.map((arg) =>
   resolve(arg),
 );
-const cli = resolve(
-  dirname(code),
-  process.platform === "darwin"
-    ? "../Resources/app/out/cli.js"
-    : "resources/app/out/cli.js",
-);
+function findCli(executable) {
+  const root = dirname(executable);
+  const relative = "resources/app/out/cli.js";
+  if (process.platform === "darwin")
+    return resolve(root, "../Resources/app/out/cli.js");
+  if (process.platform === "win32") {
+    // New Windows distributions keep resources under a commit directory.
+    // Read the installed launcher to select the active build during updates.
+    for (const name of ["code.cmd", "code-insiders.cmd"]) {
+      const launcher = join(root, "bin", name);
+      if (!existsSync(launcher)) continue;
+      const build = readFileSync(launcher, "utf8").match(
+        /\\([0-9a-f]+)\\resources\\app\\out\\cli\.js/i,
+      );
+      if (build) return join(root, build[1], relative);
+    }
+  }
+  return join(root, relative);
+}
+const cli = findCli(code);
+if (!existsSync(cli)) throw Error("VS Code CLI is missing at " + cli);
 const output = mkdtempSync(join(tmpdir(), "wave rtl trace-"));
 process.stdout.write("Trace smoke artifacts: " + output + "\n");
 const workspace = join(output, "workspace");

@@ -2,6 +2,58 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { parseVhdlTraceReport } = require("../dist/wave-vhdl-trace");
+const { traceSignalReport } = require("../dist/wave-signal-report");
+const path = require("node:path");
+
+test("VHDL signal reports retain Verdi sources, group membership and marker evidence", async () => {
+  const signal = "tb.u_leaf.Q";
+  const file = path.resolve("src tree", "leaf.vhd");
+  const site = { instance: "tb.u_leaf", file, reportedFile: "leaf.vhd", line: 16, statement: "q <= selected;" };
+  const drivers = {
+    provider: "verdiKdb", signal, direction: "drivers",
+    sites: [site, { ...site, instance: "tb.u_other" }],
+  };
+  const loads = { ...drivers, direction: "loads", sites: [{ ...site, line: 20, statement: "result <= q;" }] };
+  const input = {
+    signal: "tb.u_leaf.SELECTED", reportedPath: "/tb/u_leaf/SELECTED",
+    cursorValue: "1", recordedTick: "2", markers: [{ tick: "2", status: "verified", value: "1" }],
+  };
+  const active = {
+    cursorTick: "5", waveformTick: "3", value: "1", changeOrder: 1,
+    source: { ...site, instance: "tb.u_leaf._P1" },
+    behavior: { groups: { fanin: [input], data: [input], control: [], activeValue: [] }, unavailable: ["control"] },
+  };
+  const calls = [];
+  const run = options => traceSignalReport(
+    { signal, detail: "full", ...options }, { uri: { fsPath: "mix.fsdb" }, meta: { end: "5" } },
+    {}, new AbortController().signal, process.cwd(), async name => {
+      calls.push(name);
+      if (name === "wave_trace_context") return { staticTrace: drivers, activeTrace: active, reason: "Grouped only." };
+      return { staticTrace: name === "wave_trace_loads" ? loads : drivers };
+    },
+  );
+  const report = await run({});
+  assert.deepEqual(calls, ["wave_trace_context", "wave_trace_loads"]);
+  assert.equal(report.complete, false);
+  assert.equal(report.coverageComplete, false);
+  assert.equal(report.timing.activeTrace, active);
+  assert.match(report.report, /sample `1` at 3 · change #1/);
+  assert.match(report.report, /src%20tree\/leaf\.vhd#L16/);
+  assert.match(report.report, /src%20tree\/leaf\.vhd#L20/);
+  assert.match(report.report, /marker 2 verified `1`/);
+  assert.match(report.report, /Group unavailable/);
+  assert.doesNotMatch(report.report, /## Trace coverage/);
+  assert.equal(report.mermaid.match(/active source/g).length, 1);
+  assert.equal(report.mermaid.match(/SELECTED/g).length, 1);
+  assert.match(report.mermaid, /group evidence/);
+  assert.match(report.mermaid, /load\| loads0/);
+  calls.length = 0;
+  const staticOnly = await run({ mode: "static", includeLoads: false, format: "json" });
+  assert.deepEqual(calls, ["wave_trace_drivers"]);
+  assert.match(staticOnly.report, /Direct drivers/);
+  assert.doesNotMatch(staticOnly.report, /Direct loads|Behavior Trace|marker 2/);
+  assert.equal(staticOnly.mermaid, undefined);
+});
 
 test("Verdi source trace preserves member path, scopes, and pass-through multiplicity", () => {
   const signal = "logic_tb.dut.MATRIX[0][-2].PAYLOAD[2:0]";

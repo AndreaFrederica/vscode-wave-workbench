@@ -13,8 +13,9 @@ import {
 } from "./backend-selection";
 import { Backend } from "./backend";
 import { renderHeadlessClip } from "./headless-clip-image";
-import { serveMcpStdio, socketDirectory } from "./mcp-stdio";
-import { tclWaveTool, toolDefinitions } from "./wave-tools";
+import { socketDirectory } from "./mcp-stdio";
+import { runMcpTransport, waveServerOptions } from "./mcp-transport";
+import { tclWaveTool } from "./wave-tools";
 import { TclRunner } from "./tcl";
 import { WaveCommands } from "./commands";
 import { parse } from "jsonc-parser";
@@ -58,6 +59,11 @@ import { createComparisonRunner } from "./wave-compare-run";
 import { createComparisonTracer } from "./wave-divergence";
 import { scanDutPorts } from "./wave-dut-boundary";
 import { findWaveEvent } from "./wave-find-event";
+import { isDigitalQuery, runDigitalQuery } from "./wave-query-tools";
+import { createWaveMcp, isWaveMcpTool } from "./wave-mcp";
+import { runWaveDiff } from "./wave-run-diff";
+import { convertToFst } from "./wave-convert-fst";
+import { presentWaveTrace, traceFirstDifference } from "./wave-diff-trace";
 import {
   decoderVerificationResult,
   verificationEventsTool,
@@ -83,7 +89,7 @@ import {
   type ClipFormat,
   type ClipOptions,
 } from "./wave-clip";
-import { startBackgroundTask } from "./wave-tasks";
+import { startBackgroundTask, waveToolTask } from "./wave-tasks";
 
 interface OpenWaveform {
   filename: string;
@@ -98,7 +104,10 @@ interface OpenWaveform {
   recordingIdentity?: string;
 }
 
-async function main(workspace: string) {
+async function main() {
+  const options = waveServerOptions();
+  if (!options) return;
+  const workspace = options.workspace;
   const vcsUcli = new VcsUcliSession(workspace);
   const directory = socketDirectory(workspace);
   const sessions = new Map<string, OpenWaveform>();
@@ -189,7 +198,15 @@ async function main(workspace: string) {
     traceHost,
     (viewer) => sessions.get(viewer.uri.fsPath)?.project?.traceProject,
     () => simulation,
-    (_label, _filename, run) => run(),
+    async (label, filename, run, detached) => {
+      if (!detached) return run();
+      const finish = startBackgroundTask(directory, { label, filename, started: Date.now() });
+      try {
+        return await run();
+      } finally {
+        finish();
+      }
+    },
   );
   const analysisTools = analyses.tools(
     workspace,
@@ -523,11 +540,35 @@ async function main(workspace: string) {
     };
   }
 
+  const waveMcp = createWaveMcp({
+    workspace, traceHost, createBackend: createIndependentBackend,
+    verdiHome: () => config.get<string>("verdiHome"),
+    runDiff: (args, signal) => runWaveDiff("wave_diff", args, workspace, extension, () => config, log, signal, true),
+    views: {
+      async open(filename, _index, signal) {
+        const previous = sessions.get(filename);
+        const session = await open(filename, signal);
+        return {
+          waveform: session.filename, backend: session.backend, meta: session.meta,
+          snapshot: () => session.state.snapshot,
+          ui: session.state.ui.bind(session.state),
+          isOpen: () => !session.state.disposed && !session.backend.closed,
+          close: previous === session ? undefined : () => {
+            if (sessions.get(session.filename) !== session) return;
+            sessions.delete(session.filename);
+            closeSession(session);
+            if (selected === session.filename) selected = [...sessions.keys()].at(-1);
+          },
+        };
+      },
+    },
+  });
   async function invoke(
     name: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
   ): Promise<unknown> {
+    if (isWaveMcpTool(name)) return waveMcp.call(name, args, signal);
     if (name === "wave_list")
       return { selected: selected ?? null, views: [...sessions.keys()] };
     if (name === "wave_debug_request") return debug.request(args, signal);
@@ -611,6 +652,11 @@ async function main(workspace: string) {
         },
         signal,
       );
+    if (name === "wave_convert_to_fst")
+      return convertToFst(workspace, args, signal, createIndependentBackend, config.get<string>("verdiHome"));
+    if (name === "wave_diff_trace") return traceFirstDifference(args, invoke, signal);
+    if (name === "wave_diff" || name === "wave_diff_clusters")
+      return runWaveDiff(name, args, workspace, extension, () => config, log, signal);
     if (name === "wave_compare")
       return createComparisonRunner(extension, () => config, log).fromTool(
         workspace,
@@ -634,6 +680,10 @@ async function main(workspace: string) {
     }
     if (isAnalysisTool(name)) return await analysisTools(name, args, signal);
     const session = choose(args.waveform);
+    if (name === "wave_present_trace")
+      return presentWaveTrace(session.state, session.filename, args, analysisTools, signal,
+        analyses.presentationContext(session.state, workspace, args));
+    if (isDigitalQuery(name)) return runDigitalQuery(session, name, args, signal);
     if (name === "wave_find_event") return findWaveEvent(session, args, signal);
     if (name === "wave_fsm") {
       const saved = session.project?.fsmViews?.find(
@@ -889,29 +939,9 @@ async function main(workspace: string) {
     args: Record<string, unknown>,
     signal: AbortSignal,
   ) {
-    if (name === "wave_list") return invoke(name, args, signal);
-    const filename =
-      args.waveform ??
-      args.program ??
-      (name === "wave_open" ? args.path : selected);
+    if (name === "wave_list" || name === "wave_trace_job") return invoke(name, args, signal);
     const finish = startBackgroundTask(directory, {
-      label:
-        {
-          wave_open: "打开波形",
-          wave_close: "关闭波形",
-          wave_search: "查找信号",
-          wave_clip: "截取波形",
-          wave_export: "导出波形 " + String(args.format ?? "").toUpperCase(),
-          wave_live_start: "启动在线仿真",
-          wave_live_control: "控制在线仿真",
-          wave_debug_request: "RTL 调试",
-          wave_math: "波形数学",
-          wave_tcl: "执行波形 Tcl",
-        }[name] ?? name,
-      filename:
-        typeof filename === "string"
-          ? path.resolve(workspace, filename)
-          : undefined,
+      ...waveToolTask(workspace, name, args, selected),
       started: Date.now(),
     });
     try {
@@ -922,13 +952,14 @@ async function main(workspace: string) {
   }
 
   try {
-    await serveMcpStdio("wave-workbench-headless", toolDefinitions, callTool);
+    await runMcpTransport("wave-workbench-headless", options, callTool);
   } finally {
     activeTcl?.dispose();
     debug.dispose();
     vcsUcli.dispose();
     simulation?.dispose();
     simulation?.disposeWaveHistory();
+    await waveMcp.dispose();
     for (const session of sessions.values()) closeSession(session);
     analyses.dispose();
     traceHost.dispose();
@@ -936,7 +967,7 @@ async function main(workspace: string) {
 }
 
 if (require.main === module) {
-  main(path.resolve(process.argv[2] ?? process.cwd())).catch((error) => {
+  main().catch((error) => {
     console.error(error);
     process.exitCode = 1;
   });

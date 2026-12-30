@@ -156,6 +156,10 @@ export class LiveWaveHistory {
     return this.index + 1;
   }
 
+  get startTick() {
+    return this.disposed || this.failure ? undefined : this.firstTick;
+  }
+
   private async readBlock(
     file: FileHandle,
     block: Block,
@@ -308,6 +312,51 @@ export class LiveWaveHistory {
     } finally {
       await file.close();
     }
+  }
+
+  // Trace needs exact slot ends, including the seed just before the requested
+  // interval. The decimated overview is unsuitable for reconstructing edges.
+  async traceWindow(end: bigint, start: bigint | undefined, names: readonly string[], signal: AbortSignal) {
+    const revision = this.revision;
+    const samples: LiveWaveSample[] = [];
+    let bytes = 0;
+    let scanned = 0;
+    let limited = false;
+    for await (const sample of this.before(end + 1n, signal)) {
+      if (++scanned > 65_536) {
+        limited = true;
+        break;
+      }
+      // Keep the exact cursor snapshot and the first tick of each run.
+      // Activity on unrelated watches must not evict an earlier transition.
+      const previous = samples.at(-1);
+      if (previous && samples.length > 1 &&
+          names.every(name => previous.values[name] === sample.values[name])) {
+        previous.tick = sample.tick;
+      } else {
+        const values: Record<string, string> = Object.create(null);
+        for (const name of names) {
+          if (Object.hasOwn(sample.values, name)) values[name] = sample.values[name];
+        }
+        const point = { tick: sample.tick, values };
+        bytes += sampleSize(point);
+        if (samples.length >= 4096 || (samples.length && bytes > 8 * 1024 * 1024)) {
+          limited = true;
+          break;
+        }
+        samples.push(point);
+      }
+      if (start !== undefined && BigInt(sample.tick) < start) break;
+    }
+    samples.reverse();
+    // A VCS cursor between slots also needs the right boundary of the hold.
+    if (samples.length && BigInt(samples.at(-1)!.tick) < end && this.latest && BigInt(this.latest.tick) > end) {
+      const next = await this.page(end + 1n, BigInt(this.latest.tick), 1, signal);
+      samples.push(...next.samples);
+    }
+    signal.throwIfAborted();
+    if (this.disposed || revision !== this.revision) throw Error("The live wave history changed during trace.");
+    return { samples, limited };
   }
 
   async prefix(tick: bigint, signal: AbortSignal) {

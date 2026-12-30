@@ -8,7 +8,93 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { test } = require("node:test");
 const { readAdjacentTraceBuildManifest, readTraceBuildManifest, verifyLiveTraceBuild, verifyTraceBuild } = require("../dist/rtl-build-verification");
-const { traceRuntimeInputs } = require("../dist/rtl-runtime-inputs");
+const { memoryWordLocation, traceRuntimeInputs } = require("../dist/rtl-runtime-inputs");
+
+test("memory traces correlate guarded filenames and complete tick-zero words with verified image lines", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trace-image-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const digest = (text) => createHash("sha256").update(text).digest("hex");
+  const source = path.join(directory, "tb.sv");
+  const image = path.join(directory, "boot.hex");
+  const uri = pathToFileURL(source).href;
+  const text = [
+    "logic [7:0] mem [0:63];",
+    "string image;",
+    "initial begin",
+    '  if (!$value$plusargs("boot=%s", image)) $fatal(1, "no image");',
+    "  $readmemh(image, mem, 32);",
+    '  $readmemb("boot.hex", mem, 32, 40);',
+    "end",
+  ];
+  const site = (line, token) => {
+    const character = text[line].indexOf(token);
+    return { uri, range: { start: { line, character }, end: { line, character: character + token.length } } };
+  };
+  const location = site(4, text[4].trim().slice(0, -1));
+  const guard = site(3, text[3].trim());
+  const load = {
+    location, kind: "subroutineCall", targets: [0], inputs: [{ kind: "data", signal: 1 }],
+    precedingRuntimeGuard: guard, process: site(2, "initial begin"),
+  };
+  const trace = {
+    assignments: [load],
+    signals: [
+      { id: 0, name: "mem", declaration: site(0, "mem") },
+      { id: 1, name: "image", declaration: site(1, "image") },
+    ],
+    frontier: [{ reason: "unresolvedRuntimeInput", signal: 0, location }],
+  };
+  const content = "// image\n2_a /* jump\n */ @23\nXz 09\n";
+  const runtime = {
+    workingDirectory: directory, files: [{ path: image, sha256: digest(content) }],
+    plusargs: ["+boot=boot.hex", "+boot=other.hex"],
+  };
+  const manifest = { files: [{ path: source, sha256: digest(text.join("\n")) }], runtime };
+  await fs.writeFile(source, text.join("\n"));
+  await fs.writeFile(image, content);
+  const samples = {
+    words: [31, 32, 35, 36].map((index, i) => ({ id: i + 2, array: 0, index: String(index) })),
+    observations: ["00000000", "00101010", "xxxxzzzz", "00001000"].map((value, i) => ({
+      signal: i + 2, width: 8, history: [{ tick: "0", value }],
+    })),
+  };
+  const read = () => traceRuntimeInputs(manifest, trace, runtime, samples);
+  const [input] = await read();
+  assert.deepEqual(input.filenameSource, { variable: "image", signal: 1, format: "boot=%s", location: guard });
+  assert.deepEqual(input.memory.words.map(({ comparison, line }) => [comparison, line]), [
+    ["outsideImage", undefined], ["match", 2], ["match", 4], ["different", 4],
+  ]);
+  assert.equal(memoryWordLocation(image, input.memory.words[0]), undefined);
+  assert.deepEqual(memoryWordLocation(image, input.memory.words[3]), {
+    uri: pathToFileURL(image).href,
+    range: { start: { line: 3, character: 3 }, end: { line: 3, character: 5 } },
+  });
+  samples.observations[1].historyTruncated = true;
+  samples.observations[2].history.push({ tick: "0", value: "00001111" });
+  samples.observations[3].projected = true;
+  assert.deepEqual((await read())[0].memory.words.slice(1).map(word => word.comparison),
+    ["unavailable", "unavailable", "unavailable"]);
+  load.precedingRuntimeGuard = undefined;
+  assert.deepEqual(await read(), []);
+  load.precedingRuntimeGuard = guard;
+  runtime.plusargs.unshift("+boot=unrecorded.hex");
+  assert.deepEqual(await read(), []);
+  runtime.plusargs.shift();
+  await fs.writeFile(image, "00101010\n");
+  assert.equal((await read())[0].memory, undefined);
+  runtime.files[0].sha256 = digest("00101010\n");
+  trace.frontier[0].location = site(5, text[5].trim().slice(0, -1));
+  samples.observations[1].historyTruncated = false;
+  assert.equal((await read())[0].memory.words[1].comparison, "match");
+  for (const malformed of [
+    "00101010\n@20 ff", "00101010\n@20 0", "00101010\n/*", "@2f 01", "0junk",
+    "00101010@21 01", "00101010\n@21 01 @21 10", "_00",
+  ]) {
+    runtime.files[0].sha256 = digest(malformed);
+    await fs.writeFile(image, malformed);
+    assert.equal((await read())[0].memory, undefined, malformed);
+  }
+});
 
 test("trace provenance compares waveform hashes, effective compilation and dirty files", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "trace-provenance-"));
@@ -58,6 +144,16 @@ test("trace provenance compares waveform hashes, effective compilation and dirty
   const verify = (profile, open = new Map()) => verifyTraceBuild(loaded, waveform, profile, open);
   const verified = await verify(effective);
   assert.equal(verified.status, "matched");
+  const replacement = path.join(directory, "updated.sv");
+  await fs.writeFile(replacement, sourceText.replace("tb", "TB"));
+  await fs.rename(replacement, source);
+  await fs.rm(prelude);
+  assert.deepEqual((await verify(effective)).mismatches, ["Missing source " + prelude, "Changed source " + source]);
+  await fs.writeFile(prelude, preludeText);
+  assert.equal((await verify(effective, new Map([[source, sourceText]]))).status, "matched");
+  assert.deepEqual((await verify(effective)).mismatches, ["Changed source " + source]);
+  await fs.writeFile(source, sourceText);
+  assert.equal((await verify(effective)).status, "matched");
   const pli = [
     { table: { path: "tasks.tab", sha256: digest("original") },
       library: { path: "task.o", sha256: digest("original library") },

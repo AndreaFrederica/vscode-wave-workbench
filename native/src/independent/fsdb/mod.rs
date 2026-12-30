@@ -199,26 +199,28 @@ impl Session {
     ) -> io::Result<Arc<Events>> {
         let encoding = self.encoding(id)?;
         if self.events.indexed(id) {
-            Ok(Arc::new(self.events.events(&mut self.file, id, encoding, start, end)?))
-        } else if encoding.is_class_member() {
-            Ok(Arc::new(Vec::new()))
-        } else if encoding == events::Encoding::Real {
-            Err(invalid("FSDB real signal has no indexed samples"))
-        } else if matches!(encoding, events::Encoding::VhdlStdLogic(_)) {
-            Err(invalid("FSDB VHDL std_logic has no indexed samples"))
-        } else {
-            if self.connections.is_none() {
-                self.connections = Some(connections::Connections::open(&mut self.file)?);
+            let block = self.events.events(&mut self.file, id, encoding, start, end)?;
+            if block.derive_from.is_none() {
+                return Ok(Arc::new(block.events));
             }
-            self.connections.as_mut().unwrap().events(
-                &mut self.file,
-                &mut self.events,
-                &self.widths,
-                id,
-                (start, end),
-                sample_tick,
-            )
+        } else if encoding.is_class_member() {
+            return Ok(Arc::new(Vec::new()));
+        } else if encoding == events::Encoding::Real {
+            return Err(invalid("FSDB real signal has no indexed samples"));
+        } else if matches!(encoding, events::Encoding::VhdlStdLogic(_)) {
+            return Err(invalid("FSDB VHDL std_logic has no indexed samples"));
         }
+        if self.connections.is_none() {
+            self.connections = Some(connections::Connections::open(&mut self.file)?);
+        }
+        self.connections.as_mut().unwrap().events(
+            &mut self.file,
+            &mut self.events,
+            &self.widths,
+            id,
+            (start, end),
+            sample_tick,
+        )
     }
 
     pub fn query_ordered(

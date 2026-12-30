@@ -72,6 +72,7 @@ interface Elements {
   findSignal: HTMLInputElement;
   findNext: HTMLButtonElement;
   toggleFilter: HTMLButtonElement;
+  managedCatalog: HTMLButtonElement;
   catalogPanel: HTMLDetailsElement;
   search: HTMLInputElement;
   catalogModes: HTMLElement;

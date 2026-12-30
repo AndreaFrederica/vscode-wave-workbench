@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -84,6 +85,353 @@ test("headless wave_fsm reuses the project state table when states are omitted",
 
 const sparseCaseFixture = process.env.WAVE_TEST_GENERATE_WITHOUT_DEFAULT;
 const hierarchicalReadFixture = process.env.WAVE_TEST_VCS_XMR;
+test("a held X follows the entry transition through a generated instance in MCP and Tcl", {
+  skip: !process.env.WAVE_TEST_RTL_TRACE || !process.env.WAVE_WORKBENCH_VIDE_PATH,
+}, (t) => {
+  const fixture = path.join(process.env.WAVE_TEST_RTL_TRACE, "hart1");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "trace-held-x-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const waveform = path.join(directory, "held.vcd");
+  fs.writeFileSync(waveform, `$timescale 1ps $end
+$scope module TOP $end
+$scope module trace_tb $end
+$var wire 2 r request [1:0] $end
+$scope module dut $end
+$var wire 2 s request [1:0] $end
+$var wire 2 a active [1:0] $end
+$scope module requesters[1].u_request $end
+$var wire 1 i request $end
+$var wire 1 e enabled $end
+$var wire 1 o active $end
+$upscope $end
+$upscope $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+b00 r
+b00 s
+b00 a
+0i
+1e
+0o
+#3
+bx0 r
+bx0 s
+xi
+xo
+bx0 a
+#5
+0e
+0o
+b00 a
+`);
+  const query = {
+    waveform, filelist: path.join(fixture, "sources.f"),
+    signal: "TOP.trace_tb.dut.active[1]", tick: "4", maxDepth: 10,
+  };
+  const [, , report, direct, tcl, fanin, explicit] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: path.join(fixture, "Vtrace_tb.tree.json") }],
+    ["wave_trace_signal", { ...query, detail: "full" }],
+    ["wave_trace_x_causes", query],
+    ["wave_tcl", { waveform, script: `waveTool wave_trace_x_causes {${JSON.stringify(query)}}` }],
+    ["wave_trace_x_fanin", { ...query, mode: "active" }],
+    ["wave_trace_x_fanin", { ...query, mode: "active", historyStart: "0" }],
+  ]);
+  assert.equal(report.timing.summary.change.tick, "3");
+  assert.ok(direct.causes.some(cause => cause.signal === "TOP.trace_tb.request" && cause.tick === "3"));
+  assert.deepEqual(direct.causes, report.timing.summary.x.causes);
+  assert.deepEqual(direct.gaps, report.timing.summary.x.gaps);
+  assert.deepEqual(JSON.parse(tcl.result), direct);
+  assert.deepEqual(fanin, explicit);
+  assert.ok(fanin.signals.includes("TOP.trace_tb.dut.requesters[1].u_request.active"));
+});
+
+test("exported signal reports keep every endpoint and relative source links after the MCP server exits", {
+  skip: !process.env.WAVE_TEST_RTL_TRACE || !process.env.WAVE_WORKBENCH_VIDE_PATH,
+}, (t) => {
+  const fixture = path.join(process.env.WAVE_TEST_RTL_TRACE, "hart1");
+  const waveform = path.join(fixture, "trace.fst");
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "RTL report "));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const options = {
+    waveform,
+    signal: "TOP.trace_tb.dut.owner_q",
+    filelist: path.join(fixture, "sources.f"),
+    reportDirectory: parent,
+  };
+  const staticOptions = { ...options, mode: "static", includeLoads: false };
+  const [, , trace, tcl] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: path.join(fixture, "Vtrace_tb.tree.json") }],
+    ["wave_trace_signal", { ...options, tick: "5", historyStart: "0" }],
+    ["wave_tcl", { waveform, script: `waveTool wave_trace_signal {${JSON.stringify(staticOptions)}}` }],
+  ]);
+  const read = (file) => fs.readFileSync(file, "utf8");
+  const { directory, index, summary } = trace.reportFiles;
+  assert.equal(path.dirname(directory), parent);
+  const overview = read(index);
+  assert.match(overview, /Observed change at tick 3/);
+  assert.doesNotMatch(overview + read(summary), /graphCursor|continuationCursor|wave_trace_graph_page/);
+  const source = overview.match(/\]\(<([^>]*trace_tb\.sv)#L\d+>\)/);
+  assert(source);
+  assert.equal(fs.realpathSync(path.resolve(directory, decodeURIComponent(source[1]))),
+    fs.realpathSync(path.join(fixture, "trace_tb.sv")));
+  const saved = JSON.parse(read(summary));
+  assert.deepEqual(saved.timing.summary, trace.timing.summary);
+  for (const part of ["timing", "upstream", "downstream"]) {
+    const { data, markdown, diagrams } = saved[part];
+    assert(overview.includes(`](${markdown})`));
+    const detail = read(path.join(directory, markdown));
+    assert.match(detail, /# RTL trace/);
+    const links = [...detail.matchAll(/\]\(<([^>]*trace_tb\.sv)#L(\d+)>\)/g)];
+    assert(links.length > 0, `${markdown} has no navigable source locations`);
+    for (const [, target] of links)
+      assert.equal(fs.realpathSync(path.resolve(directory, decodeURIComponent(target))),
+        fs.realpathSync(path.join(fixture, "trace_tb.sv")));
+    const graph = JSON.parse(read(path.join(directory, data)));
+    for (const [key, count] of Object.entries(trace[part].graphSnapshot.sections))
+      assert.equal(graph.sections[key].length, count, `${part} ${key}`);
+    if (part === "timing") {
+      assert(trace.endpointCount > trace.endpoints.length);
+      assert.equal(graph.sections.endpoints.length, trace.endpointCount);
+      assert.deepEqual(graph.sections.endpoints.slice(0, trace.endpoints.length), trace.endpoints);
+      assert.ok(overview.includes(`](${saved.timing.paths.markdown})`));
+      const paths = read(trace.reportFiles.paths);
+      assert.match(paths, /trace_tb\.sv#L\d+/);
+      for (const [offset, endpoint] of graph.sections.endpoints.entries()) {
+        assert.ok(paths.includes(`### Node ${endpoint.nodeId}\n`));
+        assert.ok(paths.includes(`endpoint offset ${offset}`));
+      }
+    }
+    assert(diagrams.length);
+    for (const file of diagrams) assert.match(read(path.join(directory, file)), /^flowchart/);
+  }
+  const other = JSON.parse(tcl.result).reportFiles;
+  assert.notEqual(directory, other.directory);
+  assert.deepEqual(fs.readdirSync(parent).sort(), [path.basename(directory), path.basename(other.directory)].sort());
+  const onlyDrivers = JSON.parse(read(other.summary));
+  assert.equal(other.paths, undefined);
+  assert(onlyDrivers.upstream);
+  assert.equal(onlyDrivers.downstream, undefined);
+  assert.equal(onlyDrivers.timing, undefined);
+});
+
+test("Tcl can retry a failed continuation export and read the accumulated graph offline", {
+  skip: !process.env.WAVE_TEST_RTL_TRACE || !process.env.WAVE_WORKBENCH_VIDE_PATH,
+}, (t) => {
+  const fixture = path.join(process.env.WAVE_TEST_RTL_TRACE, "hart1");
+  const waveform = path.join(fixture, "trace.fst");
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "RTL continuation "));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const base = {
+    waveform, filelist: path.join(fixture, "sources.f"),
+    signal: "TOP.trace_tb.dut.owner_q", maxDepth: 1,
+    followContinuations: 0, output: "paged",
+  };
+  const options = {
+    continuationCursor: "TRACE_CURSOR",
+    reportDirectory: parent,
+    followAllContinuations: true,
+  };
+  const missing = { ...options, reportDirectory: path.join(parent, "missing") };
+  const resume = (tool, args) => ["wave_tcl", { waveform, script: [
+    `set first [waveTool ${tool} {${JSON.stringify(args)}}]`,
+    'if {![regexp {"continuationCursor"\\s*:\\s*"([^"]+)"} $first -> cursor]} {error "missing cursor"}',
+    `set bad [string map [list TRACE_CURSOR $cursor] {${JSON.stringify(missing)}}]`,
+    'if {![catch {waveTool wave_trace_resume $bad}]} {error "unexpected export"}',
+    `waveTool wave_trace_resume [string map [list TRACE_CURSOR $cursor] {${JSON.stringify(options)}}]`,
+  ].join("\n") }];
+  const [, , upstream, timing] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: path.join(fixture, "Vtrace_tb.tree.json") }],
+    resume("wave_trace_drivers", base),
+    resume("wave_trace_context", { ...base, tick: "5", historyStart: "0" }),
+  ]);
+  assert.equal(fs.readdirSync(parent).length, 2);
+  for (const [key, result] of Object.entries({ upstream, timing })) {
+    const { reportFiles, continuation, graphSnapshot } = JSON.parse(result.result);
+    const saved = JSON.parse(fs.readFileSync(reportFiles.summary, "utf8"));
+    const part = saved[key];
+    assert(continuation.queried > 0);
+    assert.equal(continuation.remaining, 0);
+    assert.deepEqual(part.continuation, continuation);
+    assert.doesNotMatch(JSON.stringify(saved), /"(?:graph|continuation)Cursor":/);
+    const read = name => fs.readFileSync(path.join(reportFiles.directory, name), "utf8");
+    assert.match(read(part.markdown), /trace_tb\.sv#L\d+/);
+    assert(read("index.md").includes(`](${part.markdown})`));
+    assert(part.diagrams.length);
+    const data = JSON.parse(read(part.data));
+    for (const [name, count] of Object.entries(graphSnapshot.sections))
+      assert.equal(data.sections[name].length, count, name);
+    if (key === "timing") assert(data.sections.endpoints.length);
+  }
+});
+
+test("Tcl starts one extended trace, reads each direction and can resume a limited job", {
+  skip: !process.env.WAVE_TEST_RTL_TRACE || !process.env.WAVE_WORKBENCH_VIDE_PATH,
+}, (t) => {
+  const fixture = path.join(process.env.WAVE_TEST_RTL_TRACE, "hart1");
+  const waveform = path.join(fixture, "trace.fst");
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "extended trace "));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const args = {
+    waveform, filelist: path.join(fixture, "sources.f"),
+    signal: "TOP.trace_tb.dut.owner_q", maxDepth: 1, tick: "5", historyStart: "0",
+  };
+  const traverse = (extra) => ["wave_tcl", { waveform, script: [
+    `set call [waveTool wave_trace_signal {${JSON.stringify({ ...args, background: true, ...extra })}}]`,
+    'regexp {"jobId"\\s*:\\s*"([^"]+)"} $call -> job',
+    'set query [string map [list JOB $job] {{"jobId":"JOB","action":"result"}}]',
+    "for {set i 0} {$i < 400} {incr i} {",
+    "  set r [waveTool wave_trace_job $query]",
+    '  if {![string match {*"status":"running"*} $r]} break',
+    "  after 20",
+    "}",
+    "set r",
+  ].join("\n") }];
+  const resume = ["wave_tcl", { waveform, script: [
+    'regexp {"continuationCursor"\\s*:\\s*"([^"]+)"} $r -> cursor',
+    'waveTool wave_trace_resume [string map [list CURSOR $cursor] {{"continuationCursor":"CURSOR","followAllContinuations":true}}]',
+  ].join("\n") }];
+  const [, , reference, saved, limited, resumed, local, drivers] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: path.join(fixture, "Vtrace_tb.tree.json") }],
+    ["wave_trace_signal", args],
+    traverse({ reportDirectory: parent, continuationBudgetMs: 7_200_000 }),
+    traverse({ maxContinuations: 1 }),
+    resume,
+    traverse({ maxStaticContinuations: 0 }),
+    resume,
+  ], 40000);
+  const completed = JSON.parse(saved.result);
+  assert.equal(completed.status, "completed", completed.error);
+  assert.equal(completed.continuationBudgetMs, 7_200_000);
+  assert.deepEqual(completed.reportFiles, completed.result.reportFiles);
+  assert(fs.existsSync(completed.reportFiles.index));
+  for (const direction of ["timing", "upstream", "downstream"]) {
+    const { queried, remaining, queryFailures } = completed.progress[direction];
+    assert.equal(queried, reference[direction].continuation.queried);
+    assert.equal(remaining, 0);
+    assert.equal(queryFailures, 0);
+    assert.deepEqual(completed.result[direction].graphSnapshot.sections, reference[direction].graphSnapshot.sections);
+  }
+  const partial = JSON.parse(limited.result);
+  assert.equal(partial.status, "completed");
+  assert.equal(partial.maxContinuations, 1);
+  assert.equal(partial.progress.timing.queried, 1);
+  assert(partial.progress.timing.remaining > 0);
+  assert(partial.progress.timing.stopReasons.includes("requestBudget"));
+  assert.equal(JSON.parse(resumed.result).continuation.remaining, 0);
+  const quick = JSON.parse(local.result);
+  assert.equal(quick.maxStaticContinuations, 0);
+  assert.deepEqual(quick.progress.timing, completed.progress.timing);
+  assert.deepEqual(quick.result.timing.graphSnapshot.sections, reference.timing.graphSnapshot.sections);
+  assert.equal(quick.progress.upstream.queried, 0);
+  assert(quick.progress.upstream.remaining > 0);
+  assert(quick.progress.upstream.stopReasons.includes("requestBudget"));
+  assert(quick.result.upstream.continuationCursor);
+  assert.deepEqual(JSON.parse(drivers.result).graphSnapshot.sections, reference.upstream.graphSnapshot.sections);
+  // All the loads of this fixture's root are within the initial cone.
+  assert.deepEqual(quick.progress.downstream, completed.progress.downstream);
+});
+
+test("one signal trace explains the cursor and both directions across VCD, FST and Tcl", {
+  skip: !process.env.WAVE_TEST_RTL_TRACE || !process.env.WAVE_WORKBENCH_VIDE_PATH,
+}, () => {
+  for (const hart of ["hart0", "hart1"]) {
+    const fixture = path.join(process.env.WAVE_TEST_RTL_TRACE, hart);
+    const signal = "TOP.trace_tb.dut.owner_q";
+    const filelist = path.join(fixture, "sources.f");
+    const options = { signal, tick: "5", historyStart: "0", ...(fs.existsSync(filelist) && { filelist }) };
+    for (const extension of ["vcd", "fst"]) {
+      const waveform = path.join(fixture, "trace." + extension);
+      const [, , report, viaTcl, last, limited, timed] = callTraceMcp(fixture, [
+        ["wave_open", { path: waveform }],
+        ["wave_design_attach", { waveform, path: path.join(fixture, "Vtrace_tb.tree.json") }],
+        ["wave_trace_signal", { ...options, waveform, detail: "full" }],
+        ["wave_tcl", { waveform, script: `waveTool wave_trace_signal {${JSON.stringify(options)}}` }],
+        ["wave_trace_signal", { ...options, tick: undefined, format: "json", includeLoads: false }],
+        ["wave_trace_signal", { ...options, maxDepth: 1, followContinuations: 0 }],
+        ["wave_trace_signal", { ...options, maxDepth: 1, continuationBudgetMs: 1 }],
+      ]);
+      const { summary } = report.timing;
+      assert.equal(summary.requestedTick, "5");
+      assert.equal(summary.cursorValue, hart === "hart0" ? "0" : "1");
+      if (hart === "hart1") {
+        assert.equal(summary.change.tick, "3");
+        assert(summary.drivers.some(driver => driver.evidence === "consistentWithObservations" &&
+          driver.contributors.some(input => input.role === "data" && input.tick === "2")));
+        assert.match(report.report, /Observed change at tick 3/);
+        assert.match(report.report, /The value held through tick 5/);
+        assert.match(report.report, /Attribution at tick 3/);
+        assert.match(report.report, /## Paths to the selected change/);
+        assert.match(report.report, /### Source locations along the paths\n[\s\S]*trace_tb\.sv#L\d+/);
+        assert.match(report.causalMermaid, /^flowchart LR/);
+        assert(report.endpoints.length > 0);
+        assert.equal(report.evidencePaths.length, report.endpoints.length);
+        assert(report.evidencePaths.some(path => path.steps.some(step =>
+          step.sites?.some(site => site.uri.endsWith("trace_tb.sv") && site.line > 0))));
+        for (const path of report.evidencePaths) {
+          assert.equal(path.omitted, 0);
+          assert.equal(path.steps.at(-1)?.target ?? path.nodeId, path.root);
+        }
+      } else {
+        assert.equal(summary.change, undefined);
+        assert.doesNotMatch(report.report, /Observed change at tick 5/);
+      }
+      assert.deepEqual(JSON.parse(viaTcl.result).timing.summary, summary);
+      assert.equal(last.timing.tick, "8");
+      assert.equal(last.downstream, undefined);
+      assert.equal(last.mermaid, undefined);
+      assert.equal(last.report, undefined);
+      assert.match(report.mermaid, /^flowchart LR/);
+      assert.match(report.report, /## Direct drivers/);
+      assert.match(report.report, /## Direct loads/);
+      assert.match(report.report, /\[`trace_tb\.sv` L(\d+)\]\(<trace_tb\.sv#L\1>\)/);
+      assert.match(report.report, /## Trace coverage/);
+      assert.equal(summary.compilation.complete, true);
+      assert(report.downstream.summary.loads.some(load => load.signal === "TOP.trace_tb.owner_q"));
+      assert(report.upstream.graphSnapshot.sections.assignments > 1);
+      assert.equal(limited.complete, false);
+      assert(limited.upstream.continuationCursor);
+      assert(limited.upstream.continuation.remaining > 0);
+      assert.equal(timed.complete, false);
+      assert.equal(timed.timing.summary.requestedTick, "5");
+      assert(timed.upstream.continuation.stopReasons.includes("timeBudget"));
+      assert(timed.upstream.continuationCursor);
+      assert(timed.downstream.summary.loads.some(load => load.signal === "TOP.trace_tb.owner_q"));
+    }
+  }
+});
+
+const timedGenerateFixture = process.env.WAVE_TEST_GENERATE_WITHOUT_ELSE;
+test("Verilator VCD and FST resolve the same initial writes through the hold intervals", {
+  skip: !timedGenerateFixture || !process.env.WAVE_WORKBENCH_VIDE_PATH,
+}, () => {
+  const workspace = path.resolve(timedGenerateFixture);
+  const filelist = path.join(workspace, "sources.f");
+  const design = path.join(workspace, "Vgenerate_without_else_tb.tree.json");
+  const signal = "generate_without_else_tb.data";
+  for (const ext of ["vcd", "fst"]) {
+    const waveform = path.join(workspace, `generate_without_else.${ext}`);
+    const [, , high, low] = callTraceMcp(workspace, [
+      ["wave_open", { path: waveform }],
+      ["wave_design_attach", { waveform, path: design }],
+      ...["7", "11"].map(tick => ["wave_trace_signal", { waveform, filelist, signal, tick, detail: "full" }]),
+    ]);
+    for (const [report, tick, line] of [[high, "5", 17], [low, "10", 18]]) {
+      const summary = report.timing.summary;
+      assert.equal(summary.change.tick, tick);
+      assert.equal(summary.attribution, "consistentWithObservations");
+      const active = summary.drivers.filter(driver => driver.status === "active");
+      assert.deepEqual(active.map(driver => driver.location.line), [line]);
+      assert.deepEqual(active[0].initialSchedule, { tick, match: true });
+      assert(report.report.includes(`Initial block schedule +${tick} ps`));
+    }
+  }
+});
 const wildcardKdbFixture = process.env.WAVE_TEST_WILDCARD_KDB;
 test("standalone MCP traces a wildcard modport bit to its packed source", {
   skip: !wildcardKdbFixture,
@@ -104,8 +452,13 @@ test("standalone MCP traces a wildcard modport bit to its packed source", {
   assert.equal(result.context.waveformBindings["2:4"], "wildcard_tb.link.data[4]");
   assert(result.context.temporalTrace.nodes.some(node =>
     result.context.waveformBindings[`${node.signal}:${node.bit ?? ""}`] === "wildcard_tb.link.data[4]"));
-  assert.equal(result.staticCoverage.status, "partial");
-  assert(result.staticCoverage.stops.some(stop => stop.reason === "unresolvedHierarchicalWrite"));
+  assert.equal(result.staticCoverage.status, "resolvedWithinScope");
+  assert.deepEqual(result.staticCoverage.stops, []);
+  const writes = result.assignments.filter(site => site.targets.includes(2));
+  assert.deepEqual(writes.map(site => site.location.range.start.line + 1), [18, 19]);
+  assert.deepEqual(writes.map(site => site.value.args[0]), ["0000", "1011"]);
+  assert.deepEqual(writes.map(site => site.initialOffsetFs), ["0", "2000000"]);
+  assert.deepEqual(result.staticCoverage.unresolvedAssignments, []);
 });
 const wildcardFsdbFixture = process.env.WAVE_TEST_WILDCARD_FSDB;
 test("standalone MCP traces wildcard modport bits through Verdi FSDB", {
@@ -128,8 +481,54 @@ test("standalone MCP traces wildcard modport bits through Verdi FSDB", {
   assert.equal(result.context.waveformBindings["2:4"], "wildcard_tb.link.data[4]");
   assert.equal(result.context.vcsFsdb, true);
   assert.equal(result.staticCoverage.status, "partial");
+  assert.deepEqual(result.staticCoverage.unresolvedAssignments, []);
+  assert(result.staticCoverage.compilationGaps.some(reason => reason.includes("External VCS PLI")));
+  assert.equal(result.assignments.find(site => site.location.range.start.line === 18).initialOffsetFs, "2000000");
 });
 const genericArrayTraceFixture = process.env.WAVE_TEST_GENERIC_ARRAY_TRACE;
+test("parameterized modport traces use each instance's physical ranges and direction", {
+  skip: !process.env.WAVE_TEST_MODPORT_PARAMETER || !process.env.WAVE_WORKBENCH_VIDE_PATH,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_MODPORT_PARAMETER);
+  const backend = process.env.WAVE_TEST_INDEPENDENT === "1" ? "independent" : "verdi";
+  const describe = trace => trace.context.temporalTrace.nodes.map(node => {
+    const { instance, name } = trace.signals.find(signal => signal.id === node.signal);
+    return `${instance}.${name}[${node.bit}]@${node.tick}=${node.value}`;
+  });
+  for (const format of ["vcd", "fsdb"]) {
+    const waveform = path.join(fixture, "param." + format);
+    const options = { waveform, filelist: path.join(fixture, "sources.f"), maxDepth: 10 };
+    const targets = ["p[0]", "q[1]", "q_up[1]", "q_pair[1]"];
+    if (format === "fsdb") targets.push("high.receiver.rx[6]", "high.sender.up[5]");
+    const [, , loads, excluded, low, high, ascending, pair, ...aliases] = callTraceMcp(fixture, [
+      ["wave_open", { path: waveform, backend }],
+      ["wave_design_attach", { waveform, path: path.join(fixture, "simv.daidir") }],
+      ["wave_trace_loads", { ...options, signal: "param_tb.b[1]" }],
+      ["wave_trace_drivers", { ...options, signal: "param_tb.high.data[2]" }],
+      ...targets.map(signal => ["wave_trace_context", {
+        ...options, signal: "param_tb." + signal, tick: "3", historyStart: "0",
+      }]),
+    ]);
+    assert.deepEqual(loads.signals.filter(node => node.instance === "param_tb")
+      .map(node => node.name).sort(), ["b", "q", "q_pair", "q_up"]);
+    assert.equal(excluded.assignments.length, 0);
+    assert.deepEqual(describe(low).slice(2), [
+      "param_tb.low.data[1]@1=1", "param_tb.wa.payload[0]@1=1", "param_tb.a[0]@1=1",
+    ]);
+    const source = ["param_tb.wb.payload[1]@3=0", "param_tb.b[1]@3=0"];
+    assert.deepEqual(describe(high).slice(2), ["param_tb.high.data[6]@3=0", ...source]);
+    assert.deepEqual(describe(ascending).slice(2), ["param_tb.high.ascending[5]@3=0", ...source]);
+    const pairPath = describe(pair);
+    assert(pairPath.includes("param_tb.high.split[5]@3=0"));
+    assert(pairPath.includes(source[1]));
+    assert(!pairPath.some(node => node.startsWith("param_tb.high.split[6]")));
+    if (format === "fsdb") {
+      assert.deepEqual(describe(aliases[0]), describe(high).slice(2));
+      assert.deepEqual(describe(aliases[1]), describe(ascending).slice(2));
+    }
+  }
+});
+
 test("standalone MCP traces a generic interface array element", {
   skip: !genericArrayTraceFixture,
 }, () => {
@@ -154,6 +553,7 @@ for (const [suffix, intermediateXmrFixture] of [
   ["", process.env.WAVE_TEST_VCS_XMR_INTERMEDIATE],
   [" via an included macro", process.env.WAVE_TEST_VCS_XMR_INTERMEDIATE_MACRO],
   [" via nested token-pasting macros", process.env.WAVE_TEST_VCS_XMR_NESTED_MACRO],
+  [" via a short sibling reference", process.env.WAVE_TEST_VCS_XMR_SHORT],
 ]) test("standalone MCP expands a cross-file Load from an intermediate signal" + suffix, {
   skip: !intermediateXmrFixture,
 }, () => {
@@ -216,6 +616,49 @@ test("standalone MCP maps both Verilator assignment macro sites in each instance
   const statements = maps.flatMap(map => map.statements);
   assert.equal(new Set(statements.map(({statementId}) => statementId)).size, 4);
   assert(statements.every(({statementId}) => /^[a-f0-9]{64}$/.test(statementId)));
+});
+
+test("Verilator replay pairs macro evaluations and commits with the correct instance and call site", {
+  skip: !process.env.WAVE_TEST_VERILATOR_MACRO_REPLAY,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VERILATOR_MACRO_REPLAY);
+  const waveform = path.join(fixture, "macro.vcd");
+  const options = { waveform, executionLog: path.join(fixture, "replay.jsonl"), tick: "3", historyStart: "0" };
+  const instances = ["macro_map_tb.left", "macro_map_tb.right"];
+  const [, , ...results] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: path.join(fixture, "obj_dir/Vmacro_map_tb.tree.json") }],
+    ...instances.flatMap(instance => [
+      ["wave_execution_map", { waveform, instance, signal: "q" }],
+      ["wave_execution_trace", { ...options, instance, signal: "q" }],
+      ["wave_trace_signal", { ...options, signal: instance + ".q", buildManifest: path.join(fixture, "build.json") }],
+    ]),
+  ]);
+  for (const [index, instance] of instances.entries()) {
+    const [map, replay, report] = results.slice(index * 3);
+    assert.equal(replay.coverage.status, "complete");
+    assert.equal(replay.waveformMatch, "verified");
+    const commits = replay.events.filter(event => event.kind === "assignment-committed");
+    const sites = [map.statements[0], ...map.statements];
+    assert.equal(commits.length, 3);
+    assert.deepEqual(commits.map(event => event.value), index === 0 ? ["1", "1", "0"] : ["0", "0", "1"]);
+    for (const [step, commit] of commits.entries()) {
+      const evaluation = replay.events.find(event => event.ordinal === commit.evaluationOrdinal);
+      assert.equal(evaluation.kind, "assignment-evaluated");
+      for (const event of [evaluation, commit]) {
+        assert.equal(event.instance, instance);
+        assert.equal(event.statementId, sites[step].statementId);
+        assert.equal(event.processId, sites[step].processId);
+        assert.equal(event.source.identity, "matched");
+        assert.equal(event.source.line, sites[step].source.line);
+        assert.equal(event.source.macro.definition.line, 2);
+      }
+    }
+    const summary = report.timing.summary;
+    assert.equal(summary.attribution, "recordedCommit");
+    assert.equal(summary.drivers[0].location.line, 6);
+    assert.deepEqual(summary.drivers[0].commitOrdinals, [commits.at(-1).ordinal]);
+  }
 });
 
 const callMapFixture = process.env.WAVE_TEST_VERILATOR_CALL_MAP;
@@ -325,8 +768,11 @@ test("standalone MCP preserves the VCS virtual-interface access gaps and observe
     .filter(({ reason }) => reason === "unresolvedVirtualInterfaceBinding")
     .map(({ location }) => location.range.start.line + 1);
   assert.deepEqual(accessLines(loads), [20, 25]);
-  assert(loads.assignments.every(({ targets }) =>
-    targets.length === 1 && loads.signals[targets[0]].name === "write_port"));
+  // A virtual handle selects a destination at runtime. An unresolved
+  // assignment must not become a write to the handle or to both interfaces.
+  assert.deepEqual(loads.assignments.map(({ location }) => location.range.start.line + 1), [20, 25]);
+  assert(loads.assignments.every(({ targets, inputs, hasUnresolvedOperands }) =>
+    !targets.length && hasUnresolvedOperands && inputs.some(input => input.signal === loads.root)));
   assert(loads.frontier.some(({ reason }) => reason === "unresolvedVirtualInterfaceBinding"));
   for (const [index, trace] of reads.entries()) {
     const [, tick, value] = cases[index];
@@ -375,6 +821,77 @@ test("standalone MCP replays the physical interface accesses on both sides of re
   assert.deepEqual(readings.map(({ events }) => events
     .filter(({ kind }) => kind === "signal-value-changed")
     .map(({ value }) => value)), [["0011"], ["1001"], ["0011", "1001"]]);
+});
+
+const virtualInterfaceExpr = process.env.WAVE_TEST_VCS_VIRTUAL_INTERFACE_EXPR;
+test("standalone MCP replays selected virtual-interface branches, slices and composite writes", {
+  skip: !virtualInterfaceExpr,
+}, () => {
+  const fixture = path.resolve(virtualInterfaceExpr);
+  const waveform = path.join(fixture, "trace.vcd");
+  const executionLog = path.join(fixture, "execution-v2.jsonl");
+  const top = "virtual_if_expr_tb";
+  const [, result, rightData, leftMask] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform, backend: "independent" }],
+    ...[[top, "result"], [top + ".right", "data"], [top + ".left", "mask"]]
+      .map(([instance, signal]) => ["wave_execution_trace", {
+        waveform, executionLog, instance, signal, historyStart: "0", tick: "13",
+      }]),
+  ]);
+  const members = ({ events }) => events.filter(event => event.interfaceAccesses)
+    .map(({ tick, interfaceAccesses }) => [tick, ...interfaceAccesses.map(({ direction, instance, signal }) =>
+      `${direction} ${instance.slice(top.length + 1)}.${signal}`)]);
+  assert.deepEqual(members(result), [
+    ["3", "read left.data", "read right.data", "read left.mask"],
+    ["4", "read left.data", "read right.data"],
+    ["5", "read left.data"],
+    ["9", "read right.data"],
+    ["10", "read right.mask"],
+    ["13", "read right.data"],
+  ]);
+  assert.deepEqual(result.events.filter(event => event.interfaceAccessesIncomplete)
+    .map(event => event.tick), ["12"]);
+  const composite = ["7", "read left.data", "read left.mask", "write right.mask", "write right.data"];
+  assert.deepEqual(members(rightData).filter(([tick]) => tick === "6" || tick === "7"), [
+    ["6", "read left.data", "write right.data"], composite,
+  ]);
+  assert.deepEqual(members(leftMask), [["1", "write left.mask"], members(result)[0], composite]);
+});
+
+test("a signal report keeps runtime interface evidence separate from physical commits", {
+  skip: !virtualInterfaceExpr || !process.env.WAVE_WORKBENCH_VIDE_PATH,
+}, () => {
+  const fixture = path.resolve(virtualInterfaceExpr);
+  const waveform = path.join(fixture, "trace.vcd");
+  const executionLog = path.join(fixture, "execution-v2.jsonl");
+  const [, , read, write, missing] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform, backend: "independent" }],
+    ["wave_design_attach", { waveform, path: path.join(fixture, "simv.daidir") }],
+    ...[["result", "3"], ["right.data", "7"], ["result", "12"]].map(([signal, tick]) =>
+      ["wave_trace_signal", {
+        waveform, executionLog, signal: "virtual_if_expr_tb." + signal, tick,
+        historyStart: "0", detail: "full", followContinuations: 0,
+      }]),
+  ]);
+  for (const report of [read, write, missing]) {
+    assert.equal(report.complete, false);
+    assert.equal(report.timing.summary.attribution, "observedAccess");
+    const { runtime } = report.timing.summary;
+    assert.equal(runtime.origin, "recording");
+    assert.equal(runtime.waveformMatch, "verified");
+    assert.equal(runtime.entries[0].beforeCallback, true);
+    assert.match(report.report, /Recorded accesses at tick/);
+  }
+  const members = report => report.timing.summary.runtime.entries[0].interfaceAccesses
+    .map(access => `${access.direction} ${access.instance}.${access.signal}`);
+  assert.deepEqual(members(read), [
+    "read virtual_if_expr_tb.left.data", "read virtual_if_expr_tb.right.data", "read virtual_if_expr_tb.left.mask",
+  ]);
+  assert.deepEqual(members(write).slice(2), [
+    "write virtual_if_expr_tb.right.mask", "write virtual_if_expr_tb.right.data",
+  ]);
+  assert.equal(missing.timing.summary.runtime.entries[0].interfaceAccessesIncomplete, true);
+  assert.match(missing.report, /Interface access capture incomplete/);
 });
 
 const virtualInterfaceSameTick = process.env.WAVE_TEST_VCS_VIRTUAL_INTERFACE_SAME_TICK;
@@ -757,6 +1274,961 @@ test("standalone MCP keeps only elaborated writers in a generate case without de
   }
 });
 
+const undumpedPackedFixture = process.env.WAVE_TEST_VCS_UNDUMPED_PACKED;
+const portTypesFixture = process.env.WAVE_TEST_VCS_PORT_TYPES;
+const packedQueriesFixture = process.env.WAVE_TEST_VCS_PACKED_QUERIES;
+const packedPortsFixture = process.env.WAVE_TEST_VCS_PACKED_PORTS;
+const packedLanesFixture = process.env.WAVE_TEST_VCS_PACKED_LANES;
+const namedElementsFixture = process.env.WAVE_TEST_VCS_NAMED_ELEMENTS;
+const packedCountersFixture = process.env.WAVE_TEST_VCS_PACKED_COUNTERS;
+const typedStructsFixture = process.env.WAVE_TEST_VCS_TYPED_STRUCTS;
+const generatedTreeFixture = process.env.WAVE_TEST_VCS_GENERATED_TREE;
+const matrixFieldsFixture = process.env.WAVE_TEST_VCS_MATRIX_FIELDS;
+const loopReductionsFixture = process.env.WAVE_TEST_VCS_LOOP_REDUCTIONS;
+const generatedLoopsFixture = process.env.WAVE_TEST_VCS_GENERATED_LOOPS;
+const generatedLocalsFixture = process.env.WAVE_TEST_VCS_GENERATE_LOCALS;
+const enumLookupFixture = process.env.WAVE_TEST_VCS_ENUM_LOOKUP;
+const portBackend = process.env.WAVE_TEST_INDEPENDENT === "1" ? "independent" : "verdi";
+
+for (const format of ["vcd", "fsdb"]) {
+  test(`Driver and Load cross an undumped ascending bus without inventing samples (${format})`, {
+    skip: !undumpedPackedFixture ||
+      (format === "fsdb" && !fs.existsSync(path.join(undumpedPackedFixture, "live.fsdb"))),
+  }, () => checkUndumpedBus(format));
+
+  test(`non-ANSI ports, enum casts and comparison inputs preserve paths and X/Z (${format})`, {
+    skip: !portTypesFixture,
+  }, () => checkPortTypes(format));
+
+  test(`packed dimension queries use overridden widths and preserve HDL indices (${format})`, {
+    skip: !packedQueriesFixture,
+  }, () => checkPackedQueries(format));
+
+  test(`multidimensional packed ports keep row, column and output selections (${format})`, {
+    skip: !packedPortsFixture,
+  }, () => checkPackedPorts(format));
+
+  test(`packed struct lanes keep elaborated field offsets across split and flat buses (${format})`, {
+    skip: !packedLanesFixture,
+  }, () => checkPackedLanes(format));
+
+  test(`type parameter arrays use the selected instance's scalar or vector shape (${format})`, {
+    skip: !namedElementsFixture,
+  }, () => checkNamedElements(format));
+
+  test(`packed counter feedback stays within a lane and ring feedback crosses rows (${format})`, {
+    skip: !packedCountersFixture,
+  }, () => checkPackedCounters(format));
+
+  test(`typed arbiter feedback follows each instance's fields and reports simultaneous changes (${format})`, {
+    skip: !typedStructsFixture,
+  }, () => checkTypedStructs(format));
+
+  test(`generated mux tree traces the selected data and control bits across continuations (${format})`, {
+    skip: !generatedTreeFixture,
+  }, () => checkGeneratedTree(format));
+
+  test(`packed matrix fields follow coordinates, field writers and independent loop outputs (${format})`, {
+    skip: !matrixFieldsFixture,
+  }, () => checkMatrixFields(format));
+
+  test(`bitwise loop reductions show undumped local inputs with slot boundary values (${format})`, {
+    skip: !loopReductionsFixture,
+  }, () => checkLoopReductions(format));
+
+  test(`generated procedural loops isolate counters and propagate the selected lane (${format})`, {
+    skip: !generatedLoopsFixture,
+  }, () => checkGeneratedLoops(format));
+
+  test(`generated block locals retain lane identity and VPI-selected enum branches (${format})`, {
+    skip: !generatedLocalsFixture,
+  }, () => checkGeneratedLocals(format));
+
+  test(`enum lookup functions select the correct ready bit even for an X/Z opcode (${format})`, {
+    skip: !enumLookupFixture,
+  }, () => checkEnumLookup(format));
+}
+
+function checkLoopReductions(format) {
+  const dir = path.resolve(loopReductionsFixture);
+  const waveform = path.join(dir, `live.${format}`);
+  const args = name => ({ waveform, signal: `loop_reductions_tb.${name}`, maxDepth: 8 });
+  const point = (name, tick) => ({ ...args(`${name}_out[2]`), tick, historyStart: "0" });
+  const [, , drivers, loads, or, and, xor, unknown, drawing, guarded, selected] = callTraceMcp(dir, [
+    ["wave_open", { path: waveform, backend: portBackend }],
+    ["wave_design_attach", { waveform, path: path.join(dir, "simv.daidir") }],
+    ["wave_trace_drivers", { ...args("or_out[2]"), detail: "full" }],
+    ["wave_trace_loads", { ...args("lanes[0][2]"), detail: "full" }],
+    ...[point("or", "2"), point("and", "4"), point("xor", "8"), point("or", "6")].map(query =>
+      ["wave_trace_context", { ...query, detail: "full" }]),
+    ["wave_present_trace", point("or", "2")],
+    ["wave_trace_context", { ...point("guarded", "5"), detail: "full" }],
+    ["wave_present_trace", point("guarded", "2")],
+  ]);
+  const reductions = trace => trace.assignments.filter(a => a.inputs.some(input => input.loopIndex));
+  const [write] = reductions(drivers);
+  const names = new Map(drivers.signals.map(s => [s.id, s.name]));
+  assert.deepEqual(write.writtenBits, [2]);
+  assert.deepEqual(write.inputs.find(input => names.get(input.signal) === "lanes").readBits, [2, 7, 12]);
+  assert.deepEqual(write.inputs.find(input => names.get(input.signal) === "mask").readBits, [0, 1, 2]);
+  assert.deepEqual(reductions(loads).map(a => a.writtenBits), [[2], [2]]);
+  function evidence(trace, operator, start, tick) {
+    const graph = trace.context.temporalTrace;
+    assert.equal(graph.edges.length, 0);
+    const gap = graph.gaps.find(item => item.loopReductions);
+    assert.equal(gap.reason, "unmapped");
+    assert.equal(gap.tick, tick);
+    const [loop] = gap.loopReductions;
+    assert.deepEqual([loop.operator, loop.start, loop.endExclusive], [operator, start, 3]);
+    const driver = trace.assignments[gap.staticDrivers.assignments[loop.driverIndex]];
+    assert.equal(driver.value.args[0], operator);
+    return loop.inputs;
+  }
+  const inputs = evidence(or, "bitOr", 0, "2");
+  assert.deepEqual(inputs.map(i => [i.name, i.bit, i.priorValue, i.endValue]), [
+    ["lanes", 2, "0", "0"], ["lanes", 7, "1", "1"], ["lanes", 12, "0", "0"],
+    ["mask", 0, "1", "1"], ["mask", 1, "0", "1"], ["mask", 2, "0", "0"],
+  ]);
+  assert.deepEqual(inputs[1].coordinates, [1, 2]);
+  assert.deepEqual(evidence(and, "bitAnd", 0, "4").map(i => i.endValue), ["1", "1", "1"]);
+  assert.deepEqual(evidence(xor, "bitXor", 1, "8").map(i => [i.bit, i.endValue]), [[7, "0"], [12, "z"]]);
+  assert.equal(evidence(unknown, "bitOr", 0, "6")[1].endValue, "x");
+  const changed = drawing.schematic.graph.nodes.find(node => node.label === "mask[1] = 0 → 1");
+  assert.ok(changed.source && changed.wave);
+  assert.equal(changed.waveformSignal, inputs[4].waveformSignal);
+  const local = guarded.context.temporalTrace;
+  const missing = local.gaps.find(gap => gap.driverInputs);
+  assert.equal(missing.reason, "unmapped");
+  assert.equal(missing.bit, 2);
+  assert.deepEqual(local.edges, []);
+  assert.deepEqual(missing.driverInputs.map(({ driverIndex, inputs }) => [
+    driverIndex, inputs.map(input => [input.kind, input.name, input.bit, input.endValue]),
+  ]), [
+    [0, [["data", "lanes", 2, "1"]]],
+    [1, [["data", "lanes", 7, "x"], ["control", "mask", 1, "1"], ["control", "mask", 2, "0"]]],
+  ]);
+  const control = selected.schematic.graph.nodes.find(node => node.label === "control mask[1] = 0 → 1");
+  assert.ok(control.source && control.wave);
+  assert.equal(control.waveformSignal, inputs[4].waveformSignal);
+}
+
+function checkMatrixFields(format) {
+  const dir = path.resolve(matrixFieldsFixture);
+  const waveform = path.join(dir, `live.${format}`);
+  const query = (name, tick = "3") => ({
+    waveform, signal: "matrix_fields_tb." + name, tick, historyStart: "0", maxDepth: 8, detail: "full",
+  });
+  const cases = [
+    query("lanes[3][5].magnitude[0]", "4"), query("adjusted.bits[2]"), query("adjusted.sign"),
+    query("selected.magnitude[0]", "4"), query("selected.magnitude[0]", "5"),
+    query("flags[2]"), query("low[2][1]"),
+  ];
+  const [, , continued, flag, low, fromFlag, fromLow, other, ...traces] = callTraceMcp(dir, [
+    ["wave_open", { path: waveform, backend: portBackend }],
+    ["wave_design_attach", { waveform, path: path.join(dir, "simv.daidir") }],
+    ["wave_trace_context", { ...cases[1], maxDepth: 1, output: "paged", followAllContinuations: true }],
+    ...["flags[2]", format === "vcd" ? "low[5:4]" : "low[2]"].map(name => ["wave_trace_drivers", {
+      waveform, signal: "matrix_fields_tb." + name, detail: "full",
+    }]),
+    ...[10, 9, 7].map(bit => ["wave_trace_loads", {
+      waveform, signal: `matrix_fields_tb.raw[${bit}]`, detail: "full",
+    }]),
+    ...cases.map(args => ["wave_trace_context", args]),
+  ]);
+  function loopWrites({ signals, assignments }) {
+    const names = new Map(signals.map(signal => [signal.id, signal.name]));
+    return assignments.filter(site => site.targetIndex).map(site => {
+      const words = site.inputs.find(input => names.get(input.signal) === "words");
+      return [names.get(site.targets[0]), site.writtenBits, words.readBits];
+    });
+  }
+  assert.deepEqual(loopWrites(flag), [["flags", [2], [10]]]);
+  assert.deepEqual(loopWrites(low), [["low", [4, 5], [8, 9]]]);
+  assert.deepEqual(loopWrites(fromFlag), loopWrites(flag));
+  assert.deepEqual(loopWrites(fromLow), [["low", [5], [9]]]);
+  assert.deepEqual(loopWrites(other), []);
+  function pathAt(index) {
+    const { signals, context } = traces[index];
+    const names = new Map(signals.map(signal => [signal.id, signal.name]));
+    return context.temporalTrace.nodes.filter(node => node.tick === cases[index].tick)
+      .map(node => [names.get(node.signal), node.bit, node.value]);
+  }
+  assert.deepEqual(pathAt(0), [["lanes", 6, "z"], ["raw", 6, "z"]]);
+  assert.deepEqual(pathAt(1), [
+    ["adjusted", 2, "x"], ["magnitude", 0, "x"], ["picked", 2, "x"],
+    ["lanes", 10, "x"], ["raw", 10, "x"],
+  ]);
+  const { temporalTrace: graph, waveformBindings } = traces[1].context;
+  const lanes = traces[1].signals.find(signal => signal.name === "lanes");
+  assert.equal(waveformBindings[lanes.id + ":10"],
+    format === "vcd" ? "matrix_fields_tb.lanes[10]" : "matrix_fields_tb.lanes[2][4].magnitude[0]");
+  assert.equal(continued.graphSnapshot.sections.nodes, graph.nodes.length);
+  assert.equal(continued.graphSnapshot.sections.edges, graph.edges.length);
+  assert.deepEqual(pathAt(2), [["adjusted", 3, "1"], ["negative", undefined, "1"]]);
+  const changes = traces[3].context.temporalTrace.gaps.filter(gap => gap.reason === "unprovenPackedIndexOrder");
+  assert.deepEqual(changes.map(gap => traces[3].signals.find(s => s.id === gap.signal).name).sort(),
+    ["column", "row"]);
+  assert.deepEqual(pathAt(4), [["selected", 2, "x"], ["lanes", 6, "x"], ["raw", 6, "x"]]);
+  for (const [index, sourceBit, value] of [[5, 10, "x"], [6, 9, "1"]]) {
+    const counter = traces[index].context.temporalTrace.nodes.find(node => node.loopIndex);
+    assert.equal(counter.loopIndex.index, 2);
+    assert.equal(counter.sampleOnly, true);
+    assert.deepEqual(pathAt(index).filter(([name]) => name === "raw"), [["raw", sourceBit, value]]);
+  }
+}
+
+function checkGeneratedTree(format) {
+  const dir = path.resolve(generatedTreeFixture);
+  const waveform = path.join(dir, `live.${format}`);
+  const cases = [
+    ["1", "1", [2, 6, 14, 30], 2],
+    ["3", "x", [2, 10, 26, 58], 30],
+    ["4", "z", [2, 10, 26, 54], 26],
+  ];
+  const [, , ...traces] = callTraceMcp(dir, [
+    ["wave_open", { path: waveform, backend: portBackend }],
+    ["wave_design_attach", { waveform, path: path.join(dir, "simv.daidir") }],
+    ...cases.flatMap(([tick]) => {
+      const query = { waveform, signal: "generated_tree_tb.q[2]", tick, historyStart: "0", detail: "full" };
+      return [
+        ["wave_trace_context", { ...query, maxDepth: 8 }],
+        ["wave_trace_context", { ...query, maxDepth: 1, output: "paged", followAllContinuations: true }],
+      ];
+    }),
+  ]);
+  for (const [index, [tick, value, offsets, input]] of cases.entries()) {
+    const { context, signals } = traces[2 * index];
+    const { graphSnapshot } = traces[2 * index + 1];
+    const { nodes, edges, gaps } = context.temporalTrace;
+    const names = new Map(signals.map(signal => [signal.id, signal.name]));
+    const atTick = nodes.filter(node => node.tick === tick);
+    const selected = name => atTick.filter(node => names.get(node.signal) === name)
+      .map(node => [node.bit, node.value]);
+    assert.deepEqual(selected("q"), [[2, value]]);
+    assert.deepEqual(selected("result"), [[2, value]]);
+    assert.deepEqual(selected("nodes"), offsets.map(bit => [bit, value]));
+    assert.deepEqual(selected("words"), [[input, value]]);
+    assert.deepEqual(selected("data"), [[input, value]]);
+    // Only a change on the selected path can switch the output branch.
+    for (const name of ["choose", "select_bus"])
+      assert.deepEqual(selected(name), tick === "4" ? [[6, "0"]] : []);
+    assert.ok(nodes.filter(node => names.get(node.signal) === "nodes").every(node => node.bit % 4 === 2));
+    assert.ok(gaps.every(gap => gap.reason === "unprovenInitialOrder"));
+    assert.equal(graphSnapshot.sections.nodes, nodes.length);
+    assert.equal(graphSnapshot.sections.edges, edges.length);
+  }
+}
+
+function checkTypedStructs(format) {
+  const dir = path.resolve(typedStructsFixture);
+  const waveform = path.join(dir, `live.${format}`);
+  const ready = [
+    ["wave_open", { path: waveform, backend: portBackend }],
+    ["wave_design_attach", { waveform, path: path.join(dir, "simv.daidir") }],
+  ];
+  const query = name => ({
+    waveform, signal: `typed_structs_tb.${name}`, tick: "3", historyStart: "0", detail: "full",
+  });
+  const cases = [
+    ["u_result", "result[3]", 6, "x", "data"],
+    ["u_result", "status.invalid", 2, "1", "data"],
+    ["u_packet", "payload[0]", 6, "z", "packets"],
+    ["u_packet", "payload[3]", 3, "x", "packets"],
+  ];
+  const [, , aggregate, continued, ...traces] = callTraceMcp(dir, [
+    ...ready,
+    ["wave_trace_signal", { ...query("u_result.data_o"), maxDepth: 1 }],
+    ["wave_trace_signal", { ...query("u_result.data_o.result[3]"), maxDepth: 1 }],
+    ...cases.map(([instance, member]) =>
+      ["wave_trace_context", { ...query(`${instance}.data_o.${member}`), maxDepth: 8 }]),
+    ...cases.map(([instance, , bit]) =>
+      ["wave_trace_context", { ...query(`${instance}.data_o[${bit}]`), maxDepth: 8 }]),
+  ]);
+  const { summary, graphSnapshot } = aggregate.timing;
+  assert.equal(summary.change.tick, "3");
+  assert.equal(summary.change.value, "x10z101");
+  if (format === "fsdb") {
+    assert.equal(summary.attribution, "unprovenMemberOrder");
+    assert.equal(summary.change.order, undefined);
+    assert.equal(graphSnapshot.metadata.gapSummary.byReason.unprovenMemberOrder.unresolved, 1);
+    assert.match(aggregate.report, /settled value/i);
+    assert.throws(() => callTraceMcp(dir, [...ready,
+      ["wave_trace_context", { ...query("u_result.data_o"), changeOrder: 1 }],
+    ]), /selected signal change is unavailable/);
+  } else {
+    assert.equal(summary.change.order, 1);
+    assert.equal(graphSnapshot.metadata.gapSummary.byReason.unprovenMemberOrder, undefined);
+  }
+  const direct = traces[0].context.temporalTrace;
+  assert.equal(continued.timing.graphSnapshot.sections.nodes, direct.nodes.length);
+  assert.equal(continued.timing.graphSnapshot.sections.edges, direct.edges.length);
+  for (const [index, [instance, member, bit, value, input]] of cases.entries()) {
+    const { context, signals } = traces[index];
+    const names = new Map(signals.map(signal => [signal.id, signal.name]));
+    const { nodes, gaps } = context.temporalTrace;
+    const byBit = traces[index + cases.length].context.temporalTrace;
+    const sample = node => [node.signal, node.bit, node.tick, node.value];
+    assert.deepEqual(byBit.nodes.map(sample), nodes.map(sample));
+    assert.deepEqual(byBit.edges, context.temporalTrace.edges);
+    const atTick = nodes.filter(node => node.tick === "3");
+    assert.deepEqual(atTick.map(node => [names.get(node.signal), node.bit, node.value]), [
+      ["data_o", bit, value], ["data_nodes", bit, value], ["data_nodes", bit + 14, value],
+      ["data_i", bit + 7, value], [input, bit + 7, value],
+    ]);
+    const selected = format === "vcd" ? `[${bit + 14}]` : `[2].${member}`;
+    assert.equal(context.waveformBindings[`${atTick[2].signal}:${bit + 14}`],
+      `typed_structs_tb.${instance}.gen_arbiter.data_nodes${selected}`);
+    assert.ok(nodes.filter(node => names.get(node.signal) === "data_nodes")
+      .every(node => node.bit % 7 === bit));
+    assert.ok(gaps.every(gap => gap.reason === "unprovenInitialOrder"));
+  }
+  for (const wrongType of ["u_result.data_o.valid", "u_packet.data_o.result[1]"])
+    assert.throws(() => callTraceMcp(dir, [...ready, ["wave_trace_context", query(wrongType)]]),
+      /Dumped signal not found/);
+  if (format === "fsdb")
+    assert.throws(() => callTraceMcp(dir, [...ready, ["wave_trace_context", query("u_result.data_o[7]")]]),
+      /Packed trace coordinate is unavailable/);
+}
+
+function checkPackedCounters(format) {
+  const dir = path.resolve(packedCountersFixture);
+  const waveform = path.join(dir, `live.${format}`);
+  const query = name => ({
+    waveform, signal: `packed_counters_tb.${name}`, tick: "7", historyStart: "0", detail: "full",
+  });
+  const [, , ring, continued, ...counters] = callTraceMcp(dir, [
+    ["wave_open", { path: waveform, backend: portBackend }],
+    ["wave_design_attach", { waveform, path: path.join(dir, "simv.daidir") }],
+    ["wave_trace_context", { ...query("ring[3][1]"), maxDepth: 8 }],
+    ["wave_trace_signal", { ...query("ring[3][1]"), maxDepth: 1 }],
+    ["wave_trace_context", { ...query("count[3][1]"), maxDepth: 8 }],
+    ["wave_trace_context", { ...query("increment[3][1]"), maxDepth: 8 }],
+    ...(format === "fsdb" ? [["wave_trace_context", { ...query("count[3]"), maxDepth: 8 }]] : []),
+  ]);
+  const { nodes, gaps } = ring.context.temporalTrace;
+  assert.deepEqual(gaps, []);
+  const shifts = nodes.filter(node => node.signal === ring.root);
+  assert.deepEqual(shifts.map(node => [node.bit, node.tick, node.value]), [
+    [13, "7", "1"], [9, "7", "0"], [9, "5", "1"], [5, "5", "0"],
+    [5, "3", "1"], [1, "3", "0"], [1, "1", "1"], [13, "1", "0"],
+  ]);
+  for (const { bit } of shifts) {
+    const selection = format === "vcd" ? `[${bit}]` : `[${Math.floor(bit / 4)}][1]`;
+    assert.equal(ring.context.waveformBindings[`${ring.root}:${bit}`], "packed_counters_tb.ring" + selection);
+  }
+  const snapshot = continued.timing.graphSnapshot;
+  assert.equal(snapshot.sections.nodes, nodes.length);
+  assert.equal(snapshot.metadata.gapSummary.byReason.staticBudget.joined, 6);
+  assert.equal(snapshot.metadata.gapSummary.unresolved, 0);
+  for (const { signals, context } of counters) {
+    const graph = context.temporalTrace;
+    assert(!graph.gaps.some(gap => gap.reason === "waveformBitsUnavailable"));
+    for (const name of ["increment", "count"]) {
+      const id = signals.find(signal => signal.name === name).id;
+      const bits = graph.nodes.filter(node => node.signal === id && node.bit !== undefined).map(node => node.bit);
+      assert.deepEqual([...new Set(bits)].sort((a, b) => a - b), [12, 13, 14, 15]);
+    }
+  }
+}
+
+function checkNamedElements(format) {
+  const dir = path.resolve(namedElementsFixture);
+  const waveform = path.join(dir, `live.${format}`);
+  const cases = [
+    ["vector_pipe.q[4]", "2", "x", 3, 4],
+    ["vector_pipe.q[7]", "2", "z", 0, 7],
+    ["scalar_pipe.q", "1", "1", 2, 4],
+    ["scalar_pipe.q", "3", "z", 2, 4],
+  ];
+  const [, , ...results] = callTraceMcp(dir, [
+    ["wave_open", { path: waveform, backend: portBackend }],
+    ["wave_design_attach", { waveform, path: path.join(dir, "simv.daidir") }],
+    ...cases.flatMap(([signal, tick]) => {
+      const query = { waveform, signal: "named_elements_tb." + signal, tick, historyStart: "0", detail: "full" };
+      return [
+        ["wave_trace_context", { ...query, maxDepth: 10 }],
+        ["wave_trace_signal", { ...query, maxDepth: 1 }],
+      ];
+    }),
+  ]);
+  for (const [index, [name, tick, value, bit, sourceBit]] of cases.entries()) {
+    const { signals, context } = results[index * 2];
+    const vector = name.startsWith("vector_pipe");
+    const lanes = signals.find(signal => signal.name === "lanes");
+    assert(lanes.namedPackedArray);
+    assert.deepEqual(lanes.packedDimensions, vector ? [[2, 3], [4, 7]] : undefined);
+    assert.deepEqual(lanes.packedRange, vector ? [7, 0] : [2, 3]);
+    const { nodes } = context.temporalTrace;
+    assert(nodes.some(node => node.signal === lanes.id && node.bit === bit && node.tick === tick && node.value === value));
+    const sources = nodes.filter(node => signals[node.signal].instance === "named_elements_tb" && node.tick === tick);
+    assert.deepEqual(sources.map(node => [signals[node.signal].name, node.bit, node.value]),
+      [[vector ? "b" : "a", sourceBit, value]]);
+    const { gapSummary } = results[index * 2 + 1].timing.graphSnapshot.metadata;
+    assert(gapSummary.byReason.staticBudget.joined > 0);
+    assert.equal(gapSummary.unmatched + gapSummary.pending + gapSummary.byReason.staticBudget.unresolved, 0);
+  }
+}
+
+function checkGeneratedLoops(format) {
+  const dir = path.resolve(generatedLoopsFixture);
+  const waveform = path.join(dir, `live.${format}`);
+  const args = name => ({ waveform, signal: `generated_loops_tb.${name}`, detail: "full", maxDepth: 12 });
+  const samples = [
+    [0, 3, "2", "1", 11],
+    [1, 3, "3", "x", 15],
+    [1, 0, "3", "z", 12],
+  ];
+  const enumSamples = [
+    [0, 4, "2", "1", 3, 7],
+    [1, 4, "3", "x", 7, 3],
+    [1, 7, "3", "z", 4, 0],
+  ];
+  const loopSamples = [
+    ["by_lane[1][3]", "3", "x", 1, [3, 0], 15],
+    ["by_lane[1][0]", "3", "z", 1, [3, 0], 12],
+    ["by_lane[0][3]", "2", "1", 0, [7, 4], 11],
+    ["mirrored[0]", "3", "x", 0, [0, 0], 15],
+    ["mirrored[3]", "3", "z", 3, [3, 3], 12],
+    ["mirrored[1]", "3", "1", 1, [1, 1], 14],
+    ["middle[1][2]", "3", "1", 1, [6, 5], 14],
+    ["middle[0][1]", "2", "0", 0, [2, 1], 9],
+  ];
+  const continued = { ...args("by_lane[1][3]"), tick: "3", historyStart: "0", maxDepth: 1 };
+  const selected = format === "fsdb" ? "payload[0][1][3]" : "payload[15]";
+  const [, , unrelated, loads, row, bitGraph, busGraph, manual, first, second, unwritten, fanout, ...results] = callTraceMcp(dir, [
+    ["wave_open", { path: waveform, backend: portBackend }],
+    ["wave_design_attach", { waveform, path: path.join(dir, "simv.daidir") }],
+    ["wave_trace_loads", args("lanes[0].b")],
+    ["wave_trace_loads", args("payload[0][1]")],
+    ["wave_trace_context", { ...args("payload[0][1]"), tick: "3", historyStart: "0" }],
+    ["wave_trace_signal", { ...continued, followAllContinuations: true }],
+    ["wave_trace_signal", { ...continued, signal: args("by_lane").signal, followAllContinuations: true }],
+    ["wave_trace_context", {
+      ...continued, output: "paged", continueFrom: { signal: args(selected).signal, tick: "3" },
+    }],
+    ["wave_trace_drivers", args("by_lane[0][0]")],
+    ["wave_trace_drivers", args("by_lane[1][3]")],
+    ["wave_trace_drivers", args("middle[1][0]")],
+    ["wave_trace_loads", args(selected)],
+    ...samples.map(([lane, bit, tick]) => ["wave_trace_context", {
+      ...args(`result[${lane}][${bit}]`), tick, historyStart: "0",
+    }]),
+    ...enumSamples.map(([lane, bit, tick]) => ["wave_trace_context", {
+      ...args(`codes_out[${lane}][${bit}]`), tick, historyStart: "0",
+    }]),
+    ...loopSamples.map(([name, tick]) => ["wave_trace_context", {
+      ...args(name), tick, historyStart: "0",
+    }]),
+  ]);
+  assert.equal(unrelated.assignments.length, 0);
+  for (const [trace, source, bit] of [[first, "low_nibble", 8], [second, "payload", 15]]) {
+    const names = new Map(trace.signals.map(signal => [signal.id, signal.name]));
+    const writers = trace.assignments.filter(site => site.targets.includes(trace.root));
+    assert.equal(writers.length, 1);
+    assert.deepEqual(writers[0].inputs.filter(input => input.readBits)
+      .map(input => names.get(input.signal)), [source]);
+    const payload = trace.assignments.flatMap(site => site.inputs)
+      .find(input => names.get(input.signal) === "payload");
+    assert.deepEqual(payload.readBits, [bit]);
+  }
+  assert.equal(unwritten.assignments.length, 0);
+  const written = new Map(fanout.assignments.map(site => [
+    fanout.signals.find(signal => signal.id === site.targets[0]).name, site.writtenBits,
+  ]));
+  assert.deepEqual(written.get("result"), [7]);
+  assert.deepEqual(written.get("by_lane"), [3]);
+  assert.deepEqual(written.get("mirrored"), [0]);
+  assert(!written.has("middle"));
+  assert(!written.has("low_nibble"));
+  assert.deepEqual(loads.signals.filter(s => s.name === "data_i").map(s => s.instance),
+    ["generated_loops_tb.lanes[1].u_copy"]);
+  assert.equal(row.context.temporalTrace.nodes[0].value, "x10z");
+  for (const graph of [bitGraph, busGraph]) {
+    const { gapSummary } = graph.timing.graphSnapshot.metadata;
+    assert(gapSummary.byReason.staticBudget.joined >= 2);
+    assert.equal(gapSummary.unmatched + gapSummary.pending + gapSummary.byReason.staticBudget.unresolved, 0);
+    assert.deepEqual(graph.timing.continuation.stopReasons, []);
+  }
+  assert.equal(manual.graphSnapshot.metadata.gapSummary.byReason.selectedContinuation.joined, 1);
+  for (const [i, [lane, bit, , value, sourceBit]] of samples.entries()) {
+    const { signals, context, frontier } = results[i];
+    const { nodes, coverage } = context.temporalTrace;
+    assert.equal(nodes[0].value, value);
+    assert.equal(nodes[0].bit, lane * 4 + bit);
+    assert(!frontier.some(item => /GenerateBranch|Port/.test(item.reason)));
+    assert(frontier.some(item => item.reason === "unresolvedProceduralLoop"));
+    assert.equal(coverage.status, "partial");
+    const ids = new Map(signals.map(signal => [signal.name, signal.id]));
+    const counter = signals.find(signal => signal.proceduralLoopVariable);
+    assert.equal(counter.name, "b");
+    assert.equal(counter.instance, `generated_loops_tb.lanes[${lane}]`);
+    assert(!context.observations.some(item => item.signal === counter.id));
+    const iterations = nodes.filter(node => node.signal === counter.id);
+    assert(iterations.length && iterations.every(node => node.sampleOnly &&
+      node.loopIndex.index === bit && node.loopIndex.endExclusive === 4));
+    for (const name of ["folded", "data", "data_o", "data_i", "payload"]) {
+      const bits = nodes.filter(node => node.signal === ids.get(name)).map(node => node.bit);
+      assert.deepEqual([...new Set(bits)], [name === "payload" ? sourceBit : bit], name);
+    }
+  }
+  for (const [i, [, bit, , value, outBit, inBit]] of enumSamples.entries()) {
+    const { signals, context, frontier } = results[samples.length + i];
+    const { nodes } = context.temporalTrace;
+    assert.equal(nodes[0].bit, outBit);
+    assert.equal(nodes[0].value, value);
+    assert(!frontier.some(item => item.reason.includes("Port")));
+    for (const name of ["code_o", "code_i", "codes_in"]) {
+      const { id } = signals.find(signal => signal.name === name);
+      const bits = nodes.filter(node => node.signal === id).map(node => node.bit);
+      assert.deepEqual([...new Set(bits)], [name === "codes_in" ? inBit : bit], name);
+    }
+  }
+  for (const [i, [name, , value, index, targetRange, sourceBit]] of loopSamples.entries()) {
+    const { signals, context, frontier } = results[samples.length + enumSamples.length + i];
+    const { nodes, coverage } = context.temporalTrace;
+    assert.equal(nodes[0].value, value, name);
+    const payload = signals.find(signal => signal.name === "payload");
+    const sourceBits = nodes.filter(node => node.signal === payload.id).map(node => node.bit);
+    assert.deepEqual([...new Set(sourceBits)], [sourceBit], name);
+    const counter = signals.find(signal => signal.proceduralLoopVariable);
+    const iterations = nodes.filter(node => node.signal === counter.id);
+    assert(iterations.length && iterations.every(node => node.sampleOnly && node.loopIndex.index === index));
+    for (const node of iterations) assert.deepEqual(node.loopIndex.targetRange, targetRange);
+    if (name.startsWith("by_lane")) {
+      const candidates = context.assignmentCandidates.candidates;
+      assert.equal(candidates.length, 2);
+      assert(candidates.every(item => item.guards[0].iteration.index === index));
+      assert.equal(candidates.filter(item => item.status === "contradictedByObservations").length, 1);
+      assert.equal(nodes.some(node => signals[node.signal].name === "low_nibble"), index === 0);
+    }
+    assert(frontier.some(item => item.reason === "unresolvedProceduralLoop"));
+    assert.equal(coverage.status, "partial");
+  }
+}
+
+function checkPackedLanes(format) {
+  const dir = path.resolve(packedLanesFixture);
+  const waveform = path.join(dir, `live.${format}`);
+  const args = name => ({ waveform, signal: "packed_lanes_tb." + name, detail: "full", maxDepth: 12 });
+  const samples = [
+    ["outputs", "3", "010111010011000", undefined, [8, 9, 10, 11]],
+    ["outputs[0].result", "1", "0101", undefined, [0, 1, 2, 3]],
+    ["outputs[1].result[3]", "2", "1", 9, [7]],
+    ["outputs[2].tag", "3", "0", 0, [8]],
+    ["outputs[1][1]", "4", "z", 6, [4]],
+    ["selected", "2", "10101xxxxxxxxxx", undefined, [4, 5, 6, 7]],
+    ["selected[2].result[3]", "4", "x", 14, [7]],
+    ["selected[2][4]", "4", "x", 14, [7]],
+    ["selected[2][1]", "4", "z", 11, [4]],
+    ["selected[2].tag", "1", "1", 10, [0]],
+  ];
+  const [open, , loads, ...results] = callTraceMcp(dir, [
+    ["wave_open", { path: waveform, backend: portBackend }],
+    ["wave_design_attach", { waveform, path: path.join(dir, "simv.daidir") }],
+    ["wave_trace_loads", args("data")],
+    ...samples.map(([name, tick]) => [
+      "wave_trace_context", { ...args(name), tick, historyStart: "0" },
+    ]),
+  ]);
+  if (format === "fsdb")
+    assert.equal(open.backend, portBackend === "verdi" ? "native-fsdb" : "rust-independent-fsdb");
+  for (const name of ["outputs", "selected"])
+    assert(loads.signals.some(signal => signal.name === name), name);
+  assert(!loads.frontier.some(item => item.reason.includes("Port")));
+  for (const [i, [name, , value, bit, expected]] of samples.entries()) {
+    const { signals, context, frontier } = results[i];
+    assert(!frontier.some(item => item.reason.includes("Port")), name);
+    const input = signals.find(signal => signal.name === "data");
+    const { nodes, wordReads } = context.temporalTrace;
+    assert.equal(nodes[0].value, value, name);
+    assert.equal(nodes[0].bit, bit, name);
+    assert.equal(wordReads?.length ?? 0, 0, name);
+    const bits = nodes.filter(node => node.signal === input.id).map(node => node.bit);
+    assert.deepEqual([...new Set(bits)].sort((a, b) => a - b), expected, name);
+  }
+}
+
+function checkEnumLookup(format) {
+  const dir = path.resolve(enumLookupFixture);
+  const waveform = path.join(dir, `live.${format}`);
+  const args = name => ({ waveform, signal: `enum_lookup_tb.${name}`, detail: "full", maxDepth: 12 });
+  const lookups = [
+    ["width", "1", 64], ["width", "2", 16], ["width", "3", 8],
+    ["bias", "1", 1023], ["limit", "2", 31],
+    ["width", "4"], ["bias", "7"],
+    ["integer_width", "1", 16, "fmt"], ["integer_width", "2", 32, "fmt"],
+    ["integer_width", "3", 64, "fmt"], ["integer_width", "4", 0, "fmt"],
+    ["integer_width", "6", 8, "fmt"], ["integer_width", "7", 0, "fmt"],
+  ];
+  const [, , unsafe, loads, q, ...results] = callTraceMcp(dir, [
+    ["wave_open", { path: waveform, backend: portBackend }],
+    ["wave_design_attach", { waveform, path: path.join(dir, "simv.daidir") }],
+    ["wave_trace_drivers", args("unsafe_q")],
+    ["wave_trace_loads", args("op")],
+    ["wave_trace_context", { ...args("q"), tick: "5", historyStart: "0" }],
+    ...["1", "2", "3", "5", "6"].map(tick => [
+      "wave_trace_context", { ...args("selected"), tick, historyStart: "0" },
+    ]),
+    ...lookups.map(([name, tick]) => [
+      "wave_trace_context", { ...args(name), tick, historyStart: "0" },
+    ]),
+  ]);
+  const effects = trace => trace.frontier.some(({ reason }) => reason === "unresolvedSubroutineEffects");
+  assert(effects(unsafe));
+  assert(!effects(q) && !results.some(effects));
+  assert(loads.signals.some(signal => signal.name === "q"));
+  assert.deepEqual(results.slice(0, 5).map(trace => trace.context.temporalTrace.nodes[0].value),
+    ["00", "01", "10", "10", "00"]);
+  for (const [i, [name, tick, expected, input = "op"]] of lookups.entries()) {
+    const trace = results[5 + i];
+    const { nodes, edges } = trace.context.temporalTrace;
+    const edge = edges.find(item => item.target === 0);
+    assert(edge, `${name} at ${tick}`);
+    assert.equal(nodes[edge.source].signal, trace.signals.find(s => s.name === input).id);
+    if (expected === undefined) {
+      assert.equal(edge.rhsSample, undefined);
+    } else {
+      assert.equal(nodes[0].value, expected.toString(2).padStart(32, "0"));
+      assert.equal(edge.rhsSample, "matches");
+    }
+  }
+  const { nodes } = q.context.temporalTrace;
+  const signal = name => q.signals.find(s => s.name === name).id;
+  assert.equal(nodes[0].value, "0");
+  assert(nodes.some(node => node.signal === signal("op") && node.value === "xxz"));
+  assert(nodes.some(node => node.signal === signal("ready") && node.bit === 2 && node.value === "0"));
+}
+
+function checkGeneratedLocals(format) {
+  const dir = path.resolve(generatedLocalsFixture);
+  const waveform = path.join(dir, `live.${format}`);
+  const root = "generate_locals_tb.dut";
+  const inventory = JSON.parse(fs.readFileSync(waveform + ".wave-build.json", "utf8"));
+  const lane = `${root}.rows[2]`;
+  const recordedPorts = name => inventory.runtime.vcsParameters.variables
+    .find(([path]) => path === `${lane}.${name}`)[7]?.map(([target, direction]) => [target, direction]);
+  assert.deepEqual(recordedPorts("direct"), [[`${lane}.u_direct.d`, "input"]]);
+  assert.deepEqual(recordedPorts("returned"), [[`${lane}.u_direct.q`, "output"]]);
+  assert.deepEqual(recordedPorts("internal_only"), []);
+  assert.equal(recordedPorts("expression"), undefined);
+  const args = name => ({ waveform, signal: `${root}.${name}`, detail: "full", maxDepth: 12 });
+  const [, , gated, local, loads, inverted, unknown, group, monitor, consumers] = callTraceMcp(dir, [
+    ["wave_open", { path: waveform, backend: portBackend }],
+    ["wave_design_attach", { waveform, path: path.join(dir, "simv.daidir") }],
+    ["wave_trace_drivers", args("gated")],
+    ["wave_trace_drivers", args("rows[2].compute.sample")],
+    ["wave_trace_loads", args("data")],
+    ["wave_trace_context", { ...args("gated[2]"), tick: "2", historyStart: "0" }],
+    ["wave_trace_context", { ...args("gated[0]"), tick: "6", historyStart: "0" }],
+    ["wave_trace_context", { ...args("inverted"), tick: "2", historyStart: "0" }],
+    ["wave_trace_context", { ...args("monitored[2]"), tick: "2", historyStart: "0" }],
+    ["wave_trace_loads", args("rows[2].direct")],
+  ]);
+  for (const trace of [gated, local, loads, inverted, unknown, group]) {
+    assert(!trace.frontier.some(({ reason }) => /GenerateBranch|Hierarchical/.test(reason)));
+  }
+  const sites = (trace, name) => {
+    const targets = new Set(trace.signals.filter(s => s.name === name).map(s => s.id));
+    return trace.assignments.filter(a => a.kind !== "port" && a.targets.some(id => targets.has(id)))
+      .map(a => [a.instance, a.targetRange]).sort();
+  };
+  for (const trace of [gated, loads]) {
+    assert.deepEqual(sites(trace, "gated"), [
+      [`${root}.rows[0].forward`, [0, 0]],
+      [`${root}.rows[2].invert`, [2, 2]],
+    ]);
+    assert.deepEqual(sites(trace, "sample"), [0, 1, 2, 3].map(i => [`${root}.rows[${i}]`, undefined]));
+  }
+  assert.equal(group.context.temporalTrace.nodes[0].value, "0");
+  const names = new Map(monitor.signals.map(s => [s.id, s.name]));
+  assert.deepEqual(monitor.context.temporalTrace.nodes.map(n => [names.get(n.signal), n.value]), [
+    ["monitored", "0"], ["internal_only", "0"], ["returned", "0"], ["q", "0"],
+    ["d", "1"], ["direct", "1"], ["data", "1"], ["data", "1"],
+  ]);
+  for (const trace of [monitor, consumers]) {
+    assert(!trace.frontier.some(({ reason }) => reason.startsWith("unresolvedPort")));
+    assert(trace.signals.some(s => s.name === "d" && s.instance === `${lane}.u_direct`));
+    assert(trace.signals.some(s => s.name === "monitored"));
+    assert(!trace.signals.some(s => s.instance?.includes("rows[") && !s.instance.startsWith(lane)));
+  }
+  for (const trace of [group, loads]) {
+    assert.deepEqual(sites(trace, "inverted"), [[`${root}.active_group`, undefined]]);
+    assert.deepEqual(sites(trace, "silent"), []);
+  }
+  assert.deepEqual(sites(local, "sample"), [[`${root}.rows[2]`, undefined]]);
+  for (const [trace, lane, value, source] of [[inverted, 2, "0", "0100"], [unknown, 0, "x", "10xz"]]) {
+    const { nodes } = trace.context.temporalTrace;
+    const byId = new Map(trace.signals.map(s => [s.id, s]));
+    assert.equal(nodes[0].value, value);
+    assert(nodes.some(n => byId.get(n.signal)?.name === "data" && n.value === source));
+    const samples = nodes.map(n => byId.get(n.signal)).filter(s => s?.name === "sample");
+    assert.deepEqual([...new Set(samples.map(s => s.instance))], [`${root}.rows[${lane}].compute`]);
+  }
+}
+
+function checkPackedPorts(format) {
+  const dir = path.resolve(packedPortsFixture);
+  const waveform = path.join(dir, `live.${format}`);
+  const args = (name) => ({ waveform, signal: "packed_ports_tb." + name, detail: "full", maxDepth: 12 });
+  const samples = [
+    ["low", "1", "data", [0, 1, 2, 3], "1010"],
+    ["high", "2", "data", [4, 5, 6, 7], "0101"],
+    ["whole", "2", "data", [4, 5, 6, 7], "0101"],
+    ["middle", "3", "ascending", [5, 6], "10"],
+    ["part", "4", "cube", [8, 9, 10, 11], "1011"],
+    ["low", "5", "data", [0, 1, 2, 3], "x10z"],
+    ["copy[1][2]", "5", "data", [2], "1"],
+    ["copy@{(1,2)}", "5", "data", [2], "1"],
+  ];
+  const [open, , loads, ...results] = callTraceMcp(dir, [
+    ["wave_open", { path: waveform, backend: portBackend }],
+    ["wave_design_attach", { waveform, path: path.join(dir, "simv.daidir") }],
+    ["wave_trace_loads", args("data")],
+    ...samples.map(([name, tick]) => [
+      "wave_trace_context", { ...args(name), tick, historyStart: "0" },
+    ]),
+  ]);
+  if (format === "fsdb")
+    assert.equal(open.backend, portBackend === "verdi" ? "native-fsdb" : "rust-independent-fsdb");
+  for (const name of ["low", "high", "whole", "copy"])
+    assert(loads.signals.some(signal => signal.name === name));
+  for (const [i, [name, , source, bits, value]] of samples.entries()) {
+    const trace = results[i];
+    assert(!trace.frontier.some(({ reason }) => reason.includes("Port")), name);
+    const input = trace.signals.find(({ name }) => name === source);
+    const nodes = trace.context.temporalTrace.nodes;
+    assert.equal(nodes[0].value, value, name);
+    assert.deepEqual([...new Set(nodes.filter(n => n.signal === input.id).map(n => n.bit))]
+      .sort((a, b) => a - b), bits, name);
+    if (name.startsWith("copy")) assert.equal(nodes[0].bit, 6);
+  }
+}
+
+function checkPackedQueries(format) {
+  const dir = path.resolve(packedQueriesFixture);
+  const waveform = path.join(dir, `live.${format}`);
+  const args = (name) => ({ waveform, signal: "packed_queries_tb." + name, detail: "full" });
+  const samples = [
+    ["hi", "2", "data", 3, "1"],
+    ["lo", "4", "data", 0, "1"],
+    ["first", "3", "ascending", 4, "1"],
+    ["last", "5", "ascending", 7, "1"],
+    ["upper[2]", "2", "data", 3, "1"],
+    ["hi", "6", "data", 3, "x"],
+    ["lo", "6", "data", 0, "z"],
+  ];
+  const [open, , data, ascending, info, repeated, ...results] = callTraceMcp(dir, [
+    ["wave_open", { path: waveform, backend: portBackend }],
+    ["wave_design_attach", { waveform, path: path.join(dir, "simv.daidir") }],
+    ["wave_trace_loads", args("data")],
+    ["wave_trace_loads", args("ascending")],
+    ["wave_trace_context", { ...args("info"), tick: "1", historyStart: "0" }],
+    ["wave_trace_context", { ...args("repeated"), tick: "6", historyStart: "0" }],
+    ...samples.map(([name, tick]) => [
+      "wave_trace_context", { ...args(name), tick, historyStart: "0" },
+    ]),
+  ]);
+  if (format === "fsdb")
+    assert.equal(open.backend, portBackend === "verdi" ? "native-fsdb" : "rust-independent-fsdb");
+  // $bits(d) and $size(a) depend on their declarations only.
+  for (const trace of [data, ascending])
+    assert(!trace.signals.some(({ name }) => name === "info"));
+  assert.deepEqual(info.signals.map(({ name }) => name), ["info", "info", "W"]);
+  assert.equal(info.context.temporalTrace.nodes[0].value, (22).toString(2).padStart(32, "0"));
+  assert(!repeated.frontier.some(({ reason }) => reason === "unresolvedSubroutineEffects"));
+  const levels = repeated.signals.find(({ name }) => name === "LEVELS");
+  assert.equal(parseInt(levels.instanceParameterValue.bits, 2), 2);
+  const value = repeated.assignments.find(a => a.kind === "continuous").value;
+  assert.equal(value.args[1].op, "repeat");
+  assert.equal(value.args[1].args[0], 2);
+  assert.equal(repeated.context.temporalTrace.nodes[0].value, "0000xzxz");
+  for (const [i, [, tick, source, bit, value]] of samples.entries()) {
+    const trace = results[i];
+    assert(!trace.frontier.some(({ reason }) => reason === "unresolvedSubroutineEffects"));
+    const input = trace.signals.find(({ name }) => name === source);
+    const nodes = trace.context.temporalTrace.nodes;
+    assert.equal(nodes[0].value, value);
+    assert.deepEqual(nodes.filter(n => n.signal === input.id && n.tick === tick)
+      .map(n => [n.bit, n.value]), [[bit, value]]);
+  }
+}
+
+function checkUndumpedBus(format) {
+  const dir = path.resolve(undumpedPackedFixture);
+  const top = "undumped_packed_tb.";
+  const waveform = path.join(dir, `live.${format}`);
+  const ready = [
+    ["wave_open", { path: waveform, backend: portBackend }],
+    ["wave_design_attach", { waveform, path: path.join(dir, "simv.daidir") }],
+  ];
+  const query = { waveform, maxDepth: 1, followContinuations: 6 };
+  const q = { ...query, signal: top + "q[4]", allowUndumped: true };
+  const report = { ...q, mode: "static", detail: "full" };
+  const [, , high, low, loads, direct, tcl, ...timing] = callTraceMcp(dir, [
+    ...ready,
+    ["wave_trace_drivers", { ...query, signal: top + "result[4]" }],
+    ["wave_trace_drivers", { ...query, signal: top + "result[6]" }],
+    ["wave_trace_loads", q],
+    ["wave_trace_signal", report],
+    ["wave_tcl", { waveform, script: `waveTool wave_trace_signal {${JSON.stringify(report)}}` }],
+    ...[[4, "3"], [6, "5"]].map(([bit, tick]) => ["wave_trace_context", {
+      waveform, signal: `${top}result[${bit}]`, tick, historyStart: "0", maxDepth: 3, detail: "full",
+    }]),
+  ]);
+  for (const [trace, bit, input, excluded] of [[high, 4, "hi", "lo"], [low, 6, "lo", "hi"]]) {
+    const stop = trace.staticCoverage.stops.find(item => item.declarationOnly);
+    assert.deepEqual(stop.continuationSignals, [`${top}q[${bit}]`]);
+    assert.equal(stop.waveformSignal, undefined);
+    const { signals, gaps } = trace.staticContinuationGraph;
+    assert(signals.find(signal => signal.name === "q").declarationOnly);
+    assert(signals.some(signal => signal.name === input));
+    assert(!signals.some(signal => signal.name === excluded));
+    assert(!gaps.some(gap => gap.reason === "depth"));
+  }
+  assert.equal(loads.bitSelection.bit, 4);
+  assert(loads.staticContinuationGraph.signals.some(signal => signal.name === "result"));
+  assert.equal(direct.upstream.summary.declarationOnly, true);
+  assert.equal(direct.timing, undefined);
+  assert.match(direct.report, /RTL declaration without a recorded waveform value/);
+  assert.deepEqual(JSON.parse(tcl.result).upstream.summary, direct.upstream.summary);
+  for (const [trace, bit, line] of [[timing[0], 4, 14], [timing[1], 6, 15]]) {
+    const graph = trace.context.temporalTrace;
+    const gap = graph.gaps.find(gap => gap.reason === "unmapped");
+    assert.equal(gap.bit, bit);
+    assert.equal(gap.declaration.range.start.line + 1, 5);
+    assert.deepEqual(gap.staticDrivers.assignments.map(id => trace.assignments[id].location.range.start.line + 1),
+      [5, line]);
+    assert(!graph.nodes.some(node => node.signal === gap.signal));
+    assert.equal(graph.coverage.status, "partial");
+    assert.match(trace.report, /Static RTL drivers/);
+  }
+  for (const signal of ["q[1]", "q[7:4]"])
+    assert.throws(() => callTraceMcp(dir, [...ready, ["wave_trace_drivers", { ...q, signal: top + signal }]]),
+      /Packed selection does not match/);
+  assert.throws(() => callTraceMcp(dir, [...ready, ["wave_trace_context", {
+    waveform, signal: top + "q[4]", tick: "1",
+  }]]), /Dumped signal not found/);
+}
+
+function checkPortTypes(format) {
+  const dir = path.resolve(portTypesFixture);
+  const waveform = path.join(dir, `live.${format}`);
+  const base = { waveform, maxDepth: 12, detail: "full" };
+  const at = (name, tick) => ["wave_trace_context", {
+    ...base, signal: "port_types_tb." + name, tick, historyStart: "0",
+  }];
+  const [open, , loads, drivers, initial, changed, unknown, same, twoState, fourState, equal, different] =
+    callTraceMcp(dir, [
+      ["wave_open", { path: waveform, backend: portBackend }],
+      ["wave_design_attach", { waveform, path: path.join(dir, "simv.daidir") }],
+      ["wave_trace_loads", { ...base, signal: "port_types_tb.data" }],
+      ["wave_trace_drivers", { ...base, signal: "port_types_tb.result" }],
+      at("legacy.q", "1"), at("result", "2"), at("result", "6"),
+      at("dut.identical_i", "8"), at("dut.enables_i", "6"),
+      at("dut.signed_i", "6"), at("dut.is_equal_i", "8"), at("dut.changed_i", "8"),
+    ]);
+  if (format === "fsdb")
+    assert.equal(open.backend, portBackend === "verdi" ? "native-fsdb" : "rust-independent-fsdb");
+  assert.deepEqual(drivers.signals.map(signal => signal.name),
+    ["result", "op_o", "op_i", "middle", "q", "d", "data"]);
+  for (const trace of [drivers, loads]) {
+    assert(!trace.frontier.some(item => /Port|DesignSignal/.test(item.reason)));
+    for (const name of ["d", "q"]) {
+      const signal = trace.signals.find(signal => signal.name === name);
+      assert.equal(signal.portRedeclarations.length, 1);
+      assert.notEqual(signal.portRedeclarations[0].range.start.line, signal.declaration.range.start.line);
+    }
+  }
+  const values = new Map(loads.assignments.filter(a => a.kind === "port" && a.value)
+    .map(a => [loads.signals.find(s => s.id === a.targets[0]).name, a.value]));
+  for (const [port, op] of Object.entries({
+    is_zero_i: "equal", is_equal_i: "equal", different_i: "notEqual", identical_i: "caseEqual",
+    changed_i: "caseNotEqual", less_i: "less", more_i: "greater", le_i: "lessEqual",
+    ge_i: "greaterEqual", both_i: "and", either_i: "or",
+  })) {
+    assert.equal(values.get(port).op, "binary");
+    assert.equal(values.get(port).args[0], op);
+  }
+  assert.deepEqual(values.get("slice_i").args.slice(1), [1, 0]);
+  assert.deepEqual(values.get("op_i").args.slice(0, 3), [4, false, false]);
+  assert.deepEqual(values.get("signed_i").args.slice(0, 3), [2, true, false]);
+  assert.deepEqual(values.get("enables_i").args.slice(0, 3), [2, false, true]);
+  assert.deepEqual(loads.signals.find(s => s.name === "enables_i").packedRange, [4, 5]);
+  const nodes = trace => trace.context.temporalTrace.nodes;
+  assert.deepEqual([initial, changed, unknown, same, twoState, fourState, equal, different].map(trace => nodes(trace)[0].value),
+    ["0000", "0001", "00xz", "1", "00", "xz", "x", "0"]);
+  for (const trace of [changed, unknown]) {
+    const target = nodes(trace)[0];
+    const ids = new Set(nodes(trace).filter(n => n.tick === target.tick && n.value === target.value).map(n => n.signal));
+    assert(trace.signals.every(signal => ids.has(signal.id)));
+  }
+}
+
+const generateParamsFixture = process.env.WAVE_TEST_VCS_GENERATE_PARAMS;
+test("standalone MCP traces shared generated nets and split FSDB struct members through VCS KDB", {
+  skip: !generateParamsFixture || process.env.WAVE_TEST_INDEPENDENT === "1",
+  timeout: 60000,
+}, () => {
+  const fixture = path.resolve(generateParamsFixture);
+  const waveform = path.join(fixture, "trace.fsdb");
+  const top = "vcs_generate_params_tb";
+  const options = { waveform, detail: "full", format: "mermaid", maxDepth: 16, maxSignals: 128, maxAssignments: 256 };
+  const context = (name, tick) => ["wave_trace_context", {
+    ...options, signal: top + "." + name, tick, historyStart: "0",
+  }];
+  const [, , full, shortened, loads, state, mode, bit, enable, inhibit, active, split, parameters] = callTraceMcp(fixture, [
+    ["wave_open", { path: waveform, backend: "verdi" }],
+    ["wave_design_attach", { waveform, path: path.join(fixture, "simv.daidir") }],
+    context("full_valid", "3"),
+    context("short_valid", "5"),
+    ["wave_trace_loads", { ...options, signal: top + ".requests[3]" }],
+    context("state", "2"),
+    context("state.mode", "2"),
+    context("state.mode[2]", "2"),
+    context("state.enable", "1"),
+    context("state.inhibit", "7"),
+    context("active", "2"),
+    ...["active", "full_valid"].map(name => ["wave_trace_drivers", {
+      waveform, signal: top + "." + name, maxDepth: 1, followContinuations: 6,
+    }]),
+  ], 45000);
+  assert.equal(split.staticCoverage.stops[0].waveformSignal, top + ".state");
+  assert.equal(split.staticContinuationWalk.segments[0].signal, top + ".state");
+  assert.equal(split.staticContinuationWalk.segments[0].trace.assignments.length, 4);
+  const child = parameters.staticContinuationGraph.signals.find(s => s.name === "Child");
+  assert(child.declarationOnly);
+  assert.equal(parseInt(child.instanceParameterValue.bits, 2), 1);
+  for (const [result, lastBranch] of [[full, "pair"], [shortened, "single"]]) {
+    const writers = result.assignments.filter(a => a.generateIndices).sort((a, b) => a.targetRange[0] - b.targetRange[0]);
+    assert.deepEqual(writers.map(a => a.targetRange), [[0, 0], [1, 1], [2, 2]]);
+    assert.deepEqual(writers.map(a => a.instance.split(".").at(-1)), ["root", "pair", lastBranch]);
+    const nodes = result.signals.filter(s => s.name === "nodes");
+    assert.equal(nodes.length, 1);
+    assert(writers.every(a => a.targets.includes(nodes[0].id)));
+    assert(!result.staticCoverage.stops.some(({ reason }) => reason === "unresolvedGenerateBranch"));
+    assert.equal(result.context.temporalTrace.nodes[0].value, "1");
+    assert.match(result.temporalMermaid, /flowchart/);
+  }
+  const readers = loads.assignments.filter(a => a.generateIndices);
+  assert.deepEqual(readers.map(a => a.targetRange).sort(), [[0, 0], [2, 2]]);
+  assert(readers.every(a => a.instance.startsWith(top + ".full.tree.")));
+  assert.equal(state.context.temporalTrace.nodes[0].value, "11000");
+  assert.equal(state.context.waveformBindings[state.root + ":"], top + ".state");
+  assert.deepEqual(mode.bitSelection.range, [3, 1]);
+  assert.equal(mode.context.temporalTrace.nodes[0].value, "100");
+  for (const [result, offset, member] of [[bit, 3, "mode[2]"], [enable, 4, "enable"], [inhibit, 0, "inhibit"]]) {
+    assert.equal(result.bitSelection.bit, offset);
+    assert.equal(result.context.temporalTrace.nodes[0].value, "1");
+    assert.equal(result.context.waveformBindings[result.root + ":" + offset], top + ".state." + member);
+  }
+  const graph = active.context.temporalTrace;
+  assert.deepEqual(graph.gaps, []);
+  assert.equal(graph.nodes[0].value, "1");
+  assert(graph.nodes.some(node => node.enumConstant && node.value === "100"));
+  assert(graph.nodes.some(node => node.value === "11000" &&
+    active.context.waveformBindings[node.signal + ":"] === top + ".state"));
+});
+
 const recordedSelectors = process.env.WAVE_TEST_VCS_RECORDED_SELECTORS;
 test("standalone MCP replays recorded VCS shift and mux operands at a live commit", {
   skip: !recordedSelectors,
@@ -1029,6 +2501,284 @@ test("standalone MCP traces clipped blocking part selects to the corresponding R
 });
 
 const sameRangeFixture = process.env.WAVE_TEST_NBA_SAME_RANGE;
+test("signal reports distinguish missing VCS outcomes and ordered Xcelium callbacks", {
+  skip: !sameRangeFixture,
+}, () => {
+  const fixture = path.resolve(sameRangeFixture);
+  const vcs = path.join(fixture, "probe/reference.vcd");
+  const xcelium = path.join(fixture, "xcelium/live.vcd");
+  const common = { signal: "same_range_tb.q[2]", tick: "4", historyStart: "0", detail: "full" };
+  const [, , report, , , first, second] = callTraceMcp(path.join(fixture, "workspace"), [
+    ["wave_open", { path: vcs }],
+    ["wave_design_attach", { waveform: vcs, path: path.join(fixture, "original/simv.daidir") }],
+    ["wave_trace_signal", { ...common, waveform: vcs, executionLog: path.join(fixture, "probe/covered.jsonl") }],
+    ["wave_open", { path: xcelium }],
+    ["wave_design_attach", { waveform: xcelium, path: path.join(fixture, "original/same_range.tree.json") }],
+    ...[1, 2].map(changeOrder => ["wave_trace_signal", {
+      ...common, waveform: xcelium, executionLog: path.join(fixture, "xcelium/sealed.jsonl"),
+      filelist: path.join(fixture, "original/sources.f"), changeOrder,
+    }]),
+  ]);
+  const { summary } = report.timing;
+  assert.equal(report.complete, false);
+  assert.equal(summary.attribution, "incompleteExecution");
+  assert.deepEqual(summary.writes.outcomes.map(entry => [
+    entry.evaluation.ordinal, entry.evaluation.value, entry.ordinal, entry.kind, entry.selected,
+  ]), [
+    [6, "01", 9, "assignment-unobserved", false],
+    [7, "11", 10, "assignment-unobserved", false],
+    [8, "10", 11, "assignment-committed", false],
+    [15, "00", 18, "assignment-unobserved", false],
+    [16, "01", 19, "assignment-unobserved", false],
+    [17, "10", 20, "assignment-committed", false],
+  ]);
+  assert.match(report.report, /Evaluation #15 .*assignment-unobserved #18/);
+  for (const [response, ordinal] of [[first, 9], [second, 11]]) {
+    const result = response.timing.summary;
+    assert.equal(result.callbackOrdinal, ordinal);
+    assert.equal(result.writes.comparisons[0].status, "valueChangesMatch");
+    assert.deepEqual(result.writes.outcomes, []);
+    assert(result.drivers.every(driver => !driver.commitOrdinals));
+  }
+});
+
+const scheduledNbaFixture = process.env.WAVE_TEST_VCS_NBA_SCHEDULE;
+test("VCS site tag readbacks survive live and offline trace without inventing intermediate commits", {
+  skip: !scheduledNbaFixture,
+}, () => {
+  const base = path.resolve(scheduledNbaFixture);
+  const instance = "same_range_tb";
+  const cwd = path.join(base, "vcs-schedule");
+  const waveform = path.join(cwd, "reference.vcd");
+  const executionLog = path.join(cwd, "verified.jsonl");
+  const query = { waveform, tick: "4", signal: `${instance}.q`, historyStart: "0", detail: "full" };
+  const [, , map, execution, offline, , step, live, replay] = callTraceMcp(path.join(base, "workspace"), [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: path.join(base, "original/simv.daidir") }],
+    ["wave_execution_map", { waveform, instance, signal: "q", captureOperands: true, captureNbaSchedule: true }],
+    ["wave_execution_trace", { waveform, instance, signal: "q", tick: "4", historyStart: "0", executionLog, format: "mermaid" }],
+    ["wave_trace_signal", { ...query, executionLog }],
+    ["wave_live_start", { backend: "vcs", program: path.join(cwd, "simv"), cwd,
+      signals: ["q", "a", "b", "c", "done"].map(name => `${instance}.${name}`) }],
+    ["wave_live_control", { action: "stepClock", signal: `${instance}.done`, cycles: 1 }],
+    ["wave_trace_signal", { ...query, mode: "live" }],
+    ["wave_trace_signal", { ...query, mode: "live", executionLog }],
+    ["wave_live_stop", {}],
+  ], 45000);
+  assert.equal(map.captureNbaSchedule, true);
+  assert.equal(step.snapshot.tick, "4");
+  assert.equal(replay.timing.executionReplayMatch.status, "matched");
+  assert.equal(execution.waveformMatch, "verified");
+  assert.deepEqual(execution.coverage.gaps, ["unobservedCommit"]);
+  assert.equal(execution.events.filter(event => event.kind === "nba-tag-observed").length, 6);
+  assert.match(execution.mermaid, /e6 .*NBA site tag.* e9/);
+  assert.match(execution.mermaid, /e9 .*next tag callback.* e13/);
+  for (const response of [offline, live, replay]) {
+    const summary = response.timing.summary;
+    assert.equal(summary.attribution, "incompleteExecution");
+    assert.equal(summary.change.tick, "2");
+    assert.equal(response.complete, false);
+    assert.deepEqual(summary.writes.outcomes.map(item => [
+      item.site.line, item.evaluation.ordinal, item.scheduleTag.ordinal, item.scheduleTag.readback,
+      item.scheduleTag.matchesRhs, item.ordinal, item.kind,
+    ]), [
+      [13, 6, 9, "10", false, 10, "assignment-unobserved"],
+      [14, 7, 13, "10", false, 11, "assignment-unobserved"],
+      [15, 8, 14, "10", true, 12, "assignment-committed"],
+      [20, 19, 22, "10", false, 23, "assignment-unobserved"],
+      [21, 20, 26, "10", false, 24, "assignment-unobserved"],
+      [22, 21, 27, "10", true, 25, "assignment-committed"],
+    ]);
+    assert.match(response.report, /NBA site tag #13 .*Target readback `10`/);
+    assert.equal(response.writeMermaidPages.length, 2);
+    assert.deepEqual(response.writeMermaidPages, offline.writeMermaidPages);
+    assert.match(response.writeMermaid, /tag9 .*later tag.* tag13/);
+  }
+});
+
+const xceliumNbaFixture = process.env.WAVE_TEST_XCELIUM_NBA;
+test("Xcelium NBA tags identify every same-slot bus and selected bit transition through MCP", {
+  skip: !xceliumNbaFixture,
+}, () => {
+  const folder = path.resolve(xceliumNbaFixture);
+  const waveform = path.join(folder, "live.vcd");
+  const executionLog = path.join(folder, "verified.jsonl");
+  // Each row identifies the signal, tick, change order, value, callback and original RTL line.
+  const rows = [
+    ["q", 2, 1, "1011", 9, 13], ["q", 2, 2, "1111", 11, 14], ["q", 2, 3, "1101", 13, 15],
+    ["q", 4, 1, "1001", 20, 20], ["q", 4, 2, "1011", 22, 21], ["q", 4, 3, "1101", 24, 22],
+    ["q[2]", 2, 1, "1", 11, 14], ["q[2]", 4, 1, "0", 20, 20], ["q[2]", 4, 2, "1", 24, 22],
+    ["q[1]", 2, 1, "1", 9, 13], ["q[1]", 2, 2, "0", 13, 15],
+    ["q[1]", 4, 1, "1", 22, 21], ["q[1]", 4, 2, "0", 24, 22],
+  ];
+  const [, , map, ...reports] = callTraceMcp(path.resolve(folder, "../workspace"), [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: path.resolve(folder, "../original/same_range.tree.json") }],
+    ["wave_execution_map", {
+      waveform, signal: "q", instance: "same_range_tb", taggedNba: true,
+      captureOperands: true, filelist: "../original/sources.f",
+    }],
+    ...rows.map(([signal, tick, changeOrder]) => ["wave_trace_signal", {
+      waveform, executionLog, signal: `same_range_tb.${signal}`, tick: String(tick),
+      changeOrder, historyStart: "0", detail: "full",
+    }]),
+  ]);
+  assert.deepEqual(map.statements.map(site => site.source.line), [8, 13, 14, 15, 20, 21, 22]);
+  reports.forEach(({ timing: { summary } }, index) => {
+    const [, , , value, callback, line] = rows[index];
+    assert.equal(summary.sourceMatch, "matched");
+    assert.equal(summary.attribution, "recordedCommit");
+    assert.equal(summary.change.value, value);
+    assert.equal(summary.callbackOrdinal, callback);
+    assert.equal(summary.writes.comparisons[0].status, "matched");
+    assert.deepEqual(summary.drivers.filter(driver => driver.commitOrdinals?.length)
+      .map(driver => [driver.location.line, ...driver.commitOrdinals]), [[line, callback + 1]]);
+  });
+});
+
+const packedConcatFixture = process.env.WAVE_TEST_PACKED_CONCAT;
+test("VCS and Xcelium preserve nested packed assignment sites and independent per-bit causes", {
+  skip: !packedConcatFixture,
+}, () => {
+  const base = path.resolve(packedConcatFixture);
+  const workspace = path.join(base, "workspace");
+  const instance = "packed_concat_tb";
+  const maps = [];
+  for (const simulator of ["vcs", "xcelium"]) {
+    const vcs = simulator === "vcs";
+    const folder = fs.realpathSync(path.join(base, simulator));
+    const waveform = path.join(folder, "live.vcd");
+    const executionLog = path.join(folder, "verified.jsonl");
+    const design = path.join(base, "original", vcs ? "simv.daidir" : "design.tree.json");
+    // VCS notifies one bus change. Xcelium notifies the rightmost member first.
+    const rows = [
+      ["q", 2, "0100", 14, [17]],
+      ["q[2]", 2, "1", 14, [17]],
+      ["p", 2, "11", vcs ? 13 : 15, [vcs ? 16 : 18]],
+      ["r", 2, "1", vcs ? 15 : 13, [vcs ? 18 : 16]],
+      ...(vcs ? [["q", 4, "1110", 23, [25, 27]]] : [
+        ["q", 4, "0110", 23, [26], 1], ["q", 4, "1110", 25, [28], 2],
+      ]),
+      ["q[3]", 4, "1", vcs ? 23 : 25, [vcs ? 25 : 28]],
+      ["q[1]", 4, "1", 23, [vcs ? 27 : 26]],
+      ["q", 5, "1110", undefined, vcs ? [31, 33] : [32, 34]],
+      ["q[3]", 5, "1", undefined, [vcs ? 31 : 34]],
+      ["q[1]", 5, "1", undefined, [vcs ? 33 : 32]],
+      ...(vcs ? [["p", 7, "00", 38, [40, 42]]] : [
+        ["p", 7, "10", 39, [42], 1], ["p", 7, "00", 41, [44], 2],
+      ]),
+      ["p[0]", 7, "0", vcs ? 38 : 41, [vcs ? 40 : 44]],
+      ["p[1]", 7, "0", vcs ? 38 : 39, [42]],
+      ["q", 7, "0xz0", vcs ? 39 : 40, [vcs ? 41 : 43]],
+      ["q[1]", 7, "z", vcs ? 39 : 40, [vcs ? 41 : 43]],
+      ["q[2]", 7, "x", vcs ? 39 : 40, [vcs ? 41 : 43]],
+    ];
+    const [, , q, p, r, loads, ...reports] = callTraceMcp(workspace, [
+      ["wave_open", { path: waveform }],
+      ["wave_design_attach", { waveform, path: design }],
+      ...["q", "p", "r"].map(signal => ["wave_execution_map", {
+        waveform, signal, instance, captureOperands: true, taggedNba: true,
+        ...(!vcs && { filelist: "../original/sources.f" }),
+      }]),
+      ["wave_trace_loads", { waveform, signal: `${instance}.d` }],
+      ...rows.map(([signal, tick, , , , changeOrder]) => ["wave_trace_signal", {
+        waveform, executionLog, signal: `${instance}.${signal}`, tick: String(tick),
+        historyStart: "0", detail: "full", changeOrder,
+      }]),
+    ], 60000);
+    assert.deepEqual([q, p, r].map(map => map.statements.length), [7, 4, 4]);
+    maps.push([q, p, r].map(map => map.statements));
+    assert.equal(loads.assignments.length, 12);
+    reports.forEach(({ timing: { summary } }, index) => {
+      const [signal, tick, value, callback, commits] = rows[index];
+      assert.equal(summary.sourceMatch, "matched");
+      assert.equal(summary.attribution, tick === 5 ? "recordedSameValueWrite" : "recordedCommit");
+      assert.equal(summary.callbackOrdinal, callback);
+      assert.equal(summary.change.tick, String(tick === 5 ? 4 : tick));
+      assert.equal(summary.change.value, value);
+      const active = summary.drivers.filter(driver => driver.commitOrdinals?.length);
+      assert.deepEqual(active.flatMap(driver => driver.commitOrdinals).sort(), commits);
+      assert.deepEqual(summary.writes.outcomes.filter(write => write.selected).map(write => write.ordinal), commits);
+      assert.ok(active.every(driver => driver.location.line === ({ 2: 15, 4: 18, 5: 20, 7: 23 })[tick]));
+      if (vcs && tick === 4 && signal === "q") {
+        assert.equal(summary.writes.comparisons[0].status, "packedChangesMatched");
+        assert.deepEqual(active.map(driver => driver.contributors.map(source => source.signal)),
+          [[`${instance}.d[4]`], [`${instance}.d[1]`]]);
+      }
+    });
+  }
+  assert.deepEqual(maps[0], maps[1]);
+});
+
+test("modport signal reports preserve a proven later bit after an ambiguous write in the same slot", {
+  skip: !process.env.WAVE_TEST_VCS_MODPORT_MIXED || !process.env.WAVE_WORKBENCH_VIDE_PATH,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_MODPORT_MIXED);
+  const signal = "nested_tb.overlap.data";
+  for (const format of ["vcd", "fsdb"]) {
+    const waveform = path.join(fixture, "nested." + format);
+    const options = {
+      waveform, signal, tick: "4", historyStart: "0", followContinuations: 0,
+      executionLog: path.join(fixture, `execution-${format}.jsonl`),
+    };
+    const [, , combined, first, second, bit2, bit3] = callTraceMcp(path.join(fixture, "workspace"), [
+      ["wave_open", { path: waveform, backend: "independent" }],
+      ["wave_design_attach", { waveform, path: path.join(fixture, "reference/simv.daidir") }],
+      ...[{}, { changeOrder: 1 }, { changeOrder: 2 }, { signal: signal + "[2]" }, { signal: signal + "[3]" }]
+        .map(selection => ["wave_trace_signal", { ...options, ...selection }]),
+    ]);
+    const overview = combined.timing.summary;
+    assert.equal(overview.attribution, "multipleChanges");
+    assert.equal(overview.changeCount, 2);
+    assert(!overview.writes.outcomes.some(item => item.selected));
+    const comparison = overview.writes.comparisons[0];
+    assert.deepEqual(comparison.callbackOrdinals, [35, 43]);
+    if (format === "fsdb") assert.equal(comparison.restoredFromCallbacks, true);
+    for (const report of [first, bit2]) {
+      const { summary } = report.timing;
+      assert.equal(summary.attribution, "incompleteExecution");
+      assert.equal(summary.callbackOrdinal, 35);
+      assert(summary.writes.unobserved >= 2);
+      assert(!summary.writes.outcomes.some(item => item.selected));
+      assert.equal(report.complete, false);
+    }
+    for (const report of [second, bit3]) {
+      const { summary } = report.timing;
+      assert.equal(summary.attribution, "recordedCommit");
+      assert.equal(summary.callbackOrdinal, 43);
+      assert.deepEqual(summary.writes.outcomes.filter(item => item.selected)
+        .map(item => [item.ordinal, item.evaluation.ordinal, item.valueChangeOrdinal, item.targetRange]),
+      [[44, 40, 43, [3, 1]]]);
+      assert(summary.drivers[0].contributors.some(input => input.signal === "nested_tb.writer2.d[6]"));
+    }
+  }
+});
+
+test("a projected signal report uses the last commit to the selected bit for the settled cursor", {
+  skip: !process.env.WAVE_TEST_VCS_OVERLAP_REPORT,
+}, () => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_OVERLAP_REPORT);
+  const waveform = path.join(fixture, "probe/reference.vcd");
+  const [, , first, second] = callTraceMcp(path.join(fixture, "workspace"), [
+    ["wave_open", { path: waveform }],
+    ["wave_design_attach", { waveform, path: path.join(fixture, "original/simv.daidir") }],
+    ...[1, 2].map(changeOrder => ["wave_trace_signal", {
+      waveform, signal: "overlap_write_tb.q[1]", tick: "2", historyStart: "0", changeOrder,
+      executionLog: path.join(fixture, "probe/covered.jsonl"),
+    }]),
+  ]);
+  for (const [response, committed, value] of [[first, 8, "1"], [second, 10, "0"]]) {
+    const { summary } = response.timing;
+    assert.equal(summary.attribution, "recordedCommit");
+    assert.equal(summary.change.value, value);
+    assert.equal(summary.cursorValue, "0");
+    assert.equal(summary.cursorExecution.value, "0");
+    assert.equal(summary.cursorExecution.ordinal, 10);
+    assert.deepEqual(summary.writes.outcomes.map(event => event.ordinal), [8, 10]);
+    assert.deepEqual(summary.writes.outcomes.filter(event => event.selected).map(event => event.ordinal), [committed]);
+  }
+});
+
 test("standalone MCP preserves simulator evidence for same-range NBA writes", {
   skip: !sameRangeFixture,
   timeout: 25000,
@@ -1291,11 +3041,12 @@ test("standalone MCP excludes a VCS input callback after a continuous output cha
   const waveform = path.join(fixture, "original/trace.vcd");
   const executionLog = path.join(fixture, "original/sealed.jsonl");
   const options = { waveform, signal: "late_continuous_callback_tb.q", tick: "5", historyStart: "0", detail: "full", format: "mermaid" };
-  const [, , waveformOnly, recorded] = callTraceMcp(fixture, [
+  const [, , waveformOnly, recorded, summary] = callTraceMcp(fixture, [
     ["wave_open", { path: waveform }],
     ["wave_design_attach", { waveform, path: path.join(fixture, "original/simv.daidir") }],
     ["wave_trace_context", options],
     ["wave_trace_context", { ...options, executionLog }],
+    ["wave_trace_signal", { ...options, executionLog }],
   ]);
   const sources = result => {
     const { nodes, edges } = result.context.temporalTrace;
@@ -1318,6 +3069,13 @@ test("standalone MCP excludes a VCS input callback after a continuous output cha
   assert.deepEqual(cause[0].continuousCause, { sourceOrdinal: 0, targetOrdinal: 1 });
   assert.match(recorded.temporalMermaid, /callback 0 changed RHS before output callback 1/);
   assert.match(recorded.report, /callback 0 changed RHS before output callback 1/);
+  assert.equal(summary.timing.summary.attribution, "orderedContinuousCause");
+  assert.equal(summary.timing.summary.callbackOrdinal, 1);
+  assert.match(summary.report, /input callback #0 changed the RHS before output callback #1/);
+  assert.match(summary.mermaid, /callback #35;0 #8594; #35;1/);
+  assert.match(summary.causalMermaid, /callback #35;0 #8594; #35;1/);
+  assert(summary.evidencePaths.some(path => path.steps.some(step =>
+    step.continuousCause?.sourceOrdinal === 0 && step.continuousCause.targetOrdinal === 1)));
 });
 
 for (const { fixture, captureWriter, stateOrdinal, commits, branchCommits } of [
@@ -1396,6 +3154,11 @@ for (const { fixture, captureWriter, stateOrdinal, commits, branchCommits } of [
         name(nodes[edge.source]) === "state_q"));
     }
     if (branchCommits) {
+      const data = edges.find(edge => edge.target === 0 && name(nodes[edge.source]) === "selected_hart");
+      const selected = nodes[data.source];
+      assert.equal(selected.tick, hart ? "370000" : "455000");
+      assert.equal(selected.recordedWriter.commitOrdinal, hart ? 189 : 268);
+      assert.equal(selected.value, String(hart));
       const branchEdge = edges.find(edge => edge.target === cause.source &&
         name(nodes[edge.source]) === "selected_valid");
       assert.ok(branchEdge);
@@ -1518,6 +3281,82 @@ function checkOrderedWait(directory, top, commits) {
     }));
     assert(result.report.includes("at tick 7 (recorded callback " + ordinal + ") and enabled the wait"));
   }
+}
+
+for (const format of ["vcd", "fst"]) {
+  test(`Verilator ${format} traces an HDL memory word through the image and a subsequent byte write`, {
+    skip: process.env.WAVE_TEST_VERILATOR_MEMORY_IMAGE !== "1",
+    timeout: 180000,
+  }, t => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "wave-memory-image-"));
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    const top = "x_memory_image_tb";
+    const source = `${top}.sv`;
+    const waveform = path.join(cwd, "trace." + format);
+    const tree = `V${top}.tree.json`;
+    const meta = `V${top}.tree.meta.json`;
+    const program = `obj_dir/V${top}`;
+    const image = path.join(cwd, "boot.hex");
+    const fixture = fs.readFileSync(path.join(__dirname, "fixtures/trace", source), "utf8");
+    fs.writeFileSync(path.join(cwd, source), fixture
+      .replace('$fsdbDumpfile("trace.fsdb")', `$dumpfile("trace.${format}")`)
+      .replace('$fsdbDumpvars(0, x_memory_image_tb, "+all")', "$dumpvars(0, x_memory_image_tb)"));
+    fs.writeFileSync(image, "00000013\n00000013\n00000013\n00000293\n00000124\n");
+    const verilator = process.env.WAVE_WORKBENCH_VERILATOR_PATH || "verilator";
+    const flags = ["--timing", "--top-module", top, "--trace-max-array", "256",
+      "--trace-structs", "--trace-" + format, source];
+    const options = { cwd, timeout: 90000, maxBuffer: 16 * 1024 * 1024 };
+    execFileSync(verilator, ["--json-only", "--json-only-output", tree,
+      "--json-only-meta-output", meta, ...flags], options);
+    execFileSync(verilator, ["--binary", "-j", "4", "-CFLAGS", "-std=c++20",
+      "-LDFLAGS", "-pthread", ...flags], options);
+    const hash = file => createHash("sha256").update(fs.readFileSync(path.join(cwd, file))).digest("hex");
+    fs.writeFileSync(path.join(cwd, "template.json"), JSON.stringify({
+      schemaVersion: 1, format: "wave-workbench-build", roots: [source],
+      top_modules: [top], include_dirs: [], defines: [], files_complete: true,
+      files: [{ path: source, sha256: hash(source) }], harnessSha256: hash(program),
+      verilatorArtifacts: { treeSha256: hash(tree), metadataSha256: hash(meta) },
+    }));
+    execFileSync(process.execPath, [path.resolve(__dirname, "../scripts/record-trace-run.mjs"),
+      "--manifest", "template.json", "--waveform", waveform, "--input", image,
+      "--", program, "+image=" + image], options);
+    const request = (name, tick) => ({
+      signal: top + "." + name, tick, waveform, historyStart: "0", maxDepth: 8, maxSignals: 96,
+    });
+    const bit = request("mem[35][9]", "0");
+    const auto = { ...bit, detail: "full", format: "mermaid" };
+    const [, , , view, shown, report, tcl, whole, read, written, reread] = callTraceMcp(cwd, [
+      ["wave_open", { path: waveform }],
+      ["wave_design_attach", { waveform, path: path.join(cwd, tree) }],
+      ["wave_view", { waveform, action: "add", signals: [bit.signal] }],
+      ["wave_view", { waveform, action: "snapshot" }],
+      ["wave_present_trace", { ...bit, apply: true }],
+      ["wave_trace_signal", auto],
+      ["wave_tcl", { waveform, script: `waveTool wave_trace_signal {${JSON.stringify(auto)}}` }],
+      ...[["mem[35]", "0"], ["idata[9]", "1"], ["mem[35][9]", "5"], ["idata[15]", "7"]]
+        .map(([name, tick]) => ["wave_trace_context", { ...request(name, tick), detail: "full" }]),
+    ]);
+    const scope = format === "fst" ? `${top}.mem` : top;
+    assert.equal(view.chosen[0].scope, scope);
+    assert.equal(view.chosen[0].bitOffset, 9);
+    const { graph, locations } = shown.schematic;
+    const root = graph.nodes.find(node => node.id === graph.root);
+    assert.deepEqual([root.instance, root.signal, root.waveformSignal],
+      [top, bit.signal, `${scope}.mem[35][9]`]);
+    const origin = graph.nodes.find(node => node.label === "boot.hex L4");
+    assert.equal(new Map(locations).get(origin.id).range.start.line, 3);
+    assert.match(report.causalMermaid, /boot.hex/);
+    assert.equal(JSON.parse(tcl.result).causalMermaid, report.causalMermaid);
+    const sources = reply => reply.context.temporalTrace.nodes.flatMap(node => node.memorySources ?? []);
+    for (const result of [whole, read]) {
+      assert.equal(result.context.sourceMatch, "matched");
+      assert.deepEqual(sources(result).map(({ word }) => [word.index, word.line, word.comparison]),
+        [[35, 4, "match"]]);
+    }
+    for (const result of [written, reread]) assert.deepEqual(sources(result), []);
+    assert.equal(written.context.temporalTrace.nodes[0].value, "0");
+    assert.equal(reread.context.temporalTrace.nodes[0].value, "1");
+  });
 }
 
 const anonymousLoop = process.env.WAVE_TEST_VCS_ANONYMOUS_LOOP;
@@ -6281,11 +8120,12 @@ test("VCS X cause paging includes an operand that entered X after its intermedia
   skip: !xCauseFixture,
 }, () => {
   const request = { signal: "x_cause_tb.q", tick: "5" };
-  const [, first, all, known] = callTraceMcp(path.resolve(xCauseFixture), [
+  const [, first, all, known, report] = callTraceMcp(path.resolve(xCauseFixture), [
     ["wave_open", { path: "run.waveproj" }],
     ["wave_trace_x_causes", { ...request, maxCauses: 1 }],
     ["wave_trace_x_causes", { ...request, maxCauses: 32 }],
     ["wave_trace_x_causes", { ...request, tick: "1" }],
+    ["wave_trace_signal", { ...request, detail: "full" }],
   ]);
   assert.deepEqual(all.causes.map(cause => [cause.signal, cause.tick]), [
     ["x_cause_tb.c", "4"], ["x_cause_tb.b", "3"], ["x_cause_tb.a", "2"],
@@ -6294,6 +8134,11 @@ test("VCS X cause paging includes an operand that entered X after its intermedia
   assert.ok(first.continuationCursor);
   assert.equal(all.continuationCursor, undefined);
   assert.deepEqual(known.causes, []);
+  assert.deepEqual(report.timing.summary.x.causes, all.causes);
+  assert.equal(report.timing.summary.attribution, "observedXSource");
+  assert.equal(report.timing.graphSnapshot.sections.xCauses, 3);
+  assert.match(report.report, /## X sources and contention/);
+  assert.match(report.xMermaid, /initial block/);
 });
 const xFaninFixture = process.env.WAVE_TEST_VCS_X_FANIN;
 const xVectorFixture = process.env.WAVE_TEST_VCS_X_VECTOR;
@@ -7341,6 +9186,14 @@ test("VCS contention range reports changed drivers during uninterrupted X", {
   const replaced = ["6", [[5, "z", 1], [6, "1", 64], [7, "0", 64]]];
   assert.deepEqual(whole.incidents.map(({ tick }) => tick), ["3"]);
   assert.deepEqual(changes(whole), [added, replaced]);
+  assert.deepEqual(whole.driverChanges.map(item => item.driverDelta), [
+    { fromTick: "3", fromCallbackOrdinal: whole.incidents[0].callbackOrdinal,
+      changes: [{ index: 1, before: { value: "z", strength: 1 } }] },
+    { fromTick: "5", fromCallbackOrdinal: whole.driverChanges[0].callbackOrdinal,
+      changes: [{ index: 0, before: { value: "1", strength: 64 } }] },
+  ]);
+  assert.deepEqual([...next.driverChanges, ...final.driverChanges], whole.driverChanges);
+  assert.deepEqual(clipped.driverChanges, final.driverChanges);
   assert.deepEqual(first.nextOnset, { tick: "5" });
   assert.deepEqual(changes(next), [added]);
   assert.deepEqual(next.nextOnset, { tick: "6" });
@@ -7632,13 +9485,15 @@ test("VCS Trace X reports vector contention bits at their own delayed onsets", {
   const prefix = "x_vector_contention_tb.q";
   const requests = [["[1:3]", "5"], ["[1:3]", "9"], ["[2]", "9"], ["[1]", "8", 1],
     ["[1:3]", "8", 1], ["[1:3]", "11"], ["[1:3]", "9", undefined, "bit"]];
-  const [, early, both, held, selectedBit, selectedVector, resolved, bitReport] = callTraceMcp(
+  const [, early, both, held, selectedBit, selectedVector, resolved, bitReport, joined, unaffected] = callTraceMcp(
     path.resolve(xVectorContentionFixture), [
       ["wave_open", { path: "run.waveproj" }],
       ...requests.map(([range, tick, changeOrder, presentation]) => ["wave_trace_x_causes", {
         signal: prefix + range, tick, changeOrder, executionLog: "sealed.jsonl",
         presentation: presentation ?? "declaration",
       }]),
+      ["wave_trace_signal", { signal: prefix + "[1:3]", tick: "9", executionLog: "sealed.jsonl" }],
+      ["wave_trace_signal", { signal: prefix + "[1]", tick: "7", executionLog: "sealed.jsonl" }],
     ]);
   for (const page of [early, both, held, selectedBit, selectedVector, bitReport]) {
     assert.deepEqual(page.gaps, []);
@@ -7659,6 +9514,11 @@ test("VCS Trace X reports vector contention bits at their own delayed onsets", {
   assert.deepEqual(selectedBit.causes.map(summarize), [second]);
   assert.deepEqual(bitReport.causes.map(summarize), [second, first]);
   assert.deepEqual(resolved.causes, []);
+  assert.deepEqual(joined.timing.summary.x.causes, bitReport.causes);
+  assert.equal(joined.timing.summary.x.gapCount, 0);
+  assert.equal(joined.timing.summary.attribution, "recordedContention");
+  assert.equal(unaffected.timing.summary.x, undefined);
+  assert.equal(unaffected.xMermaid, undefined);
 });
 test("VCS Trace X separates same-tick contention events and their override evidence", {
   skip: !xOrderedContentionFixture,
@@ -7682,6 +9542,45 @@ test("VCS Trace X separates same-tick contention events and their override evide
   assert.deepEqual(second.causes[0].sameValueForce,
     { tick: "3", ordinal: 9, file: "x_contention_order_tb.sv", line: 13 });
   for (const page of [cleared, resolved, settled]) assert.deepEqual(page.causes, []);
+});
+test("signal report preserves ordered X drivers, override sites and known changes after export", {
+  skip: !xOrderedContentionFixture,
+}, (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wave-x-report-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const request = {
+    signal: "x_contention_order_tb.q", tick: "3", executionLog: "sealed.jsonl", detail: "full",
+  };
+  const [, first, cleared, third, settled] = callTraceMcp(path.resolve(xOrderedContentionFixture), [
+    ["wave_open", { path: "run.waveproj" }],
+    ...[1, 2, 3, undefined].map(changeOrder => ["wave_trace_signal", {
+      ...request, changeOrder, reportDirectory: changeOrder === 3 ? directory : undefined,
+    }]),
+  ]);
+  for (const [result, order, values] of [[first, 1, ["1", "0"]], [third, 3, ["0", "1"]]]) {
+    const { summary, graphSnapshot } = result.timing;
+    assert.equal(summary.cursorValue, "1");
+    assert.equal(summary.change.value, "x");
+    assert.equal(summary.change.order, order);
+    assert.equal(summary.attribution, "recordedContention");
+    assert.deepEqual(summary.x.causes[0].continuousDrivers.map(site => site.value), values);
+    assert.equal(graphSnapshot.sections.xCauses, 1);
+    assert.equal(graphSnapshot.sections.xGaps, 0);
+    assert.match(result.xMermaid, /strong/);
+    assert.match(result.report, /X from bus contention/);
+  }
+  assert.doesNotMatch(first.report, /Same-value force/);
+  assert.match(third.report, /Same-value force #9 @3.*#L13/);
+  assert.match(third.report, /Recorded release #12 @3/);
+  for (const result of [cleared, settled]) {
+    assert.equal(result.timing.summary.x, undefined);
+    assert.equal(result.timing.graphSnapshot.sections.xCauses, undefined);
+    assert.equal(result.xMermaid, undefined);
+  }
+  const saved = JSON.parse(fs.readFileSync(third.reportFiles.summary, "utf8"));
+  const read = name => fs.readFileSync(path.join(third.reportFiles.directory, name), "utf8");
+  assert.deepEqual(JSON.parse(read(saved.timing.data)).sections.xCauses, third.timing.summary.x.causes);
+  assert.equal(read(saved.diagrams.x[0]).trim(), third.xMermaid.trim());
 });
 test("VCS Trace X uses effective delayed driver values at the X transition", {
   skip: !xDelayedContentionFixture,
@@ -7982,10 +9881,12 @@ test("VCS Trace X matches same-tick force callbacks to the selected FSDB changes
     [],
     [[q, 3, "forcedX", 5]],
     [],
-    [["x_ordered_force_tb.data", 1, undefined, undefined]],
+    [["x_ordered_force_tb.data", 1, "initialBlock", undefined]],
     [],
     [[q, 7, "forcedX", 13]],
   ]);
+  assert.equal(pages[5].causes[0].possibleAssignment.line, 13);
+  assert.match(pages[5].causes[0].possibleAssignment.uri, /x_ordered_force_tb\.sv$/);
   for (const index of [0, 1, 3, 5, 7]) assert.deepEqual(pages[index].gaps, []);
 });
 test("VCS Trace X shows the recorded same-value assignment after release", {
@@ -8149,11 +10050,18 @@ test("VCS ordered X causes reconstruct the index value at each selected same-tic
     ...[1, 3, 5, 6].map(changeOrder => ["wave_trace_x_causes", {
       signal: "x_order_tb.q", tick: "5000", changeOrder,
     }]),
+    ["wave_trace_context", { signal: "x_order_tb.idx", tick: "5000", changeOrder: 5, output: "trace" }],
+    ["wave_trace_context", { signal: "x_order_tb.idx[1]", tick: "5000", changeOrder: 3, output: "trace" }],
   ]);
+  // The first two bus events toggle only bit 0. A cause must be selectable
+  // with the ordinal of its own waveform selection.
+  const bit = pages.pop().context.selectedTransition;
+  const bus = pages.pop().context.selectedTransition;
+  assert.deepEqual([bit.value, bit.orderAtTick, bus.value, bus.orderAtTick], ["x", 3, "x0", 5]);
   assert.deepEqual(pages.map(page => page.causes.map(({ signal, tick, changeOrder }) => [signal, tick, changeOrder])), [
     [["x_order_tb.data_i[1]", "1000", 1]],
     [["x_order_tb.data_i[2]", "2000", 1]],
-    [["x_order_tb.idx[1]", "5000", 5]],
+    [["x_order_tb.idx[1]", "5000", 3]],
     [],
   ]);
   assert.deepEqual(pages.slice(0, 3).map(page => page.gaps), [[], [], []]);
@@ -8558,9 +10466,20 @@ test("Trace X distinguishes a sampled packed source bit from an omitted source b
     ["run.waveproj", "verdi"], ["run.waveproj", "independent"], ["exported.waveproj", undefined],
   ]) {
     for (const variant of ["recorded", "missing"]) {
-      const [, selected, held, endOfTick] = callTraceMcp(path.join(directory, variant), [
+      const [, selected, held, endOfTick, continued] = callTraceMcp(path.join(directory, variant), [
         ["wave_open", { path: pathName, backend }], ...requests,
+        ["wave_trace_context", {
+          signal, tick: "4", historyStart: "0", maxDepth: 1, followAllContinuations: true,
+        }],
       ]);
+      const summary = continued.graphSnapshot.metadata.gapSummary;
+      if (variant === "missing") {
+        assert.equal(summary.byReason.waveformBitsUnavailable.unresolved, 1);
+        assert.equal(summary.joined, 0);
+      } else {
+        assert.equal(summary.byReason.staticBudget.joined, 2);
+        assert.equal(summary.unmatched + summary.pending + summary.unresolved, 0);
+      }
       assert.equal(endOfTick.sampling, "endOfTick");
       if (!backend) {
         assert.deepEqual(selected.gaps, ["The selected X requires transition-level evidence."]);
@@ -13340,6 +15259,135 @@ test("OpenTitan regression correlates a waveform difference with the changed uns
   });
   assert.ok(change.evidence.some(row => row.side === "candidate" &&
     row.source === "idx" && row.tick === "370000" && row.support === "unobservedOperand"));
+});
+
+test("foreground, headless and Tcl share digital analysis and multi-run results", async (t) => {
+  const { Backend } = require("../dist/backend");
+  const { registerWaveForegroundTools } = require("../dist/wave-foreground-tools");
+  const { tclWaveTool } = require("../dist/wave-tools");
+  const root = path.resolve(__dirname, "..");
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "wave-analysis-mcp-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const file = path.join(root, "examples/demo.vcd");
+  const alternate = path.join(workspace, "alternate.vcd");
+  fs.writeFileSync(alternate, fs.readFileSync(file, "utf8").replace("b00101010", "b00101011"));
+  const paths = [file, alternate];
+  const backend = new Backend(path.join(root, "bin/wave-backend"));
+  t.after(() => backend.dispose());
+  const viewer = { uri: { fsPath: file }, backend, meta: await backend.request("open", { path: file }) };
+  const subscriptions = [];
+  t.after(async () => {
+    for (const handle of subscriptions) await handle.dispose();
+  });
+  const foreground = registerWaveForegroundTools({
+    Uri: { file: fsPath => ({ fsPath }) },
+    workspace: { getConfiguration: () => ({ get: () => undefined }) },
+  }, {
+    context: { subscriptions, asAbsolutePath: relative => path.resolve(root, relative) },
+    workspace, getCurrent: () => viewer, viewers: new Set([viewer]),
+    trackTask: (_label, _file, run) => run(),
+    output: { append() {}, appendLine(message) { assert.fail(message); } },
+    createAnalysisTools: () => () => assert.fail("unexpected RTL query"),
+  });
+  const valid = { signal: "tb.dut.valid", value: "1" };
+  const data = "tb.dut.data";
+  const calls = [
+    ["wave_sample_at_clock", { clock: "tb.dut.clk", signals: [data + "[3:0]"], start: "25", end: "35" }],
+    ["wave_activity", { signals: [data] }],
+    ["wave_find_windows", { conditions: [valid, { signal: data, operator: "greater", value: "101010" }] }],
+    ["wave_fold_transactions", { begin: [valid], finish: [{ ...valid, value: "0" }], fields: [data] }],
+    ["wave_diff", { paths }],
+    ["wave_diff_clusters", { paths, clock: "tb.dut.clk" }],
+    ["wave_signal_values", { signals: [data, data + "[3:0]"], time: "25ns" }],
+    ["wave_find_windows", { predicate: { k: "bin", op: "LogicalAnd", l: { k: "sig", name: valid.signal },
+      r: { k: "sig", name: "tb.dut.clk" } } }],
+  ];
+  const tclCalls = calls.map(([name, args]) =>
+    ["wave_tcl", { script: `waveTool ${name} {${JSON.stringify(args)}}` }]);
+  const [, ...results] = callTraceMcp(workspace, [["wave_open", { path: file }], ...calls, ...tclCalls]);
+  for (const [index, [name, args]] of calls.entries()) {
+    const expected = results[index];
+    assert.equal(expected.complete, true, name);
+    assert.deepEqual(JSON.parse(results[index + calls.length].result), expected, name);
+    const direct = await foreground(name, args, new AbortController().signal);
+    assert.deepEqual(JSON.parse(JSON.stringify(direct)), expected, name);
+    const nodes = [{ value: name }, { value: JSON.stringify(args) }];
+    assert.deepEqual(JSON.parse(await tclWaveTool(foreground, nodes, undefined, file)), expected, name);
+  }
+  assert.deepEqual(results[0].cycles.map(row => row.values[data + "[3:0]"]), ["1010", "0000"]);
+  assert.equal(results[1].signals[0].xTicks, "10");
+  assert.equal(results[1].signals[0].zTicks, "10");
+  assert.deepEqual(results[2].windows, [{ start: "30", end: "40", duration: "10", openEnded: false }]);
+  assert.equal(results[3].transactions[0].durationTicks, "20");
+  assert.equal(results[4].firstDifference.timeFs, "20000000");
+  assert.equal(results[5].firstDifference.timeFs, "25000000");
+  assert.deepEqual(results[6].signals.map(row => row.value), ["00101010", "1010"]);
+  assert.deepEqual(results[7].windows.map(row => [row.start, row.end]), [["25", "30"], ["35", "40"]]);
+
+  const saved = { signals: [data], start: "20ns", end: "40ns", defaultsRevision: 0 };
+  const invoke = (name, args) => foreground(name, args, new AbortController().signal);
+  const settings = await invoke("wave_query_defaults_set", saved);
+  await assert.rejects(invoke("wave_query_defaults_clear", { defaultsRevision: 0 }), /revision conflict/);
+  await assert.rejects(invoke("wave_query_defaults_set", { start: "45" }), /ordered tick range/);
+  assert.deepEqual(await invoke("wave_query_defaults_get", {}), settings);
+  const values = await invoke("wave_signal_values", { defaultsRevision: 1 });
+  assert.deepEqual(values.defaultsUsed, ["signals", "start", "end"]);
+  assert.deepEqual(values.signals[0].values.map(row => row.tick), ["20", "30", "40"]);
+  const [, , second, , isolated, tcl] = callTraceMcp(workspace, [
+    ["wave_open", { path: file }],
+    ["wave_query_defaults_set", saved],
+    ["wave_open", { path: alternate }],
+    ["wave_query_defaults_get", { waveform: file }],
+    ["wave_query_defaults_get", {}],
+    ["wave_tcl", { waveform: file, script: "waveTool wave_signal_values" }],
+  ]);
+  assert.equal(second.waveform, alternate);
+  assert.deepEqual(isolated.defaults, { revision: 0, signals: [] });
+  assert.deepEqual(JSON.parse(tcl.result), values);
+});
+
+test("VCS-MX exposes Verdi groups in a saved signal report and both sides of the first divergence", {
+  skip: !process.env.WAVE_TEST_VCS_MX_TRACE,
+}, t => {
+  const workspace = path.resolve(process.env.WAVE_TEST_VCS_MX_TRACE);
+  const runs = ["ref", "alt"].map(name => path.join(workspace, name));
+  const paths = runs.map(dir => path.join(dir, "trace.fsdb"));
+  const projects = runs.map(dir => ({ design: path.join(dir, "simv.daidir") }));
+  const signal = "mix_tb.u_leaf.Q";
+  const reportDirectory = fs.mkdtempSync(path.join(workspace, "reports-"));
+  t.after(() => fs.rmSync(reportDirectory, { recursive: true, force: true }));
+  const diff = { paths, projects, signals: [signal], apply: true };
+  const [,, report, comparison, repeated] = callTraceMcp(workspace, [
+    ["wave_open", { path: paths[0], backend: "verdi" }],
+    ["wave_design_attach", { waveform: paths[0], path: projects[0].design }],
+    ["wave_trace_signal", { waveform: paths[0], signal, tick: "3500", reportDirectory }],
+    ["wave_diff_trace", diff],
+    ["wave_tcl", { waveform: paths[0], script: `waveTool wave_diff_trace {${JSON.stringify(diff)}}` }],
+  ], 300000);
+  assert.equal(report.complete, false);
+  const active = report.timing.activeTrace;
+  assert.deepEqual([active.cursorTick, active.waveformTick, active.value], ["3500", "3000", "1"]);
+  assert.equal(active.source.line, 17);
+  assert.match(report.mermaid, /active source/);
+  assert.match(report.mermaid, /SELECTED/);
+  const markdown = fs.readFileSync(report.reportFiles.index, "utf8");
+  assert.match(markdown, /mix_leaf\.vhd#L17/);
+  assert.match(markdown, /mix_leaf\.vhd#L21/);
+  assert.match(markdown, /marker 2000 verified `1`/);
+  const saved = JSON.parse(fs.readFileSync(report.reportFiles.summary));
+  assert.deepEqual(saved.timing.activeTrace, active);
+  assert.equal(comparison.comparison.firstDifference.timeFs, "3000000");
+  assert.deepEqual(comparison.traces.map(row => row.value), ["1", "0"]);
+  const fromTcl = JSON.parse(repeated.result);
+  for (const [index, { view }] of comparison.traces.entries()) {
+    assert.deepEqual(fromTcl.traces[index].view.schematic, view.schematic);
+    assert.equal(view.vhdl.activeTrace.source.file, path.join(runs[index], "mix_leaf.vhd"));
+    assert.equal(view.vhdl.activeTrace.waveformTick, index ? "0" : "3000");
+    assert.equal(view.schematic.graph.partial, true);
+    assert.equal(view.cursor.applied, true);
+    assert.equal(view.marker.applied, true);
+    assert.ok(view.signals.added.includes(index ? "mix_tb.b" : "mix_tb.a"));
+  }
 });
 
 function callTraceMcp(workspace, calls, timeout = 20000, env = process.env) {

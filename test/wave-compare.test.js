@@ -1187,7 +1187,9 @@ test("packed trace keeps each FSDB fragment's order during coincident changes", 
     }]]),
   );
   assert.deepEqual(evidence.observations[0].history.filter(event => event.tick === "1"),
-    [{ tick: "1", value: undefined }, { tick: "1", value: "1000" }]);
+    [{ tick: "1", value: undefined }, { tick: "1", value: "1000", unorderedMembers: true }]);
+  for (const fragment of evidence.packedFragments.get(0))
+    assert.ok(fragment.history.every(event => !event.unorderedMembers));
   assert.deepEqual(evidence.packedFragments.get(0).map(({ range, history }) => [
     range, history.filter(event => event.tick === "1").map(event => event.value),
   ]), [[[1, 0], ["01", "00"]], [[3, 2], ["10"]]]);

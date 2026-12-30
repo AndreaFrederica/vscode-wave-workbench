@@ -40,7 +40,7 @@ import type {
   SelectTraceProject,
   TraceHost,
 } from "./wave-analysis-types";
-import type { AnalysisProjects } from "./wave-analysis-projects";
+import { type AnalysisProjects, traceProjectOverride } from "./wave-analysis-projects";
 import type { AnalysisBindings } from "./wave-analysis-bindings";
 
 export function createAnalysisDesign<V extends AnalysisView>(
@@ -692,22 +692,30 @@ export function createAnalysisDesign<V extends AnalysisView>(
       const captureGuards = args.captureGuards === true;
       const captureGuardEntry = args.captureGuardEntry === true;
       const captureProcessEntries = args.captureProcessEntries === true;
+      const captureNbaSchedule = args.captureNbaSchedule === true;
       const captureCalls = args.captureCalls === true;
       const captureLocals = args.captureLocals === true;
+      const project = traceProjectOverride(workspace, args);
+      if (args.filelist !== undefined && args.videManifest !== undefined)
+        throw Error("Choose one simulation filelist or VIDE manifest for the probe map.");
+      if (args.simulationDirectory !== undefined && !args.filelist)
+        throw Error("simulationDirectory applies to filelist projects.");
       let callSites;
       let statements;
-      if (design instanceof VerilatorDesign) {
+      if (design instanceof VerilatorDesign && !args.taggedNba && !captureNbaSchedule) {
+        if (project)
+          throw Error("Set taggedNba for a VIDE probe map from this simulation project.");
         if (captureProcessEntries)
           throw Error("Verilator execution maps already include eligible process entries.");
         if (captureOperands || captureGuards || captureGuardEntry)
           throw Error(
-            "Automatic operand and guard capture in execution maps requires a VCS KDB.",
+            "For operand and guard capture, set taggedNba for Xcelium or attach a VCS KDB.",
           );
         statements = await design.executionStatements(instance, signal, instance, captureLocals);
         if (captureCalls) callSites = await design.executionCallSites(instance, statements);
-      } else if (design instanceof KdbSession) {
-        if (captureCalls) throw Error("Automatic synchronous call probes require a Verilator elaboration tree.");
-        if (captureLocals) throw Error("Automatic local variable probes require a Verilator elaboration tree.");
+      } else if (design instanceof KdbSession || design instanceof VerilatorDesign) {
+        if (captureCalls || captureLocals)
+          throw Error("Call and local variable probes require a Verilator execution map.");
         const cancellation = host.cancellation();
         const cancel = () => cancellation.cancel();
         operation.throwIfAborted();
@@ -719,6 +727,7 @@ export function createAnalysisDesign<V extends AnalysisView>(
             instance + "." + signal,
             { maxDepth: 1 },
             cancellation.token,
+            project,
           );
           statements = await vcsExecutionStatements(
             result.trace,
@@ -750,6 +759,7 @@ export function createAnalysisDesign<V extends AnalysisView>(
         instance,
         signal,
         statements,
+        ...(captureNbaSchedule && { captureNbaSchedule }),
         ...(callSites ? { callSites } : {}),
       };
     }

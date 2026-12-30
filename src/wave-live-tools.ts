@@ -11,6 +11,14 @@ export function simulationIsActive(session: LiveTraceSession | undefined) {
   return session && !["exited", "error"].includes(session.status().state);
 }
 
+// Statement and value-change breakpoints can expose a newer, unfinished slot.
+// Only the retained end-of-slot sample has a complete history for its tick.
+export function traceableLiveSnapshot(session: LiveTraceSession) {
+  const { state, snapshot } = session.status();
+  if ((state === "paused" || state === "exited") && snapshot === session.committedSnapshot())
+    return snapshot;
+}
+
 export async function launchSimulation(
   root: string,
   args: Record<string, unknown>,

@@ -1,5 +1,13 @@
 # 本机验证记录
 
+当前 RTL 追踪、原理图和修改版 VIDE 组合的实测范围及复现命令见 [Trace 验收记录](RTL_TRACE_AUDIT.md) 和 [检查清单](CHECK_TODO.md)。
+
+## 2026-12-27 单信号追踪与执行证据
+
+Linux x64 的 CV32 APU 样本覆盖静态驱动与负载、VCD 与 FSDB 变化、VCS 执行记录及在线暂停点。`wave_trace_signal` 和 `wave_trace_job` 可导出三份图、端点和分项报告。复测时分别检查回调先后、源码写入、尚待续查的入口和缺少波形证据的关系。[步骤与测量](RTL_TRACE_AUDIT.md#2026-12-27-从波形变化定位到执行写入) · [仿真样本构建方法](test/fixtures/trace/README.md)
+
+## 初版波形与设计关联基线
+
 环境：Linux x86_64，Verdi T-2022.06-SP2，已安装 Vide 1.2.5。测试不修改原有 RTL、vide.toml 或仿真产物。
 
 - Rust：VCD 指令/总线/别名/同 tick 更新、窗口初值、截断、非法时间等 3 项单元测试。

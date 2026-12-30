@@ -120,8 +120,9 @@ export function createWaveTaskStatus(
     label: string,
     filename: string | undefined,
     work: () => Promise<T>,
+    detached = false,
   ): Promise<T> {
-    if (!status || local.getStore()) return work();
+    if (!status || (!detached && local.getStore())) return work();
     const task = {
       label,
       filename: filename ? path.normalize(filename) : undefined,

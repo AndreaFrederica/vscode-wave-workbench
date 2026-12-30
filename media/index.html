@@ -75,6 +75,15 @@
 <details class="toolMenu" id="traceMenu">
   <summary>追踪</summary>
   <div class="menuPanel">
+    <button data-action="traceSignalReport">分析 A 游标的变化原因与上下游</button>
+    <button data-action="traceRecordedReport">用执行记录生成 A 游标追踪报告…</button>
+    <button data-action="traceLiveReport">生成在线仿真信号追踪报告…</button>
+    <button data-action="traceXCauses">追踪 A 游标的 X 来源与驱动变化…</button>
+    <button data-action="traceLiveXCauses">追踪在线仿真的 X 来源与驱动变化…</button>
+    <button data-action="traceContentionByTimeRange">按时间范围查找总线争用…</button>
+    <button data-action="exportSignalReport">导出 A 游标追踪报告…</button>
+    <button data-action="exportReachableTrace">追踪全部可达分支并导出…</button>
+    <button data-action="exportVcsWatches">从上游生成 VCS 采样清单…</button>
     <button data-action="traceDrivers">追踪驱动</button>
     <button data-action="traceLoads">追踪负载</button>
     <button data-action="traceContext">查看 A 游标追踪证据</button>
@@ -106,6 +115,7 @@
 <button id="toggleToolbarRows" type="button" aria-pressed="false" aria-label="双行工具栏" title="切换单行或双行工具栏"><span>双行</span></button>
 </nav>
 <main>
+<button id="managedCatalog" type="button" aria-controls="catalogPanel" aria-expanded="false" title="波形目录">波形目录</button>
 <nav id="protocolExplorer" aria-label="协议浏览器" hidden>
 <header><button class="protocolDisclosure" id="foldProtocolExplorer" type="button" aria-expanded="true" aria-controls="protocolInterfaces"><span aria-hidden="true">▾</span><strong>协议浏览器</strong></button><button id="protocolCatalog" type="button" aria-pressed="false">波形目录</button><button id="closeProtocolExplorer" aria-label="隐藏协议浏览器" title="隐藏协议浏览器">×</button></header>
 <div id="protocolInterfaces"></div>

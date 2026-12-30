@@ -52,7 +52,9 @@ import { createComparisonTracer } from "./wave-divergence";
 import { scanDutPorts } from "./wave-dut-boundary";
 import { firstUnknown } from "./wave-trace-unknown";
 import { appendUnknownTraceSummary, type UnknownContinuation, type UnknownFanin, type UnknownTraceSummary } from "./wave-analysis-tools";
-import { xCauseReasonLabel, type contentionByTimeRange, type XCausePage } from "./wave-x-causes";
+import type { contentionByTimeRange, XCausePage } from "./wave-x-causes";
+import { createXTraceCommands, pickTraceResult, traceFaninButton } from "./wave-x-picker";
+import type { GetLiveTrace } from "./wave-analysis-types";
 import type { applyClockSdc } from "./wave-clock-sdc";
 import { clockObservationSignal, destinationClockEdges, observeClockCrossings, type ClockTrace } from "./wave-clock-observation";
 import { findSignal, readSignalAt } from "./signal-lookup";
@@ -92,7 +94,7 @@ import {
 import { uvmSequenceTrackKey, type UvmSequenceTrack } from "./shared/uvm-sequence-track";
 import { validDecoderInstances, type DecoderInstance } from "./decoder-runtime/types";
 import type { WaveState } from "./shared/protocol";
-import { cursorRange, parseWaveTick, type WaveTick } from "./shared/wave-tick";
+import { parseWaveTick, type WaveTick } from "./shared/wave-tick";
 import type { createWaveDecoders } from "./wave-decoders";
 import { basename, dirname, resolve } from "node:path";
 import { resolveBoundSource } from "./rtl-project-binding";
@@ -139,6 +141,7 @@ export function registerWaveCommands(
   {
     context,
     getCurrent,
+    getLive,
     getRecordingViewer,
     report,
     projectChanges,
@@ -167,6 +170,7 @@ export function registerWaveCommands(
   }: {
     context: vscode.ExtensionContext;
     getCurrent: GetViewer;
+    getLive: GetLiveTrace;
     getRecordingViewer: (filename: string) => Viewer | undefined;
     report: ReportError;
     projectChanges: vscode.EventEmitter<vscode.CustomDocumentContentChangeEvent<Viewer["document"]>>;
@@ -192,7 +196,7 @@ export function registerWaveCommands(
     traceUnknownFanin: (
       viewer: Viewer,
       args: { signal: string; tick: string; changeOrder?: number; mode: "active" | "all";
-        faninDepth?: "direct" | "transitive"; executionLog?: string },
+        faninDepth?: "direct" | "transitive"; executionLog?: string; liveSessionId?: string },
       operation: AbortSignal,
     ) => Promise<UnknownFanin>;
     traceXCauses: (viewer: Viewer, args: Record<string, unknown>, operation: AbortSignal) => Promise<XCausePage>;
@@ -2239,41 +2243,11 @@ export function registerWaveCommands(
     for (const tab of [...(transactionTabs.get(viewer) ?? [])]) if (tab.virtual) tab.dispose();
   }
 
-  function traceFaninButton() {
-    return { iconPath: new vscode.ThemeIcon("list-tree"), tooltip: "Add fan-in signals to waveform" };
-  }
-
-  function pickTraceResult<Item extends vscode.QuickPickItem>(
-    items: Item[], title: string, placeholder?: string,
-  ) {
-    return new Promise<{ item: Item; addFanin?: true } | undefined>(resolve => {
-      const menu = vscode.window.createQuickPick<Item>();
-      menu.title = title;
-      menu.placeholder = placeholder;
-      menu.matchOnDescription = true;
-      menu.matchOnDetail = true;
-      menu.items = items;
-      menu.onDidAccept(() => {
-        const item = menu.selectedItems[0];
-        if (item) resolve({ item });
-        menu.hide();
-      });
-      menu.onDidTriggerItemButton(({ item }) => {
-        resolve({ item, addFanin: true });
-        menu.hide();
-      });
-      menu.onDidHide(() => {
-        resolve(undefined);
-        menu.dispose();
-      });
-      menu.show();
-    });
-  }
-
   async function addTraceResultFanin(
     viewer: Viewer, title: string, signal: string,
     { tick, changeOrder }: { tick: string; changeOrder?: number },
     executionLog?: string,
+    liveSessionId?: string,
   ) {
     const action = await vscode.window.showQuickPick([
       { label: "Add direct active fan-in", mode: "active", faninDepth: "direct" },
@@ -2284,9 +2258,9 @@ export function registerWaveCommands(
     if (!action || viewer.disposed) return;
     const operation = AbortSignal.timeout(30000);
     const fanin = await traceUnknownFanin(viewer, {
-      signal, tick, changeOrder, mode: action.mode, faninDepth: action.faninDepth, executionLog,
+      signal, tick, changeOrder, mode: action.mode, faninDepth: action.faninDepth, executionLog, liveSessionId,
     }, operation);
-    if (viewer.disposed) return;
+    if (viewer.disposed || (liveSessionId && getLive()?.id !== liveSessionId)) return;
     if (fanin.signals.length) {
       if (action.faninDepth === "direct" && fanin.marks?.length) {
         const occurrence = changeOrder && changeOrder > 1 ? " #" + changeOrder : "";
@@ -2295,7 +2269,9 @@ export function registerWaveCommands(
       } else {
         await editWaveView(viewer, { action: "add", signals: fanin.signals }, operation);
       }
-      await editWaveView(viewer, { action: "cursor", tick, reveal: true }, operation);
+      if (!liveSessionId || (getLive()?.committedSnapshot()?.scale === viewer.meta.scale &&
+          BigInt(tick) >= BigInt(viewer.meta.start) && BigInt(tick) <= BigInt(viewer.meta.end)))
+        await editWaveView(viewer, { action: "cursor", tick, reveal: true }, operation);
       viewer.panel.reveal(viewer.panel.viewColumn, true);
     }
     if (!fanin.signals.length || !fanin.complete)
@@ -2350,10 +2326,7 @@ export function registerWaveCommands(
   for (const [id, handler] of Object.entries({
     debugLayout: () => applyDebugLayout(getCurrent(), true),
     configureLayout: async () => {
-      const config = vscode.workspace.getConfiguration(
-        "waveWorkbench",
-        getCurrent()?.uri,
-      );
+      const config = vscode.workspace.getConfiguration("waveWorkbench");
       const autoSplit = config.get<boolean>("autoSplit") === true;
       const choice = await vscode.window.showQuickPick(
         [
@@ -2494,265 +2467,9 @@ export function registerWaveCommands(
           event.changeOrder,
         );
     },
-    traceXCausesByDeclarationAtCursor: () =>
-      vscode.commands.executeCommand("waveWorkbench.traceXCausesAtCursor", "declaration"),
-    traceEndOfTickXCausesAtCursor: () =>
-      vscode.commands.executeCommand("waveWorkbench.traceXCausesAtCursor", "declaration", undefined, "endOfTick"),
-    traceContentionByTimeRange: async (options?: { from: string; to: string; executionLog?: string }) => {
-      const viewer = getCurrent();
-      if (!viewer) throw Error("Open a waveform first.");
-      const { cursorA, cursorB, start, end, selected } = (await viewer.ui("clipContext")) as {
-        cursorA: WaveTick; cursorB: WaveTick | null; start: WaveTick; end: WaveTick; selected: Signal[];
-      };
-      const signals = selected.filter(signal => signal.supported && !signal.real)
-        .map(signal => [signal.scope, label({ ...signal, displayName: undefined })].filter(Boolean).join("."));
-      if (!signals.length) throw Error("Select a dumped digital signal.");
-      const signal = signals.length === 1 ? signals[0] : await vscode.window.showQuickPick(signals, {
-        title: "Select a net for contention analysis",
-      });
-      if (!signal || viewer.disposed) return;
-
-      if (!options) {
-        const bounds = cursorB === null ? [start, end] : cursorRange(cursorA, cursorB);
-        const from = await vscode.window.showInputBox({
-          title: "Contention by time range", prompt: "First tick", value: String(bounds[0]),
-          validateInput: value => validateTick(value, BigInt(viewer.meta.start), BigInt(viewer.meta.end)),
-        });
-        if (from === undefined) return;
-        const to = await vscode.window.showInputBox({
-          title: "Contention by time range", prompt: "Last tick", value: String(bounds[1]),
-          validateInput: value => validateTick(value, BigInt(from), BigInt(viewer.meta.end)),
-        });
-        if (to === undefined) return;
-        const evidence = await vscode.window.showQuickPick([
-          { label: "Use execution recording…", recorded: true },
-          { label: "Use waveform and RTL", recorded: false },
-        ], { title: "Contention evidence" });
-        if (!evidence) return;
-        const executionLog = evidence.recorded ? (await vscode.window.showOpenDialog({
-          openLabel: "Use Execution Recording", filters: { "Execution recordings": ["jsonl"] },
-          canSelectMany: false,
-        }))?.[0]?.fsPath : undefined;
-        if (evidence.recorded && !executionLog) return;
-        options = { from, to, executionLog };
-      }
-      if (viewer.disposed) return;
-      const query = { signal, ...options };
-      const scan = (resumeFrom?: { tick: string; changeOrder?: number; driverSample?: true }) => vscode.window.withProgress({
-        location: vscode.ProgressLocation.Notification, title: "Scanning contention", cancellable: true,
-      }, async (_progress, token) => {
-        const controller = new AbortController();
-        const subscription = token.onCancellationRequested(() => controller.abort());
-        try {
-          return await traceContentionRange(viewer, { ...query, resumeFrom },
-            AbortSignal.any([controller.signal, AbortSignal.timeout(60000)]));
-        } catch (error) {
-          if (!controller.signal.aborted) throw error;
-        } finally {
-          subscription.dispose();
-        }
-      });
-      type Report = NonNullable<Awaited<ReturnType<typeof scan>>>;
-      type Item = vscode.QuickPickItem & { cause?: Report["incidents"][number]; more?: true };
-      const schematicButton = { iconPath: new vscode.ThemeIcon("type-hierarchy"), tooltip: "Open contention schematic" };
-      let page = await scan();
-      const items: Item[] = [];
-      while (page && !viewer.disposed) {
-        const confirmed = [...page.incidents, ...(page.driverChanges ?? []), ...(page.indeterminateSwitches ?? [])];
-        items.push(...confirmed.map(cause => ({
-          label: cause.signal,
-          description: [
-            `tick ${cause.tick}`, cause.changeOrder && `change ${cause.changeOrder}`,
-            cause.driverSampleOrder && `driver observation ${cause.driverSampleOrder}`,
-            cause.afterChangeOrder === 0 && "Before the first value change",
-            ("carriedIntoRangeAt" in cause && cause.carriedIntoRangeAt) &&
-              `X still present at range start ${cause.carriedIntoRangeAt}`,
-            page?.driverChanges?.includes(cause) && "Drivers changed while X",
-            (cause.reason === "indeterminateSwitch" || cause.reason === "mixedContention") &&
-              xCauseReasonLabel(cause.reason),
-            cause.binaryBlockedDrivers?.length && "Conflicting binary switch controls",
-            cause.binaryBlockedDriverPairs?.length && "Opposite drivers cannot conduct together",
-          ].filter(Boolean).join(" · "),
-          detail: cause.continuousDrivers?.map(driver =>
-            [driver.port ?? driver.primitive ?? driver.net, `${basename(driver.file)}:${driver.line} = ${driver.value}`].filter(Boolean).join(" · ")).join(" · "),
-          buttons: cause.continuousDrivers?.length ? [schematicButton] : undefined,
-          cause,
-        })), ...page.unresolved.map(({ tick, changeOrder, signals, gaps }) => ({
-          label: `Unresolved X at tick ${tick}${changeOrder ? ` · change ${changeOrder}` : ""}`,
-          detail: [...signals, ...gaps].join(" · "),
-        })));
-        if (page.driverHistoryGap) items.push({ label: "Driver evidence gap", detail: page.driverHistoryGap });
-        items.sort(({ cause: left }, { cause: right }) => {
-          if (!left || !right) return Number(!left) - Number(!right);
-          return BigInt(left.tick) < BigInt(right.tick) ? -1 : BigInt(left.tick) > BigInt(right.tick) ? 1 :
-            (left.changeOrder ?? left.afterChangeOrder ?? Number.MAX_SAFE_INTEGER) -
-              (right.changeOrder ?? right.afterChangeOrder ?? Number.MAX_SAFE_INTEGER) ||
-            Number(left.changeOrder === undefined) - Number(right.changeOrder === undefined);
-        });
-        const { choice, schematic } = await pick([
-          ...items,
-          ...(page.nextOnset ? [{ label: "$(arrow-down) Load more occurrences", more: true } as const] : []),
-          ...(!items.length && !page.nextOnset ? [{ label: "No contention found in the time range" }] : []),
-        ], `${signal} · Contention from ${options.from} to ${options.to}`);
-        if (!choice || viewer.disposed) return;
-        if (choice.cause) {
-          const { signal, tick, changeOrder } = choice.cause;
-          await editWaveView(viewer, { action: "cursor", tick, reveal: true }, AbortSignal.timeout(10000));
-          if ((schematic || choice.cause.driverSampleOrder) && choice.cause.continuousDrivers)
-            showContentionSchematic(viewer, { ...choice.cause, continuousDrivers: choice.cause.continuousDrivers });
-          else if (!viewer.disposed && (viewer.kdb || (await viewer.attachKdb())))
-            await showSignalTrace(viewer, signal, "context", tick, undefined, changeOrder);
-          return;
-        }
-        if (!choice.more || !page.nextOnset) return;
-        page = await scan(page.nextOnset);
-      }
-
-      function pick(entries: Item[], title: string) {
-        return new Promise<{ choice?: Item; schematic?: true }>(resolve => {
-          const menu = vscode.window.createQuickPick<Item>();
-          menu.title = title;
-          menu.matchOnDetail = true;
-          menu.items = entries;
-          menu.onDidAccept(() => {
-            resolve({ choice: menu.selectedItems[0] });
-            menu.hide();
-          });
-          menu.onDidTriggerItemButton(({ item }) => {
-            resolve({ choice: item, schematic: true });
-            menu.hide();
-          });
-          menu.onDidHide(() => {
-            resolve({});
-            menu.dispose();
-          });
-          menu.show();
-        });
-      }
-
-      function validateTick(value: string, lower: bigint, upper: bigint) {
-        const tick = parseWaveTick(value);
-        return tick !== undefined && tick >= lower && tick <= upper
-          ? undefined : `Enter an integer tick from ${lower} to ${upper}.`;
-      }
-    },
-    traceXCausesWithExecutionAtCursor: async (executionLog?: string) => {
-      const recording = executionLog ?? (await vscode.window.showOpenDialog({
-        openLabel: "Use Execution Recording",
-        filters: { "Execution recordings": ["jsonl"] },
-        canSelectMany: false,
-      }))?.[0]?.fsPath;
-      if (recording)
-        await vscode.commands.executeCommand("waveWorkbench.traceXCausesAtCursor", "declaration", recording);
-    },
-    traceXCausesAtCursor: async (presentation?: "declaration", executionLog?: string, sampling?: XCausePage["sampling"]) => {
-      const viewer = getCurrent();
-      if (!viewer) throw Error("Open a waveform first.");
-      const { cursorA, selected } = (await viewer.ui("clipContext")) as {
-        cursorA: number | string;
-        selected: Signal[];
-      };
-      const signals = selected.filter(signal => signal.supported && !signal.real)
-        .map(signal => [signal.scope, label({ ...signal, displayName: undefined })].filter(Boolean).join("."));
-      const signal = signals.length === 1 ? signals[0] : await vscode.window.showQuickPick(signals, {
-        title: "Select an X signal at cursor A",
-      });
-      if (!signal || viewer.disposed) return;
-      const tick = String(cursorA);
-      const events = sampling === "endOfTick" ? undefined
-        : await orderedWaveEvents(viewer, signal, tick, AbortSignal.timeout(30000));
-      let changeOrder: number | undefined;
-      if (events?.ordered && !events.truncated && events.changes.length > 1) {
-        const event = await vscode.window.showQuickPick<vscode.QuickPickItem & {
-          order?: number; sampling?: XCausePage["sampling"];
-        }>([
-          { label: "X entry for final value · " + (events.stable ?? "unavailable") },
-          { label: "End-of-tick value · " + (events.stable ?? "unavailable"), sampling: "endOfTick" },
-          ...events.changes.map(change => ({
-            label: "Change " + change.order + " · " + (change.value ?? "unavailable"),
-            order: change.order,
-          })),
-        ], { title: signal + " @ " + tick + " ticks" });
-        if (!event || viewer.disposed) return;
-        changeOrder = event.order;
-        sampling = event.sampling;
-      }
-      let page = await traceXCauses(viewer, { signal, tick, changeOrder, maxCauses: 1, presentation, executionLog, sampling },
-        AbortSignal.timeout(60000));
-      const title = `${signal} · X causes at ${tick}${changeOrder === undefined
-        ? sampling === "endOfTick" ? " · end of tick" : "" : " · change " + changeOrder}`;
-      const rows = [...page.causes];
-      const faninButton = traceFaninButton();
-      const strengthNames: Record<number, string> = { 1: "high-Z", 2: "small", 4: "medium",
-        8: "weak", 16: "large", 32: "pull", 64: "strong", 128: "supply" };
-      const driverDetail = ({ continuousDrivers }: XCausePage["causes"][number]) =>
-        continuousDrivers?.slice(0, 4).map(driver =>
-          [driver.port ?? driver.primitive ?? driver.net, `${basename(driver.file)}:${driver.line} = ${driver.value}`,
-            driver.sourceStrength && `${strengthNames[driver.sourceStrength]} → ${strengthNames[driver.strength]}`]
-            .filter(Boolean).join(" · ")).join(" · ");
-      while (!viewer.disposed) {
-        const selection = await pickTraceResult<vscode.QuickPickItem & {
-          cause?: XCausePage["causes"][number];
-        }>([
-          ...rows.map(cause => {
-            const site = cause.sameValueForce ?? cause.sameValueAssignment;
-            return {
-              label: cause.signal,
-              description: [cause.members || cause.evidence === "declarationRange" ? `declaration change at ${cause.tick}` : cause.tick, cause.value,
-                cause.outputBits?.length ? `output bits ${cause.outputBits.join(", ")}` : undefined,
-                xCauseReasonLabel(cause.reason),
-                cause.binaryBlockedDrivers?.length && "Conflicting binary switch controls",
-                cause.binaryBlockedDriverPairs?.length && "Opposite drivers cannot conduct together",
-                cause.recordedOverride &&
-                  `Recorded ${cause.recordedOverride.kind} at ${cause.recordedOverride.tick}`,
-                cause.sameValueAssignment &&
-                  `Same-value assignment entered at ${cause.sameValueAssignment.tick}`,
-                cause.sameValueForce && `Same-value force at ${cause.sameValueForce.tick}`,
-                cause.evidence === "temporalCandidate" ? "possible" : undefined,
-                cause.evidence === "declarationRange" ? "Declaration range only" : undefined]
-                .filter(Boolean).join(" · "),
-              detail: site ? `${site.file}:${site.line}` : driverDetail(cause),
-              buttons: cause.members?.length || cause.evidence !== "declarationRange" ? [faninButton] : undefined,
-              cause,
-            };
-          }),
-          ...(page.continuationCursor ? [{ label: "Trace next X cause" }] : []),
-          ...page.gaps.map(gap => ({ label: gap, description: "Evidence gap" })),
-        ], title);
-        if (!selection || viewer.disposed) return;
-        const { item: choice, addFanin } = selection;
-        if (choice.cause) {
-          const { members } = choice.cause;
-          const cause = members && members.length > 1
-            ? (await vscode.window.showQuickPick(members.map(member => ({
-              label: member.signal,
-              description: [member.tick, member.value, member.sameValueForce &&
-                `Same-value force at ${member.sameValueForce.tick}`].filter(Boolean).join(" · "),
-              detail: member.sameValueForce ? `${member.sameValueForce.file}:${member.sameValueForce.line}` : driverDetail(member),
-              member,
-            })), { title: `${choice.cause.signal} · Select source bit transition` }))?.member
-            : members?.[0] ?? choice.cause;
-          if (!cause || viewer.disposed) return;
-          const target = cause.waveformSelection ?? cause.waveformCoordinate ?? cause.signal;
-          if (addFanin) {
-            if (cause.evidence !== "declarationRange")
-              await addTraceResultFanin(viewer, cause.signal, target, cause, executionLog);
-            return;
-          }
-          await editWaveView(viewer, { action: "cursor", tick: cause.tick, reveal: true }, AbortSignal.timeout(10000));
-          if ((cause.reason === "indeterminateSwitch" || cause.reason === "mixedContention") && cause.continuousDrivers)
-            showContentionSchematic(viewer, { ...cause, continuousDrivers: cause.continuousDrivers });
-          else if (cause.evidence !== "declarationRange" && (viewer.kdb || (await viewer.attachKdb())))
-            await showSignalTrace(viewer, target, "context", cause.tick, undefined, cause.changeOrder);
-          return;
-        }
-        if (choice.label === "Trace next X cause" && page.continuationCursor) {
-          page = await traceXCauses(viewer, { continuationCursor: page.continuationCursor, maxCauses: 1 },
-            AbortSignal.timeout(60000));
-          rows.push(...page.causes);
-        }
-      }
-    },
+    ...createXTraceCommands(vscode, {
+      getCurrent, getLive, traceXCauses, traceContentionRange, addTraceResultFanin, showSignalTrace, showContentionSchematic,
+    }),
     traceRecurringUnknownSources: () =>
       vscode.commands.executeCommand("waveWorkbench.traceSharedUnknownSources", true),
     traceSharedUnknownSources: async (recurring?: boolean) => {
@@ -2781,7 +2498,7 @@ export function registerWaveCommands(
         loadMore?: true;
         save?: true;
       };
-      const faninButton = traceFaninButton();
+      const faninButton = traceFaninButton(vscode);
       const causeEntry = (cause: Cause): Item => ({
           label: [cause.instance, cause.signal].filter(Boolean).join("."),
           description: [
@@ -2847,7 +2564,7 @@ export function registerWaveCommands(
         ...(summary.nextOnsets?.length ? [{ label: "$(arrow-down) Load more X onsets", loadMore: true } as const] : []),
         { label: "$(save) Save X trace results…", save: true },
       ];
-      const pickSummary = () => pickTraceResult(entries(),
+      const pickSummary = () => pickTraceResult(vscode, entries(),
         summary.complete ? "Observed X sources" : "Observed X sources · partial evidence");
       let selectedEvent = await pickSummary();
       while (selectedEvent?.item.loadMore && summary.nextOnsets?.length && !viewer.disposed) {
@@ -2883,15 +2600,15 @@ export function registerWaveCommands(
         }
         return;
       }
-      while (selectedEvent?.item.children?.length && !selectedEvent.addFanin && !viewer.disposed) {
-        selectedEvent = await pickTraceResult(selectedEvent.item.children, selectedEvent.item.label,
+      while (selectedEvent?.item.children?.length && !selectedEvent.button && !viewer.disposed) {
+        selectedEvent = await pickTraceResult(vscode, selectedEvent.item.children, selectedEvent.item.label,
           "Select an occurrence to trace");
       }
       if (!selectedEvent?.item.transition || viewer.disposed) return;
-      const { item, addFanin } = selectedEvent;
+      const { item, button } = selectedEvent;
       const target = item.waveformSelection ?? item.label;
       const { tick, changeOrder } = selectedEvent.item.transition;
-      if (addFanin) {
+      if (button) {
         await addTraceResultFanin(viewer, item.label, target, { tick, changeOrder });
         return;
       }

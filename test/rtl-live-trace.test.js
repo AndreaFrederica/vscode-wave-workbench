@@ -7,7 +7,8 @@ const { test } = require("node:test");
 const { setTimeout: delay } = require("node:timers/promises");
 const { LiveTraceSession, matchLiveExecution } = require("../dist/rtl-live-trace");
 const { LiveWaveHistory } = require("../dist/live-wave-history");
-const { readExecutionEvidence, readExecutionEvidenceBatch } = require("../dist/rtl-execution");
+const { LiveExecutionHistory } = require("../dist/live-execution-history");
+const { indexExecutionTargets, readExecutionEvidence, readExecutionEvidenceBatch } = require("../dist/rtl-execution");
 const { mergeVcsWaveSignalLayout, readVcsWaveSignalList, writeVcsWaveSignalList } = require("../dist/vcs-wave-signal-list");
 
 test("VCS batch signal lists read native nWave rows in order and round-trip paths", () => {
@@ -4275,6 +4276,13 @@ test("live waves grow from the first tick and can seek into spilled history", as
   }
   assert.deepEqual(descending, Array.from({ length: 12 }, (_, index) => String(tick(99 - index))));
   const signal = new AbortController().signal;
+  const exact = await history.traceWindow(tick(13), tick(10), ["clk"], signal);
+  assert.equal(exact.limited, false);
+  assert.deepEqual(exact.samples.map(point => point.tick), [9, 10, 11, 12, 13].map(i => String(tick(i))));
+  const clipped = await history.traceWindow(tick(4999), start, ["clk"], signal);
+  assert.equal(clipped.limited, true);
+  assert.equal(clipped.samples.at(-1).values.clk, "x");
+  await assert.rejects(history.traceWindow(tick(4999), start, ["clk"], AbortSignal.abort()), /abort/i);
   const prefix = await history.prefix(tick(256), signal);
   t.after(() => prefix.dispose());
   assert.equal(prefix.sampleCount, 257);
@@ -4283,6 +4291,19 @@ test("live waves grow from the first tick and can seek into spilled history", as
   prefix.push({ tick: String(tick(257)), values: { clk: "x" } });
   assert.equal((await prefix.read(tick(257), tick(257), tick(257))).cursor.values.clk, "x");
   assert.equal(history.overviewFrame().lastTick, String(tick(4999)));
+});
+
+test("archived trace keeps the first change in a run and both boundaries of a held cursor", async t => {
+  const history = new LiveWaveHistory(3);
+  t.after(() => history.dispose());
+  for (let i = 0; i < 40; i++)
+    history.push({ tick: String(i * 5), values: { q: i < 4 ? "1" : "x", noise: String(i % 2) } });
+  const result = await history.traceWindow(192n, undefined, ["q"], new AbortController().signal);
+  assert.deepEqual(result.samples.map(row => [row.tick, row.values.q]),
+    [["0", "1"], ["20", "x"], ["190", "x"], ["195", "x"]]);
+  assert(!Object.hasOwn(result.samples[0].values, "noise"));
+  const actual = await history.page(185n, 195n, 10, new AbortController().signal);
+  assert.deepEqual(actual.samples.map(row => [row.tick, row.values.noise]), [["185", "1"], ["190", "0"], ["195", "1"]]);
 });
 
 test("the active launch preserves argument order and checks stimulus identity", {
@@ -4320,6 +4341,44 @@ input.on("line", () => {
   assert.deepEqual(await session.runtimeDifferences({ ...observed, plusargs: [] }), ["Simulation plusargs"]);
   await fs.writeFile(stimulus, "0");
   assert.deepEqual(await session.runtimeDifferences(observed), ["Simulation stimulus " + observed.files[0].path]);
+});
+
+test("a shared execution scan keeps projections distinct and deduplicates interface events", () => {
+  const entries = [
+    { target: { instance: "tb", signal: "handle" } },
+    { target: { instance: "bus", signal: "data" }, bit: 1 },
+    { target: { instance: "bus", signal: "data" }, bit: 0 },
+    { target: { instance: "bus", signal: "valid" } },
+  ];
+  const index = indexExecutionTargets(entries, (event, entry) => entry.bit === 0);
+  const data = entries[1].target;
+  const access = { instance: "tb", signal: "handle", interfaceAccesses: [data, data] };
+  assert.deepEqual(index.forEvent(access), entries.slice(0, 3));
+  assert.deepEqual(index.forEvent({ ...access, interfaceBindings: [{ instance: "bus" }] }), entries);
+  assert.deepEqual(index.forEvent({ instance: "bus", kind: "assignment-entered" }), [entries[2]]);
+  assert.deepEqual(index.forEvent({ ...data, kind: "assignment-entered" }), entries.slice(1, 3));
+});
+
+test("live execution windows keep same-tick order through cache eviction, append and reuse", (t) => {
+  const history = new LiveExecutionHistory();
+  t.after(() => history.dispose());
+  const epoch = 2n ** 64n;
+  function append(first, end) {
+    for (let ordinal = first; ordinal < end; ordinal++)
+      history.append({ event: { tick: String(epoch + BigInt(Math.floor(ordinal / 3))), ordinal } });
+  }
+  const query = (first, last, reverse = false) =>
+    Array.from(history.range(epoch + first, epoch + last, reverse), record => record.event.ordinal);
+  append(0, 17002);
+  assert.deepEqual(query(85n, 86n), [255, 256, 257, 258, 259, 260]);
+  assert.equal(query(0n, 6000n).length, 17002);
+  assert.deepEqual(query(85n, 85n, true), [257, 256, 255]);
+  assert.deepEqual(query(5667n, 5667n), [17001]);
+  append(17002, 17500);
+  assert.deepEqual(query(5667n, 5667n), [17001, 17002, 17003]);
+  history.dispose();
+  append(1, 258);
+  assert.deepEqual(query(0n, 0n), [1, 2]);
 });
 
 test("live execution reports sequence gaps and bounded history for the requested signal", {
@@ -4361,6 +4420,64 @@ input.on("line", (request) => {
   const latest = session.executionWindow("second", "q", "2000", "2100");
   assert.equal(latest.events.length, 101);
   assert.equal(latest.coverage.olderEventsDiscarded, false);
+  const batch = session.executionWindows([
+    { instance: "first", signal: "q" },
+    { instance: "second", signal: "q" },
+    { instance: "first", signal: "q" },
+  ], "1", "2100");
+  assert.deepEqual(batch[0], first);
+  assert.deepEqual(batch[2], first);
+  assert.deepEqual(batch[1].events.slice(-101), latest.events);
+  assert.equal(batch[1].coverage.responseOmitted, 1750 - 256);
+});
+
+test("a VCS archive write failure preserves the live tail and marks the lost prefix", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "wave-live-retention-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const executable = path.join(directory, "harness");
+  await fs.writeFile(executable, `#!/usr/bin/env node
+const input = require("node:readline").createInterface({ input: process.stdin });
+const send = frame => console.log("wave-workbench " + JSON.stringify(frame));
+input.on("line", request => {
+  if (request === "current") {
+    send({ snapshot: { tick: "0", scale: "1ps", values: { "tb.clk": "0" }, done: false, executionEvents: true } });
+    return;
+  }
+  for (let ordinal = 0; ordinal < 2700; ordinal++) {
+    send({ execution: { tick: String(ordinal + 1), ordinal, instance: "tb", processId: "p", kind: "process-trigger" } });
+  }
+  send({ snapshot: { tick: "2700", scale: "1ps", values: { "tb.clk": "1" }, done: true, executionEvents: true } });
+  input.close();
+  process.stdin.pause();
+});
+`, { mode: 0o755 });
+  const log = [];
+  const session = await LiveTraceSession.start(executable, directory, line => log.push(line), { signals: ["tb.clk"] });
+  t.after(() => {
+    session.dispose();
+    session.disposeWaveHistory();
+  });
+  const disk = require("node:fs");
+  const write = disk.writeFileSync;
+  let blocks = 0;
+  t.mock.method(disk, "writeFileSync", (file, ...args) => {
+    if (String(file).includes("wave-live-execution-") && ++blocks === 2) throw Error("Archive disk full");
+    return write(file, ...args);
+  });
+  const stopped = await session.stepClock("tb.clk", 1);
+  assert.equal(stopped.state, "exited");
+  assert.equal(stopped.discardedEvents, 2700 - 2048);
+  assert.equal(stopped.missingOrdinals, 0);
+  assert.equal(blocks, 2);
+  assert.equal(log.filter(line => line.includes("Archive disk full")).length, 1);
+  const lost = session.executionWindow("tb", "clk", "1", "652");
+  assert.equal(lost.events.length, 0);
+  assert.equal(lost.coverage.olderEventsDiscarded, true);
+  const retained = session.executionWindow("tb", "clk", "653", "655");
+  assert.deepEqual(retained.events.map(event => event.ordinal), [652, 653, 654]);
+  assert.equal(retained.coverage.olderEventsDiscarded, false);
 });
 
 test("live stepping and a concurrent pause report a disconnected harness", {

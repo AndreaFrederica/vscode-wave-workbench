@@ -23,6 +23,26 @@ import type { WaveState } from "./shared/protocol";
 
 type VSCodeApi = typeof vscode;
 
+function waitForWaveOpen<T>(pending: PromiseLike<T>, signal?: AbortSignal) {
+  if (!signal) return Promise.resolve(pending);
+  return new Promise<T>((complete, reject) => {
+    const cancel = () => reject(signal.reason);
+    const detach = () => signal.removeEventListener("abort", cancel);
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) cancel();
+    pending.then(
+      (value) => {
+        detach();
+        complete(value);
+      },
+      (error) => {
+        detach();
+        reject(error);
+      },
+    );
+  });
+}
+
 export function createWaveFiles(
   vscode: VSCodeApi,
   {
@@ -103,12 +123,19 @@ export function createWaveFiles(
       picker = false,
       column,
       preserveFocus = false,
+      keepExistingColumn = false,
+      signal,
+      onOpened,
     }: {
       picker?: boolean;
       column?: vscode.ViewColumn;
       preserveFocus?: boolean;
+      keepExistingColumn?: boolean;
+      signal?: AbortSignal;
+      onOpened?: (viewer: Viewer, created: boolean) => void;
     } = {},
   ) {
+    signal?.throwIfAborted();
     let filename =
       typeof candidate === "string" ? candidate : candidate?.fsPath;
     if (filename && !isWaveform(filename)) filename = undefined;
@@ -176,24 +203,44 @@ export function createWaveFiles(
     }
     const uri = vscode.Uri.file(filename);
     await context.workspaceState.update("lastWaveform", filename);
+    signal?.throwIfAborted();
     const findViewer = () =>
       [...viewers].find((v) => v.uri.fsPath === filename);
-    let viewer = findViewer();
-    if (!viewer) {
-      await vscode.commands.executeCommand(
-        "vscode.openWith",
-        uri,
-        "waveWorkbench.viewer",
-        column === undefined
-          ? undefined
-          : { viewColumn: column, preserveFocus },
-      );
-      viewer = findViewer();
+    const existing = findViewer();
+    let viewer = existing;
+    if (existing) onOpened?.(existing, false);
+    else {
+      const opened = () => {
+        const value = findViewer();
+        if (value) onOpened?.(value, true);
+        return value;
+      };
+      const pending = vscode.commands
+        .executeCommand(
+          "vscode.openWith",
+          uri,
+          "waveWorkbench.viewer",
+          column === undefined && !preserveFocus
+            ? undefined
+            : { viewColumn: column ?? vscode.ViewColumn.Active, preserveFocus },
+        )
+        .then(opened, (error) => {
+          opened();
+          throw error;
+        });
+      viewer = await waitForWaveOpen(pending, signal);
     }
     if (viewer) {
-      viewer.panel.reveal?.(column, preserveFocus);
-      await viewer.ready;
-      await viewer.refreshRecording?.();
+      signal?.throwIfAborted();
+      if (!keepExistingColumn || !viewer.panel.visible)
+        viewer.panel.reveal?.(
+          keepExistingColumn ? undefined : column,
+          preserveFocus,
+        );
+      await waitForWaveOpen(viewer.ready, signal);
+      if (viewer.refreshRecording)
+        await waitForWaveOpen(viewer.refreshRecording(), signal);
+      signal?.throwIfAborted();
       if (viewer.meta && !viewer.disposed) await rememberFile(filename);
       return viewer;
     }

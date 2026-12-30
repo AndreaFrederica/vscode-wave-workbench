@@ -2,7 +2,7 @@
 
 import type { Backend } from "./backend";
 import { findExactSignal, findSignal, normalName } from "./signal-lookup";
-import type { Metadata, Signal } from "./shared/protocol";
+import type { Metadata, QueryResult, Signal } from "./shared/protocol";
 import { unavailableTextSample } from "./shared/live-wave";
 import { label, project } from "./shared/signals";
 import {
@@ -18,7 +18,12 @@ import { femtosecondsPerTick } from "./wave-time";
 
 export { femtosecondsPerTick } from "./wave-time";
 
-export type CompareSource = { backend: Backend; meta: Metadata };
+export type CompareSource = {
+  backend: Backend;
+  meta: Metadata;
+  includeInitial?: boolean;
+  firstPage?: { start: bigint; end: bigint; blocks: QueryResult };
+};
 type CompareSignal = Signal & {
   slice?: { offset: number; width: number } | { offsets: number[]; width: number };
   members?: ComparisonArray["members"];
@@ -315,9 +320,11 @@ export async function* readSignalEventRecords(
   ordered: boolean, limit = 4096, includeSequence = false,
 ): AsyncGenerator<[bigint, string, number | null | undefined]> {
   let firstPage = true;
+  let prefetched = !ordered && !includeSequence && source.firstPage?.start === start && source.firstPage.end === end
+    ? source.firstPage.blocks[descriptor.id] : undefined;
   while (start <= end) {
     operation.throwIfAborted();
-    const result = await source.backend.request("query", {
+    const block = prefetched ?? (await source.backend.request("query", {
       signals: [descriptor.id],
       start: String(start),
       end: String(end),
@@ -325,9 +332,9 @@ export async function* readSignalEventRecords(
       preserveSameTick: ordered,
       rawLogic: true,
       ...(includeSequence && { includeEventSequence: true }),
-    });
+    }))[descriptor.id];
+    prefetched = undefined;
     operation.throwIfAborted();
-    const block = result[descriptor.id];
     if (!block) throw Error("Missing signal query result.");
     const last = block.events.at(-1);
     const boundary = block.truncated && last ? BigInt(last[0]) : undefined;
@@ -339,6 +346,8 @@ export async function* readSignalEventRecords(
       }
       throw Error("Signal history could not advance past tick " + start + ".");
     }
+    if (firstPage && source.includeInitial && block.initial !== undefined)
+      yield [BigInt(source.meta.start), block.initial, undefined];
     for (const [index, [key, value]] of block.events.entries()) {
       if (!ordered && block.events[index + 1]?.[0] === key) continue;
       const tick = BigInt(key);

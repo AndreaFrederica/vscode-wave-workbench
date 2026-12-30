@@ -23,6 +23,7 @@ const STD_LOGIC: &[u8; 9] = b"UX01ZWLH-";
 pub(super) struct EventBlock {
     pub(super) events: Events,
     pub(super) sequence: Vec<u32>,
+    pub(super) derive_from: Option<u64>,
 }
 
 struct Dictionary {
@@ -100,6 +101,7 @@ impl Packet {
             block: EventBlock {
                 events: Vec::with_capacity(count),
                 sequence: Vec::with_capacity(if ordered { count } else { 0 }),
+                derive_from: None,
             },
             max_delta: 0,
             time: 0,
@@ -731,6 +733,13 @@ pub(super) struct EventReader {
     symbols: Option<Symbols>,
 }
 
+// A zero-count inline record marks the tick when the connection program
+// takes over. Its prefix can be stored immediately before it in the same
+// window. Other backlinks must cross a window boundary.
+fn connection_marker(flags: u64) -> bool {
+    flags & !7 == 0xc0
+}
+
 fn index_record<'a>(
     file: &'a mut FileReader,
     cache: &'a mut PageCache,
@@ -754,7 +763,9 @@ fn index_record<'a>(
     } else {
         address.checked_sub(backwards).ok_or_else(|| invalid("FSDB backward record link underflows"))?
     };
-    if previous != 0 && index_window(index_bases, (previous >> 16) as usize)? >= window {
+    if previous != 0 && !connection_marker(flags)
+        && index_window(index_bases, (previous >> 16) as usize)? >= window
+    {
         return Err(invalid("FSDB backlink does not refer to an earlier window"));
     }
     Ok((input, window, flags, previous))
@@ -993,6 +1004,17 @@ impl EventReader {
             glitches: input.file.container.has_glitches,
             class_member: encoding.is_class_member(),
         };
+        if connection_marker(flags) {
+            let size = if flags & 4 != 0 { 8 } else { 4 };
+            let tick = timestamp(&mut input, size)?;
+            if !matches!(encoding, Encoding::Digital(_)) || previous == 0
+                || format.sequence || format.glitches || tick > input.file.container.end
+            {
+                return Err(invalid("Unsupported FSDB connection marker"));
+            }
+            let marker = EventBlock { derive_from: Some(tick), ..Default::default() };
+            return Ok((marker, previous, 0));
+        }
         if flags & 0xc0 == 0xc0 {
             let count = (flags >> 8) as usize;
             let states = (flags & 0x18) as u8;
@@ -1148,14 +1170,15 @@ impl EventReader {
         encoding: Encoding,
         start: u64,
         end: u64,
-    ) -> io::Result<Events> {
-        let mut events = self.read_chain(file, signal, encoding, start, end, false)?.events;
+    ) -> io::Result<EventBlock> {
+        let mut block = self.read_chain(file, signal, encoding, start, end, false)?;
         if file.container.has_glitches {
+            let events = &mut block.events;
             events.reverse();
             events.dedup_by_key(|event| event.0);
             events.reverse();
         }
-        Ok(events)
+        Ok(block)
     }
 
     pub(super) fn read_chain(
@@ -1174,8 +1197,17 @@ impl EventReader {
         let mut address = location.address;
         let mut segments = Vec::new();
         let mut states = 0;
+        let mut block = EventBlock::default();
         while address != 0 {
             let (segment, previous, flags) = self.record(file, address, encoding, end)?;
+            if let Some(tick) = segment.derive_from {
+                if address != location.address {
+                    return Err(invalid("FSDB connection marker inside a physical event chain"));
+                }
+                if tick <= end {
+                    block.derive_from = Some(tick);
+                }
+            }
             states |= flags;
             address = previous;
             if let Some(first) = segment.events.first() {
@@ -1191,10 +1223,14 @@ impl EventReader {
                 "FSDB event chain flags disagree with index-location table",
             ));
         }
-        let mut block = EventBlock::default();
         for segment in segments.into_iter().rev() {
             block.events.extend(segment.events);
             block.sequence.extend(segment.sequence);
+        }
+        if let Some(tick) = block.derive_from {
+            if block.events.last().is_none_or(|event| event.0 >= tick) {
+                return Err(invalid("FSDB connection marker conflicts with its physical prefix"));
+            }
         }
         let ordered = file.container.has_glitches;
         if block.events.windows(2).any(|pair| {

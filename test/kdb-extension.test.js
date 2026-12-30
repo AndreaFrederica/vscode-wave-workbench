@@ -10,7 +10,10 @@ test('extension host adapter: real FSDB + KDB opens declaration / instantiation 
   let backendChoice=process.env.WAVE_TEST_INDEPENDENT ? 'independent' : 'auto';
   let nextBackend, snapshot, verdiOverride, backendOverride;
   const uri=file=>({fsPath:file,toString(){return file;}});
-  class Position{constructor(line,character){this.line=line;this.character=character;}}
+  class Position {
+    constructor(line, character) { this.line = line; this.character = character; }
+    translate(lines, characters) { return new Position(this.line + lines, this.character + characters); }
+  }
   class Range{constructor(start,end){this.start=start;this.end=end;}}
   class EventEmitter {
     constructor() { this.listeners = []; }
@@ -24,7 +27,8 @@ test('extension host adapter: real FSDB + KDB opens declaration / instantiation 
   const vscode={EventEmitter,ConfigurationTarget:{Global:1,Workspace:2},
     Uri:{file:uri,joinPath:(base,...parts)=>uri(path.join(base.fsPath,...parts))},Position,Range,Selection:Range,ViewColumn:{Beside:2},
     env:{clipboard:{writeText:async text=>{clipboard=text;}}},
-    debug:{registerDebugConfigurationProvider:()=>disposable,registerDebugAdapterDescriptorFactory:()=>disposable},
+    debug:{onDidChangeActiveDebugSession:()=>disposable,registerDebugConfigurationProvider:()=>disposable,registerDebugAdapterDescriptorFactory:()=>disposable},
+    languages:{registerCodeLensProvider:()=>disposable},
     extensions:{getExtension:()=>({packageJSON:{version:'1.2.5'}})},
     workspace:{getConfiguration:()=>({get:name=>({verdiHome:process.env.VERDI_HOME,backendPath:verdiOverride,independentBackendPath:backendOverride,fsdbBackend:backendChoice,eventsPerSignal:20000})[name],update:async(name,value)=>{assert.equal(name,'fsdbBackend');backendChoice=value;}}),openTextDocument:async file=>({uri:file,lineCount:fs.readFileSync(file.fsPath,'utf8').split('\n').length})},
     window:{onDidChangeActiveTextEditor:fn=>{editorChanged=fn;return disposable;},registerWebviewViewProvider:(id,p)=>{if(id==='waveWorkbench.control')sidebarProvider=p;return disposable;},createOutputChannel:()=>({append(){},appendLine(){},dispose(){}}),registerCustomEditorProvider:(_id,p)=>{provider=p;return disposable;},showTextDocument:async (doc,options)=>{const editor={doc,options,revealRange(){}};opened.push(editor);return editor;},showOpenDialog:async()=>{dialogs++;return [uri(path.join(root,'examples/demo.vcd'))];},showQuickPick:async choices=>choices.find(choice=>choice.value===nextBackend),showInformationMessage:()=>{},showErrorMessage:message=>{throw new Error(message);}},
@@ -38,6 +42,7 @@ test('extension host adapter: real FSDB + KDB opens declaration / instantiation 
   wrapped(name=>name==='vscode'?vscode:name.startsWith('.')?require(path.join(root,'dist',name)):require(name),module,module.exports);
   module.exports.activate(context);
   const panel={active:true,viewColumn:3,reveal(){},onDidChangeViewState:()=>disposable,onDidDispose:()=>disposable,webview:{cspSource:"'self'",asWebviewUri:u=>u,onDidReceiveMessage:fn=>{receive=fn;return disposable;},postMessage:async m=>{messages.push(m);if(m.type==='ui'){if(m.action==='snapshot'){queueMicrotask(()=>receive({type:'uiResult',id:m.id,result:snapshot}));return true;}const fresh=m.payload.signals.filter(s=>!batchExisting.has(s.scope+'.'+s.name));for(const s of fresh)batchExisting.add(s.scope+'.'+s.name);queueMicrotask(()=>receive({type:'uiResult',id:m.id,result:{added:fresh.length,duplicates:m.payload.signals.length-fresh.length}}));}return true;}}};
+  panel.onDidDispose = callback => { t.after(callback); return disposable; };
   const document=await provider.openCustomDocument(uri(path.resolve(process.env.WAVE_TEST_KDB,'../waves.fsdb')));
   await provider.resolveCustomEditor(document,panel);
   await receive({type:'ready'});

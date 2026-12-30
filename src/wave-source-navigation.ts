@@ -227,16 +227,16 @@ export function createWaveSourceNavigation(
       ++syncGeneration;
     },
   });
-  function autoSplit(viewer: Viewer) {
+  function autoSplit() {
     return (
       vscode.workspace
-        .getConfiguration("waveWorkbench", viewer.uri)
+        .getConfiguration("waveWorkbench")
         .get<boolean>("autoSplit") === true
     );
   }
 
   async function applyDebugLayout(viewer: Viewer, force = false) {
-    if (!viewer || (!force && !autoSplit(viewer))) return;
+    if (!viewer || (!force && !autoSplit())) return;
     if (!viewer.debugLayout || force) {
       const sourceEditor = vscode.window.visibleTextEditors?.find((e) =>
         ["systemverilog", "verilog"].includes(e.document.languageId),
@@ -339,7 +339,7 @@ export function createWaveSourceNavigation(
     suppressEditorSync++;
     invalidateEditorSync();
     try {
-      const split = column === undefined && autoSplit(viewer);
+      const split = column === undefined && autoSplit();
       if (split) await applyDebugLayout(viewer);
       const existing = vscode.window.visibleTextEditors?.find(
         (candidate) => candidate.document.uri.toString() === doc.uri.toString(),

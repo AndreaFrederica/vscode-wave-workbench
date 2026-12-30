@@ -2,6 +2,9 @@
 
 import type { Radix } from "./protocol";
 
+// MAX_WATCHES in native/vpi_execution.c. Older probes use a single 64-bit mask.
+export const maxVcsWatches = 4096;
+
 export interface LiveSignalBit {
   offset: number;
   radix?: Radix;

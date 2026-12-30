@@ -19,6 +19,7 @@ interface BackendOptions extends SpawnOptionsWithoutStdio {
 }
 class Backend {
   private failure?: Error;
+  fst?: { arrayScopes?: Promise<Set<string>> };
   pending: Map<
     number,
     {
@@ -103,8 +104,14 @@ class Backend {
       : [args: BackendProtocol[M]["args"]]
   ): Promise<BackendProtocol[M]["result"]> {
     if (method === "open") {
-      const filename = (args as BackendProtocol["open"]["args"]).path;
-      if (isFsdb(filename)) return inspectFsdbRecording(filename).then(() => this.send(method, args));
+      const options = args as BackendProtocol["open"]["args"];
+      const open = isFsdb(options.path)
+        ? inspectFsdbRecording(options.path).then(() => this.send("open", options))
+        : this.send("open", options);
+      return open.then((meta) => {
+        this.fst = meta.supportsFstAnalysis ? {} : undefined;
+        return meta;
+      });
     }
     return this.send(method, args);
   }

@@ -2,7 +2,7 @@
 
 import type { WaveTick } from "./shared/wave-tick";
 import type { Backend } from "./backend";
-import type { Signal } from "./shared/protocol";
+import { FST_SV_ARRAY, type Signal } from "./shared/protocol";
 import { project } from "./shared/signals";
 import { splitHdlPath } from "./hdl-path";
 
@@ -90,21 +90,62 @@ async function lookupSignal(backend: Backend, normalized: string, noCase: boolea
   }
 }
 
+async function fstArrayScopes(backend: Backend) {
+  const arrays = new Set<string>();
+  for (let offset = 0; ; ) {
+    const page = await backend.request("fstScopes", { offset, limit: 1024 });
+    for (const scope of page.scopes)
+      if (scope.kind === FST_SV_ARRAY) arrays.add(scope.path);
+    offset += page.scopes.length;
+    if (!page.scopes.length || offset >= page.total) return arrays;
+  }
+}
+
+async function arrayScope(backend: Backend, scope: string) {
+  const fst = backend.fst;
+  if (!fst) return true;
+  fst.arrayScopes ??= fstArrayScopes(backend).catch((error) => {
+    fst.arrayScopes = undefined;
+    throw error;
+  });
+  const scopes = await fst.arrayScopes;
+  return fst === backend.fst && scopes.has(scope);
+}
+
+async function findArrayMember(backend: Backend, normalized: string, noCase: boolean) {
+  // Verilator --trace-structs groups mem[addr] under an extra FST scope
+  // named mem. A module of the same name must never act as an array.
+  if (!backend.fst || normalized.includes("\\")) return;
+  const start = normalized.lastIndexOf(".") + 1;
+  const member = normalized.slice(start);
+  const array = /^([a-zA-Z_][\w$]*)(?:\[-?\d+\])+$/.exec(member);
+  if (!array) return;
+  const physical = normalized.slice(0, start) + array[1] + "." + member;
+  const signal = await lookupSignal(backend, physical, noCase);
+  if (signal && await arrayScope(backend, signal.scope)) return signal;
+}
+
 async function findSignal(backend: Backend, name: string, delimiter = "/", noCase = false) {
-  const [signal] = name.startsWith("@virtual:")
-    ? await backend.request("describe", { descriptors: [{ id: name }] })
-    : [await lookupSignal(backend, normalName(name, delimiter), noCase)];
+  let signal: Signal | undefined;
+  if (name.startsWith("@virtual:")) {
+    [signal] = await backend.request("describe", { descriptors: [{ id: name }] });
+  } else {
+    const normalized = normalName(name, delimiter);
+    signal = await lookupSignal(backend, normalized, noCase)
+      ?? await findArrayMember(backend, normalized, noCase);
+  }
   if (!signal) throw new Error(`Dumped signal not found: ${name}`);
   return signal;
 }
 
 async function findRtlSignals(backend: Backend, scope: string, name: string) {
   const aggregate = scope + "." + name.split("[", 1)[0];
-  const signal =
-    (await lookupSignal(backend, scope + "." + name, false)) ||
-    (await lookupSignal(backend, aggregate + "." + name, false));
+  const signal = await lookupSignal(backend, scope + "." + name, false);
   if (signal)
     return { signals: signal.supported ? [signal] : [], partial: false };
+  const grouped = await lookupSignal(backend, aggregate + "." + name, false);
+  if (grouped && await arrayScope(backend, aggregate))
+    return { signals: grouped.supported ? [grouped] : [], partial: false };
 
   // Array elements can be recorded directly or under an aggregate trace scope.
   const limit = 16;
@@ -113,6 +154,8 @@ async function findRtlSignals(backend: Backend, scope: string, name: string) {
   const result = direct.total
     ? direct
     : await backend.request("search", { query: aggregate + "." + name + "[" });
+  if (!direct.total && result.total && !(await arrayScope(backend, aggregate)))
+    return { signals: [], partial: false };
   const members = result.signals
     .filter(
       (entry) =>

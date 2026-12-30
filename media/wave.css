@@ -189,6 +189,26 @@ body.sidebar-connected main>aside{display:none}
 
 #rows .row, #rows .groupRow { height: var(--wave-row-height, 32px); }
 #names { width: var(--wave-names-width, 280px); min-width: min(160px, 35%); max-width: 75%; }
+#managedCatalog { display: none; }
+@media (max-width: 850px) {
+  body.managed-wave { --wave-default-names-width: min(280px, 46%); }
+  body.managed-wave:not(.sidebar-connected) main:not(.hasProtocols) > #managedCatalog {
+    display: block;
+    writing-mode: vertical-rl;
+    flex: 0 0 24px;
+    padding: 12px 3px;
+    text-align: start;
+    border: 0;
+    border-radius: 0;
+    border-right: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--text);
+    font-size: 11px;
+  }
+  body.managed-wave #managedCatalog:is(:hover, [aria-expanded="true"]) { background: var(--hover); }
+  body.managed-wave main:not(.hasProtocols) > #managedCatalog[aria-expanded="false"] ~ aside { display: none; }
+  body.managed-wave .row { gap: 4px; padding-left: 4px; }
+}
 #waveSplit { flex: 0 0 6px; z-index: 4; cursor: col-resize; touch-action: none; }
 #waveSplit:hover, #waveSplit:focus-visible { background: var(--accent); }
 #displayMenu input[type="range"] { min-width: 130px; }

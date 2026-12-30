@@ -2,7 +2,7 @@
 
 import { fileURLToPath } from "node:url";
 import type { KdbSession } from "./kdb";
-import { traceSignalScope, type VideTrace } from "./rtl-trace";
+import { traceAssignmentLabel, traceSignalScope, type VideTrace } from "./rtl-trace";
 import type { DesignPortEndpoint, Location } from "./shared/protocol";
 import type {
   SchematicGraph,
@@ -304,12 +304,14 @@ function addModuleLogic(
   const groups = new Map<string, VideTrace["assignments"]>();
   for (const [index, assignment] of trace.assignments.entries()) {
     if (
-      !["continuous", "blocking", "nonblocking", "initialization"].includes(
+      !["continuous", "primitive", "blocking", "nonblocking", "initialization"].includes(
         assignment.kind,
       )
     )
       continue;
-    const key = assignment.process
+    const key = assignment.primitive?.name
+      ? JSON.stringify([assignment.instance, assignment.primitive.kind, assignment.primitive.name])
+      : assignment.process
       ? JSON.stringify([
           assignment.instance,
           assignment.process,
@@ -363,7 +365,7 @@ function addModuleLogic(
       value?.op === "binary" || value?.op === "unary"
         ? value.args[0]
         : undefined;
-    const targets = assignment.targets
+    const targets = [...new Set(assignments.flatMap(relation => relation.targets))]
       .map((signal) => signals.get(signal)?.name)
       .filter(Boolean);
     graph.nodes.push({
@@ -373,7 +375,7 @@ function addModuleLogic(
         ? "DFF"
         : mux
           ? "MUX"
-          : (operator ?? (assignment.process ? "always" : "assign")),
+          : (operator ?? (assignment.primitive ? traceAssignmentLabel(assignment) : assignment.process ? "always" : "assign")),
       detail: targets.join(", ") + " · L" + line,
       instance: assignment.instance ?? instance,
       location: { file, line },

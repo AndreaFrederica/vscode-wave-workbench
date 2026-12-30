@@ -4,6 +4,9 @@ footer{border-bottom:0;border-top:1px solid var(--vscode-panel-border)}
 output{flex:1;overflow-wrap:anywhere}
 button{font:inherit;border:1px solid var(--vscode-panel-border);border-radius:4px;padding:4px 9px;background:var(--vscode-button-secondaryBackground,#354354);color:var(--vscode-button-secondaryForeground,#fff);cursor:pointer}
 button:disabled{opacity:.45;cursor:default}
+#node-menu{position:fixed;z-index:5;min-width:140px;max-height:calc(100vh - 8px);overflow:auto;padding:4px;background:var(--vscode-menu-background,#252526);color:var(--vscode-menu-foreground,#eee);border:1px solid var(--vscode-menu-border,var(--vscode-panel-border,#515e70));border-radius:5px;box-shadow:0 2px 9px var(--vscode-widget-shadow,#0005)}
+#node-menu button{display:block;width:100%;text-align:left;border:0;background:transparent;color:inherit}
+#node-menu button:hover,#node-menu button:focus-visible{outline:1px solid var(--vscode-menu-selectionBorder,transparent);background:var(--vscode-menu-selectionBackground,#094771);color:var(--vscode-menu-selectionForeground,#fff)}
 #scene{min-height:0;flex:1;overflow:hidden;touch-action:none;user-select:none;cursor:grab;background-image:radial-gradient(var(--vscode-panel-border,#485363) 1px,transparent 1px);background-size:16px 16px}
 .edge{fill:none;stroke:var(--vscode-charts-blue,#6ca9e9);stroke-width:1.5}
 .edge.control{stroke:var(--vscode-charts-orange,#cf9e63);stroke-dasharray:5 3}

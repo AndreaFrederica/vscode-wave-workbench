@@ -10,6 +10,7 @@ import type { SchematicGraph, SchematicNode } from "../shared/schematic";
 
 type SchematicView = {
   zoom: number;
+  vertical?: boolean;
   origin: { x: number; y: number };
   mode: "signals" | "modules" | "expanded";
   inside?: string;
@@ -47,6 +48,7 @@ const parent = document.querySelector<HTMLButtonElement>("#parent")!;
 const enter = document.querySelector<HTMLButtonElement>("#enter")!;
 const layoutMode = document.querySelector<HTMLSelectElement>("#trace-layout")!;
 const moduleView = document.querySelector<HTMLButtonElement>("#module-view")!;
+const nodeMenu = document.querySelector<HTMLDivElement>("#node-menu")!;
 let previousView = vscode.getState?.()?.view;
 let panelState: unknown;
 let baseGraph: SchematicGraph;
@@ -67,6 +69,7 @@ let loaded = false;
 let layoutGeneration = 0;
 let size = { width: 1, height: 1 };
 let zoom = 1;
+let vertical = false;
 let overviewBoxes: readonly ElkNode[] = [];
 let overviewFrames: readonly TraceFrame[] = [];
 let redrawFrames: (() => void) | undefined;
@@ -97,6 +100,7 @@ function svg<K extends keyof SVGElementTagNameMap>(
 }
 
 function updateViewport() {
+  if (!nodeMenu.hidden) nodeMenu.hidden = true;
   const width = Math.max(1, scene.clientWidth) / zoom;
   const height = Math.max(1, scene.clientHeight) / zoom;
   if (loaded && !navigation) scheduleViewSave();
@@ -118,6 +122,7 @@ function saveView() {
     panel: panelState,
     view: {
       zoom,
+      vertical,
       origin,
       mode:
         layoutMode.value === "expanded"
@@ -153,11 +158,11 @@ function scale(
   updateViewport();
 }
 
-function fitZoom() {
+function fitZoom({ width = 1, height = 1 }: Pick<ElkNode, "width" | "height"> = size) {
   return Math.min(
     1,
-    Math.max(1, scene.clientWidth) / size.width,
-    Math.max(1, scene.clientHeight) / size.height,
+    Math.max(1, scene.clientWidth) / width,
+    Math.max(1, scene.clientHeight) / height,
   );
 }
 
@@ -450,6 +455,79 @@ function select(node: SchematicNode, element: SVGGElement) {
     .filter(Boolean)
     .join(" · ");
   controls();
+}
+
+// The footer owns availability and dispatch for every diagram mode.
+function openNodeMenu(node: SchematicNode, element: SVGGElement, x: number, y: number) {
+  if (navigation) return;
+  select(node, element);
+  const actions = [source, wave, enter, drivers, loads].filter(button => !button.hidden && !button.disabled);
+  nodeMenu.hidden = true;
+  if (!actions.length) return;
+  const items = actions.map(action => {
+    const item = document.createElement("button");
+    item.setAttribute("role", "menuitem");
+    item.textContent = action.textContent;
+    item.tabIndex = -1;
+    item.onclick = () => {
+      nodeMenu.hidden = true;
+      element.focus({ preventScroll: true });
+      if (selected === node && !action.hidden) action.click();
+    };
+    return item;
+  });
+  nodeMenu.replaceChildren(...items);
+  nodeMenu.setAttribute("aria-label", node.label);
+  nodeMenu.hidden = false;
+  nodeMenu.style.left = `${Math.max(4, Math.min(x, innerWidth - nodeMenu.offsetWidth - 4))}px`;
+  nodeMenu.style.top = `${Math.max(4, Math.min(y, innerHeight - nodeMenu.offsetHeight - 4))}px`;
+  nodeMenu.onkeydown = event => {
+    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === "Escape") {
+      nodeMenu.hidden = true;
+      element.focus({ preventScroll: true });
+    } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+      const step = event.key === "ArrowUp" ? -1 : 1;
+      items[(index + step + items.length) % items.length].focus();
+    } else if (event.key === "Home") items[0].focus();
+    else if (event.key === "End") items[items.length - 1].focus();
+    else return;
+    event.preventDefault();
+  };
+  items[0].focus({ preventScroll: true });
+}
+
+nodeMenu.addEventListener("focusout", event => {
+  if (!(event.relatedTarget instanceof Node) || !nodeMenu.contains(event.relatedTarget)) nodeMenu.hidden = true;
+});
+document.addEventListener("pointerdown", event => {
+  if (!nodeMenu.hidden && !nodeMenu.contains(event.target as Node)) nodeMenu.hidden = true;
+});
+
+function layoutWireLabel(label: string) {
+  // ELK allocates a whole layer for edge labels. Wrap timing evidence before
+  // layout so a few callback descriptions cannot shrink the entire graph.
+  const lines: string[] = [];
+  const width = 30;
+  if (label.length <= width) return { text: label, width: label.length * 7 + 4, height: 15 };
+  for (const part of label.split(" · ")) {
+    let line = "";
+    for (const word of part.split(/\s+/)) {
+      if (line && line.length + word.length + 1 > width) {
+        lines.push(line);
+        line = "";
+      }
+      line = line ? `${line} ${word}` : word;
+    }
+    lines.push(line);
+  }
+  const visible = lines.slice(0, 4).map((line, index) =>
+    line.length > width || (index === 3 && lines.length > 4) ? line.slice(0, width - 1) + "…" : line);
+  return {
+    text: visible.join("\n"),
+    width: Math.max(...visible.map(line => line.length)) * 7 + 4,
+    height: visible.length * 15,
+  };
 }
 
 function layoutNode(node: SchematicNode): ElkNode {
@@ -900,15 +978,16 @@ async function render(
   const layoutGraph = async (
     model: SchematicGraph,
     boxes?: Map<string, ElkNode>,
+    down = false,
   ) =>
     elk
       ? elk.layout<ElkNode>({
           id: "design",
           layoutOptions: {
             "elk.algorithm": "layered",
-            "elk.direction": "RIGHT",
+            "elk.direction": down ? "DOWN" : "RIGHT",
             "elk.edgeRouting": "ORTHOGONAL",
-            "elk.layered.spacing.nodeNodeBetweenLayers": expanded ? "84" : "54",
+            "elk.layered.spacing.nodeNodeBetweenLayers": expanded ? "84" : down ? "30" : "54",
           },
           children: model.nodes.map(
             (node) => boxes?.get(node.id) ?? layoutNode(node),
@@ -918,9 +997,7 @@ async function render(
               id: String(index),
               sources: [fromPort ?? from],
               targets: [toPort ?? to],
-              labels: label
-                ? [{ text: label, width: label.length * 7 + 4, height: 15 }]
-                : undefined,
+              labels: label ? [layoutWireLabel(label)] : undefined,
             }),
           ),
         } satisfies ElkNode)
@@ -928,9 +1005,23 @@ async function render(
   const compound = expanded
     ? await layoutTraceFrames(graph, layoutGraph)
     : undefined;
-  const layout = compound?.layout ?? (await layoutGraph(graph));
+  // Short chains with timing labels can occupy a single, very wide row.
+  // Compare the two fits only on small signal graphs. A restored viewport
+  // must use its original direction for the saved coordinates to line up.
+  const canRotate = !expanded && !large && !portCount && graph.nodes.length <= 64 && graph.edges.length <= 96;
+  let down = canRotate && view?.vertical === true;
+  let layout = compound?.layout ?? (await layoutGraph(graph, undefined, down));
+  if (generation !== layoutGeneration) return;
+  if (canRotate && !view && fitZoom(layout) < 0.8 && (layout.width ?? 0) > scene.clientWidth) {
+    const alternative = await layoutGraph(graph, undefined, true);
+    if (fitZoom(alternative) > 1.2 * fitZoom(layout)) {
+      down = true;
+      layout = alternative;
+    }
+  }
   graph = compound?.graph ?? graph;
   if (generation !== layoutGeneration) return;
+  vertical = down;
   redrawTrace = undefined;
   canvas.hidden = !large;
   diagram.replaceChildren();
@@ -992,7 +1083,16 @@ async function render(
         x: label.x ?? 0,
         y: (label.y ?? 0) + 11,
       });
-      text.textContent = label.text ?? "";
+      if (label.text !== connection.label) {
+        const title = svg("title", {});
+        title.textContent = connection.label ?? "";
+        text.append(title);
+      }
+      for (const [line, value] of (label.text ?? "").split("\n").entries()) {
+        const span = svg("tspan", { x: label.x ?? 0, dy: line ? 15 : 0 });
+        span.textContent = value;
+        text.append(span);
+      }
       diagram.append(text);
     }
   }
@@ -1069,13 +1169,21 @@ async function render(
       element.append(pinElement);
     }
     element.onclick = () => select(node, element);
+    element.oncontextmenu = event => {
+      event.preventDefault();
+      openNodeMenu(node, element, event.clientX, event.clientY);
+    };
     if (node.kind === "module")
       element.ondblclick = () => {
         select(node, element);
         if (!enter.disabled) navigate("enter");
       };
     element.onkeydown = (event) => {
-      if (event.key === "Enter" || event.key === " ") {
+      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+        event.preventDefault();
+        const box = element.getBoundingClientRect();
+        openNodeMenu(node, element, box.left + box.width / 2, box.bottom);
+      } else if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
         select(node, element);
       }
@@ -1158,6 +1266,7 @@ drivers.onclick = () => navigate("follow", "drivers");
 loads.onclick = () => navigate("follow", "loads");
 
 async function drawGraph(view?: SchematicView) {
+  nodeMenu.hidden = true;
   const grouped = canGroup && layoutMode.value === "modules";
   const graph = grouped ? moduleTraceView(baseGraph, inside) : baseGraph;
   const generation = ++layoutGeneration;

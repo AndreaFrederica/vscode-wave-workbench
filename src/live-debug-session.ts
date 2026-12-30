@@ -34,7 +34,7 @@ import { uvmFactoryCreationMethods, uvmPhaseBreakpoint, uvmSequenceMethods, vcsS
   type RecordedUvmSequence, type UvmFactoryCreationEvent, type UvmFactorySourceLocation, type UvmLiveFactoryHistory, type UvmLiveFactorySnapshot, type UvmLivePhase, type UvmLiveSequence, type UvmLiveSequenceCatalog,
   type UvmSequenceThreadEvent } from "./verification-uvm-history";
 import type { Signal, WaveState } from "./shared/protocol";
-import { vcsDesignScope, vcsDesignSignal, type LiveCaptureCategory, type LiveDesignScope, type LiveWaveSelection } from "./shared/live-wave";
+import { maxVcsWatches, vcsDesignScope, vcsDesignSignal, type LiveCaptureCategory, type LiveDesignScope, type LiveWaveSelection } from "./shared/live-wave";
 import {
   executionRecordingSummary,
   simulatorWaveSummary,
@@ -2509,16 +2509,16 @@ export function createLiveDebugSession(
           vcs.signals ??
           (await vscode.window.showInputBox({
             prompt:
-              "Enter up to 64 fully qualified VCS signal paths, including the clock for clock stepping",
+              `Enter up to ${maxVcsWatches} fully qualified VCS signal paths, including the clock for clock stepping`,
             placeHolder: "tb.clk, tb.dut.q",
             validateInput: (input) => {
               const signals = paths(input);
               if (
                 !signals.length ||
-                signals.length > 64 ||
+                signals.length > maxVcsWatches ||
                 !signals.every(isVcsLiveSignal)
               )
-                return "Enter 1–64 fully qualified signal paths.";
+                return `Enter 1–${maxVcsWatches} fully qualified signal paths.`;
             },
           }));
         if (signals === undefined) return;
@@ -2606,7 +2606,7 @@ export function createLiveDebugSession(
       async (
         selected?: string,
         recording?: vscode.Uri,
-        followContinuations = false,
+        action: boolean | "report" = false,
       ) => {
         const session = latestSimulation;
         const viewer = getCurrent();
@@ -2647,16 +2647,26 @@ export function createLiveDebugSession(
             await showSignalTrace(
               viewer,
               signal,
-              "live",
+              action === "report" ? "liveReport" : "live",
               undefined,
               recording?.fsPath,
               undefined,
-              followContinuations,
+              action === true,
             );
         } catch (error) {
           report(error);
         }
       },
+    ),
+    vscode.commands.registerCommand(
+      "waveWorkbench.traceLiveReport",
+      (selected?: string, recording?: vscode.Uri) =>
+        vscode.commands.executeCommand(
+          "waveWorkbench.traceLiveSignal",
+          selected,
+          recording,
+          "report",
+        ),
     ),
     vscode.commands.registerCommand(
       "waveWorkbench.traceLiveContinuations",

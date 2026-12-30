@@ -5,7 +5,9 @@
 
 use serde::Serialize;
 use std::ffi::{c_char, c_void, CStr, CString};
-use wavebench_reader::independent::kdb::{InputPortSite, InputPortSource, Session as IndependentKdb};
+use wavebench_reader::independent::kdb::{
+    InputPortSite, InputPortSource, SelectedPortSite, Session as IndependentKdb,
+};
 
 enum PortExpressionSource {
     Unopened(String),
@@ -100,6 +102,11 @@ struct PortLink {
     line: i32,
 }
 
+enum ScannedLink {
+    Direct(PortLink),
+    Extension(serde_json::Value),
+}
+
 #[derive(Serialize)]
 struct PortGap {
     instance: String,
@@ -117,7 +124,7 @@ struct PortDeclaration {
 #[derive(Default)]
 struct PortScan {
     ports: Vec<PortDeclaration>,
-    links: Vec<serde_json::Value>,
+    links: Vec<ScannedLink>,
     gaps: Vec<PortGap>,
     expressions: Vec<PendingInputPort>,
 }
@@ -321,10 +328,10 @@ extern "C" fn port_link(
                 json!({"op":"repeat", "args":[extension_width, sign]}),
             )
         };
-        scan.links.push(json!({
+        scan.links.push(ScannedLink::Extension(json!({
             "to":to, "file":file, "line":line,
             "expression":{"operands":operands, "value":value},
-        }));
+        })));
     } else if unresolved_width > 0 {
         scan.expressions.push(PendingInputPort {
             source: PendingSource::IndexedBase(string(from_instance), string(from_signal)),
@@ -334,7 +341,7 @@ extern "C" fn port_link(
             width: unresolved_width as u64,
         });
     } else {
-        scan.links.push(serde_json::json!(PortLink {
+        scan.links.push(ScannedLink::Direct(PortLink {
             from: PortEndpoint {
                 instance: string(from_instance),
                 signal: string(from_signal),
@@ -433,17 +440,21 @@ fn scan_ports(instance: &str) -> Result<(PortScan, bool), String> {
     Ok((scan, status == 2))
 }
 impl NativeKdb {
-    pub fn packed_struct(&self, name: &str) -> Result<serde_json::Value, String> {
+    pub fn packed_struct(&mut self, name: &str) -> Result<serde_json::Value, String> {
         extern "C" fn leaf(user: *mut c_void, path: *const c_char, width: i32) {
             let leaves = unsafe { &mut *user.cast::<Vec<(String, i32)>>() };
             leaves.push((string(path), width));
         }
-        let name = CString::new(name).map_err(|_| "Invalid KDB hierarchy")?;
+        let query = CString::new(name).map_err(|_| "Invalid KDB hierarchy")?;
         let mut leaves: Vec<(String, i32)> = Vec::new();
         let status = unsafe {
-            wave_kdb_packed_struct(name.as_ptr(), leaf, (&mut leaves as *mut Vec<_>).cast())
+            wave_kdb_packed_struct(query.as_ptr(), leaf, (&mut leaves as *mut Vec<_>).cast())
         };
-        Ok(if status == 0 { serde_json::Value::Null } else { serde_json::json!(leaves) })
+        if status != 0 {
+            return Ok(serde_json::json!(leaves));
+        }
+        let layout = self.expression_reader().and_then(|reader| reader.packed_struct(name));
+        Ok(serde_json::json!(layout))
     }
 
     pub fn resolve(&mut self, name: &str) -> Result<serde_json::Value, String> {
@@ -467,7 +478,9 @@ impl NativeKdb {
 
     fn fill_packed_range(&mut self, location: &mut Location) {
         if location.line <= 0
-            || !matches!(location.kind.as_str(), "npiNet" | "npiReg" | "npiBitVar" | "npiPackedArrayVar" | "npiVarSelect")
+            || !matches!(location.kind.as_str(),
+                "npiNet" | "npiReg" | "npiBitVar" | "npiEnumNet" | "npiEnumVar" |
+                "npiPackedArrayVar" | "npiPackedArrayNet" | "npiVarSelect")
         {
             return;
         }
@@ -485,9 +498,60 @@ impl NativeKdb {
         }
     }
 
+    fn flatten_packed_endpoint(&mut self, endpoint: &mut PortEndpoint) {
+        let Some((base, _)) = endpoint.signal.split_once('[') else { return };
+        let name = format!("{}.{base}", endpoint.instance);
+        let Ok(locations) = lookup_locations(&name, "resolve") else { return };
+        let [location] = locations.as_slice() else { return };
+        if location.fullname != name || location.instance != endpoint.instance || location.line <= 0 {
+            return;
+        }
+        if let Some((signal, range)) = self.expression_reader().and_then(|reader| {
+            reader.packed_port_selection(
+                &endpoint.instance, &endpoint.signal, endpoint.range, &location.file, location.line as u32,
+            )
+        }) {
+            endpoint.signal = signal;
+            endpoint.range = Some(range);
+        }
+    }
+
     pub fn ports(&mut self, instance: &str) -> Result<serde_json::Value, String> {
         let (mut scan, truncated) = scan_ports(instance)?;
-        let mut links = scan.links;
+        let mut sites = Vec::new();
+        let mut links = Vec::with_capacity(scan.links.len());
+        for link in &mut scan.links {
+            match link {
+                ScannedLink::Direct(link) => {
+                    self.flatten_packed_endpoint(&mut link.from);
+                    self.flatten_packed_endpoint(&mut link.to);
+                    if !truncated && link.from.range.is_none() && link.to.range.is_none()
+                        && (link.from.signal.contains('[') || link.to.signal.contains('['))
+                    {
+                        sites.push((links.len(), SelectedPortSite {
+                            from: (&link.from.instance, &link.from.signal),
+                            to: (&link.to.instance, &link.to.signal),
+                            file: &link.file,
+                            line: link.line as u32,
+                        }));
+                    }
+                    links.push(serde_json::json!(link));
+                }
+                ScannedLink::Extension(link) => links.push(link.take()),
+            }
+        }
+        if !sites.is_empty() {
+            let (indices, queries): (Vec<_>, Vec<_>) = sites.into_iter().unzip();
+            if let Some(recovered) = self.expression_reader()
+                .and_then(|reader| reader.resolve_selected_ports(instance, &queries).ok())
+            {
+                for (index, link) in indices.into_iter().zip(recovered) {
+                    if let Some(link) = link {
+                        links[index] = link;
+                    }
+                }
+            }
+        }
         let mut constants = Vec::new();
         if !truncated && !scan.gaps.is_empty() {
             let gaps: Vec<_> = scan.gaps.iter().map(|gap|

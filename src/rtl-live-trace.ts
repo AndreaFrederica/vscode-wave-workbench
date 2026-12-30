@@ -13,13 +13,17 @@ import { isDeepStrictEqual } from "node:util";
 import { createGunzip, createGzip } from "node:zlib";
 import {
   hasWriteEventCoverage,
+  isDriverChangeMask,
   isExecutionEvent,
   isLocalOperandShapes,
   isStatementScopes,
+  indexExecutionTargets,
+  matchesDriverChangeMask,
   matchesNativeStatementSite,
   sampledUnpackedMember,
   waveformHash,
   type ExecutionEvent,
+  type ExecutionSignal,
   type LocalOperandShape,
   type NativeStatementSite,
   type readExecutionEvidence,
@@ -30,13 +34,13 @@ import {
 } from "./rtl-trace-observations";
 import type { Signal } from "./shared/protocol";
 import { project } from "./shared/signals";
-import { evaluateTraceValue, normalizeBits, traceInteger, type TraceOperand } from "./rtl-trace-values";
+import { evaluateTraceValue, normalizeBits, sliceTraceBits, traceInteger, type TraceOperand } from "./rtl-trace-values";
 import { parseAssertionExpression } from "./assertion-expression";
 import { associativeStringKey, constantLiveInteger, decodeLiveStringSample, liveStringKey, liveUnpackedOperands, sampledAssociativeMember,
   type LiveCollectionSamples } from "./live-unpacked-operands";
 import { packedCoordinateRange } from "./wave-compare-project";
 import type { TraceRuntimeInputs } from "./rtl-build-verification";
-import type { LiveWaveUpdate } from "./shared/live-wave";
+import { maxVcsWatches, type LiveWaveUpdate } from "./shared/live-wave";
 import { scaleSeconds } from "./shared/time";
 import { femtosecondsPerTick } from "./wave-time";
 import { LiveWaveHistory } from "./live-wave-history";
@@ -47,6 +51,8 @@ import { LiveExchanges, readExchange } from "./live-exchanges";
 import { LiveExchangeJournal } from "./live-exchange-journal";
 import { breakpointEdgeMatches } from "./shared/simulation-breakpoints";
 
+type TraceSample = Pick<LiveSnapshot, "tick" | "values" | "scale" | "valueChangeEvents">;
+
 export interface LiveSnapshot extends LiveCollectionSamples {
   schemaVersion?: 1;
   tick: string;
@@ -55,6 +61,10 @@ export interface LiveSnapshot extends LiveCollectionSamples {
   done: boolean;
   executionEvents?: boolean;
   valueChangeEvents?: boolean;
+  overrideEvents?: boolean;
+  driverSamples?: boolean;
+  driverChangeSamples?: boolean;
+  driverChangeMasks?: Record<string, string>;
   signalChangeBreakpoints?: boolean;
   signalConditionSamples?: boolean;
   dynamicValueChangeEvents?: boolean;
@@ -66,6 +76,7 @@ export interface LiveSnapshot extends LiveCollectionSamples {
   blockingCommitEvents?: boolean;
   dynamicSampling?: boolean;
   sampleCatalogue?: boolean;
+  watchLimit?: number;
   collectionReads?: boolean;
   depositSignals?: string[];
   statementDeposits?: boolean;
@@ -491,6 +502,8 @@ export function parseLiveLaunch(value: unknown): LiveLaunchOptions {
     ...(externalPushResume === undefined ? {} : { externalPushResume }) };
 }
 
+const legacyVcsWatches = 64;
+
 export function isVcsLiveSignal(signal: string) {
   return (
     signal.length <= 4096 &&
@@ -548,6 +561,8 @@ export function matchLiveExecution(
       recording.truncated
     )
       return "recordingCoverageIncomplete";
+    if (recording.observationCoverage.noPriorOverrides !== coverage.noPriorOverrides)
+      return "eventSequenceDiffers";
     return sequenceMatches(live.events);
   }
   const declared = recording.coverage.declared;
@@ -663,6 +678,7 @@ export class LiveTraceSession {
   private stepAtStatement = false;
   private lastStatementPause?: number;
   private snapshots: LiveSnapshot[] = [];
+  private uninterruptedValueCallbacks = true;
   private discardedSnapshots = 0;
   private breakpoint?: LiveBreakpoint;
   private breakHit?: LiveBreakpoint;
@@ -699,6 +715,7 @@ export class LiveTraceSession {
   ) => Promise<void>;
   private readonly sampleStarts = new Map<string, string>();
   private readonly sampleShapes = new Map<string, LocalOperandShape>();
+  private readonly driverChangeMasks = new Map<string, string>();
   private readonly waveListeners = new Set<() => void>();
   private state: "paused" | "running" | "stepping" | "exited" | "error" =
     "paused";
@@ -1086,6 +1103,9 @@ export class LiveTraceSession {
             typeof snapshot.executionEvents !== "boolean") ||
           (snapshot.valueChangeEvents !== undefined &&
             typeof snapshot.valueChangeEvents !== "boolean") ||
+          (snapshot.overrideEvents !== undefined && typeof snapshot.overrideEvents !== "boolean") ||
+          (snapshot.driverSamples !== undefined && typeof snapshot.driverSamples !== "boolean") ||
+          (snapshot.driverChangeSamples !== undefined && typeof snapshot.driverChangeSamples !== "boolean") ||
           (snapshot.statementEntryEvents !== undefined &&
             typeof snapshot.statementEntryEvents !== "boolean") ||
           (snapshot.interactiveStatements !== undefined && (typeof snapshot.interactiveStatements !== "boolean" ||
@@ -1100,6 +1120,8 @@ export class LiveTraceSession {
             typeof snapshot.dynamicSampling !== "boolean") ||
           (snapshot.sampleCatalogue !== undefined &&
             typeof snapshot.sampleCatalogue !== "boolean") ||
+          (snapshot.watchLimit !== undefined &&
+            (!vcs || !Number.isSafeInteger(snapshot.watchLimit) || snapshot.watchLimit < 1)) ||
           (snapshot.collectionReads !== undefined &&
             (typeof snapshot.collectionReads !== "boolean" || (vcs && snapshot.collectionReads))) ||
           (snapshot.timeBreakpoints !== undefined &&
@@ -1136,6 +1158,13 @@ export class LiveTraceSession {
           )
         )
           throw Error("Invalid live simulation reply.");
+        if (vcs) {
+          const limit = Math.min(snapshot.watchLimit ?? legacyVcsWatches, maxVcsWatches);
+          if (this.snapshot && this.snapshot.watchLimit !== snapshot.watchLimit)
+            throw Error("The VCS watch limit changed during the session.");
+          if (vcs.signals.length > limit || Object.keys(snapshot.values).length > limit)
+            throw Error(`This VCS probe supports up to ${limit} sampled signals.`);
+        }
         if (snapshot.nextEventOrdinal !== undefined &&
             (!Number.isSafeInteger(snapshot.nextEventOrdinal) || snapshot.nextEventOrdinal !== this.nextEventOrdinal))
           throw Error("The next execution event ordinal does not match the live stream.");
@@ -1203,6 +1232,17 @@ export class LiveTraceSession {
         )
           throw Error("Simulation time moved backwards.");
         const { tick, values } = snapshot;
+        const masks = snapshot.driverChangeMasks;
+        if (masks !== undefined) {
+          if (!vcs || !snapshot.driverChangeSamples || !masks || typeof masks !== "object" || Array.isArray(masks))
+            throw Error("Invalid VCS driver change coverage.");
+          for (const [name, mask] of Object.entries(masks)) {
+            if (!isDriverChangeMask(mask) || !Object.hasOwn(values, name) ||
+                mask.length !== values[name].length || this.driverChangeMasks.has(name))
+              throw Error("Invalid VCS driver change mask for " + name);
+            this.driverChangeMasks.set(name, mask);
+          }
+        }
         const shapes: unknown = frame.snapshot.sampleShapes;
         if (vcs && shapes !== undefined) {
           const widths = Object.fromEntries(Object.entries(values).map(([name, bits]) => [name, bits.length]));
@@ -1264,6 +1304,7 @@ export class LiveTraceSession {
         this.snapshot = snapshot;
         for (const name of Object.keys(values))
           if (!this.sampleStarts.has(name)) this.sampleStarts.set(name, tick);
+        if (!snapshot.valueChangeEvents) this.uninterruptedValueCallbacks = false;
         this.waveHistory.push({ tick, values });
         if (this.snapshots.at(-1)?.tick === snapshot.tick)
           this.snapshots[this.snapshots.length - 1] = snapshot;
@@ -1533,10 +1574,10 @@ export class LiveTraceSession {
     if (
       vcs &&
       (!vcs.signals.length ||
-        vcs.signals.length > 64 ||
+        vcs.signals.length > maxVcsWatches ||
         !vcs.signals.every(isVcsLiveSignal))
     )
-      throw Error("Choose 1–64 fully qualified VCS signal paths.");
+      throw Error(`Choose 1–${maxVcsWatches} fully qualified VCS signal paths.`);
     if (
       vcs?.statementScopes &&
       (vcs.statementScopes.length > 16 ||
@@ -1619,7 +1660,9 @@ export class LiveTraceSession {
       checkpoint ? checkpoint.nextExternalOrdinal : undefined,
     );
     session.sourceWorkingDirectory = checkpoint ? checkpoint.sourceWorkingDirectory : undefined;
-    if (!vcs && (retainExecutionHistory || checkpoint && checkpoint.replayHistory))
+    // A VCS slot may carry many ordered callbacks even when no net changed.
+    // Keep them addressable for as long as the corresponding waves can be read.
+    if (vcs || retainExecutionHistory || checkpoint?.replayHistory)
       session.executionHistory = new LiveExecutionHistory();
     try {
       const initial = await session.request("current");
@@ -1760,6 +1803,9 @@ export class LiveTraceSession {
         signalConditionSamples: snapshot?.signalConditionSamples === true,
         dynamicValueChangeEvents: snapshot?.dynamicValueChangeEvents === true,
         valueChangeEvents: snapshot?.valueChangeEvents === true,
+        ...(snapshot?.overrideEvents && { overrideEvents: true }),
+        ...(snapshot?.driverSamples && { driverSamples: true }),
+        ...(snapshot?.driverChangeSamples && { driverChangeSamples: true }),
         nbaCommitEvents:
           snapshot?.nbaCommitEvents === true ||
           (!this.vcs && this.supportsExecutionEvents()),
@@ -1767,6 +1813,7 @@ export class LiveTraceSession {
         blockingCommitEvents: snapshot?.blockingCommitEvents === true,
         dynamicSampling: Boolean(this.vcs && snapshot?.dynamicSampling),
         sampleCatalogue: Boolean(this.vcs && snapshot?.sampleCatalogue),
+        ...(this.vcs && { watchLimit: this.vcsWatchLimit }),
         depositSignals: snapshot?.depositSignals?.filter(signal => liveDepositElementPresent(snapshot, signal)) ?? [],
         depositRanges: snapshot?.depositRanges ?? {},
         forceSignals: this.statementSnapshot ? [] : this.snapshot?.forceSignals ?? [],
@@ -1798,12 +1845,34 @@ export class LiveTraceSession {
 
   committedSnapshot() { return this.snapshot; }
 
+  retainedTraceStart() { return this.waveHistory.startTick ?? this.snapshots[0]?.tick; }
+
+  async rangeTraceEnd(to: unknown, operation: AbortSignal) {
+    const end = this.snapshot?.tick;
+    if (this.discardedSnapshots && end && typeof to === "string" && /^\d{1,20}$/.test(to) &&
+        BigInt(to) < BigInt(end) && this.waveHistory.startTick !== undefined) {
+      const page = await this.readWavePage(BigInt(to), BigInt(end), 1, operation);
+      return page.samples[0]?.tick ?? end;
+    }
+    return end;
+  }
+
   sampledDeclarationShapes(): ReadonlyMap<string, LocalOperandShape> {
     return this.vcs ? this.sampleShapes : new Map(Object.entries(this.snapshot?.sampleShapes ?? {}));
   }
 
   get backend() {
     return this.vcs ? "vcs" : "harness";
+  }
+
+  private get vcsWatchLimit() {
+    return Math.min(this.snapshot?.watchLimit ?? legacyVcsWatches, maxVcsWatches);
+  }
+
+  vcsWatches(includeDynamic: boolean) {
+    if (!this.vcs) return;
+    const signals = includeDynamic ? [...this.vcs.signals, ...this.dynamicallySampled] : this.vcs.signals;
+    return { signals, limit: this.vcsWatchLimit };
   }
 
   async saveCheckpoint(directory: string, shareOutput = false, breakpoints?: LiveCheckpointBreakpoints,
@@ -2030,8 +2099,25 @@ export class LiveTraceSession {
     if (this.events.length <= LIVE_EXECUTION_BUFFER_LIMIT) return;
     const oldest = this.events.shift()!;
     if (this.executionHistory) {
-      this.executionHistory.append({ event: oldest, statement: this.statementSamples.get(oldest.ordinal) });
-    } else {
+      const archived = this.executionHistory.length;
+      try {
+        this.executionHistory.append({ event: oldest, statement: this.statementSamples.get(oldest.ordinal) });
+      } catch (error) {
+        // VCS can keep running with the in-memory tail. Checkpoint replay,
+        // in contrast, requires a continuous history.
+        if (!this.vcs) throw error;
+        const history = this.executionHistory;
+        this.executionHistory = undefined;
+        this.discardedEvents += archived;
+        this.log(`Live execution history is limited to the last ${LIVE_EXECUTION_BUFFER_LIMIT} events. ${error}`);
+        try {
+          history.dispose();
+        } catch (cleanupError) {
+          this.log(`Could not remove the live execution archive. ${cleanupError}`);
+        }
+      }
+    }
+    if (!this.executionHistory) {
       this.discardedThrough = oldest.tick;
       this.discardedEvents++;
     }
@@ -2365,55 +2451,95 @@ export class LiveTraceSession {
     end: string,
     responseLimit = 256,
     statementSites: readonly NativeStatementSite[] = [],
+    verifyOverridePrefix = false,
+  ) {
+    return this.executionWindows([{ instance, signal, statementSites, verifyOverridePrefix }], start, end, responseLimit)[0];
+  }
+
+  executionWindows(
+    targets: readonly (ExecutionSignal & {
+      statementSites?: readonly NativeStatementSite[];
+      verifyOverridePrefix?: boolean;
+    })[],
+    start: string,
+    end: string,
+    responseLimit = 256,
   ) {
     const first = BigInt(start);
     const last = BigInt(end);
-    const name = instance + "." + signal;
-    const changeStart = this.dynamicChangeStarts.get(name);
-    const valueChangeEvents =
-      this.snapshot?.valueChangeEvents === true &&
-      Object.hasOwn(this.snapshot.values, name) &&
-      (!this.dynamicallySampled.has(name) || (changeStart !== undefined && first > changeStart));
-    const statementScope = !!(valueChangeEvents && this.snapshot?.statementEntryEvents &&
-      !this.snapshot.executionEvents && this.nativeStatementScopes?.has(instance));
-    const matching: ExecutionEvent[] = [];
-    let matched = 0;
-    for (const { event } of this.recordedExecution(first, last)) {
-      if (
-        ((event.instance === instance &&
-          (event.kind !== "assignment-entered" || event.signal !== undefined ||
-            (statementScope && matchesNativeStatementSite(event, statementSites, this.runInputs.workingDirectory))) &&
-          (event.signal === undefined || event.signal === signal)) ||
-          event.interfaceAccesses?.some(
-            (access) =>
-              access.instance === instance && access.signal === signal,
-          ))
-      ) {
-        matched++;
-        matching.push(event);
-        if (matching.length > responseLimit) matching.shift();
+    if (!targets.length) return [];
+    const windows = targets.map(target => {
+      const name = target.instance + "." + target.signal;
+      const changeStart = this.dynamicChangeStarts.get(name);
+      const valueChangeEvents =
+        this.snapshot?.valueChangeEvents === true &&
+        Object.hasOwn(this.snapshot.values, name) &&
+        (!this.dynamicallySampled.has(name) || (changeStart !== undefined && first > changeStart));
+      const driverChangeMask = valueChangeEvents && this.snapshot?.driverSamples && !this.snapshot.driverChangeSamples
+        ? "0".repeat(this.snapshot.values[name].length)
+        : this.driverChangeMasks.get(name);
+      const statementScope = !!(valueChangeEvents && this.snapshot?.statementEntryEvents &&
+        !this.snapshot.executionEvents && this.nativeStatementScopes?.has(target.instance));
+      const noPriorOverrides = target.verifyOverridePrefix && valueChangeEvents && this.snapshot?.overrideEvents &&
+        !this.dynamicallySampled.has(name) && !this.missingOrdinals && this.discardedThrough === undefined;
+      return {
+        target, valueChangeEvents, driverChangeMask, statementScope, noPriorOverrides,
+        events: [] as ExecutionEvent[], matched: 0,
+      };
+    });
+    const index = indexExecutionTargets(windows, (event, { statementScope, target }) =>
+      statementScope && matchesNativeStatementSite(event, target.statementSites ?? [], this.runInputs.workingDirectory));
+    const checkPrefix = first > 0n && windows.some(window => window.noPriorOverrides);
+    for (const { event } of this.recordedExecution(checkPrefix ? 0n : first, last)) {
+      // Prefix events prove whether a force was already active. They do not
+      // count against the result limit of any signal in the requested window.
+      if (checkPrefix && BigInt(event.tick) < first) {
+        if (event.signal !== undefined && (event.kind === "signal-forced" || event.kind === "signal-released"))
+          for (const window of index.forSignal({ instance: event.instance, signal: event.signal }) ?? [])
+            window.noPriorOverrides = false;
+        continue;
+      }
+      for (const window of index.forEvent(event) ?? []) {
+        const { target, driverChangeMask } = window;
+        if (driverChangeMask && event.instance === target.instance && event.signal === target.signal &&
+            (event.kind === "signal-value-changed" || event.kind === "contention-sampled") &&
+            !matchesDriverChangeMask(event, driverChangeMask))
+          throw Error("Driver callback does not match the registered signal bits.");
+        window.matched++;
+        window.events.push(event);
+        if (window.events.length > responseLimit) window.events.shift();
       }
     }
-    return {
-      events: matching,
+    return windows.map(({ events, matched, valueChangeEvents, driverChangeMask, statementScope, noPriorOverrides }) => ({
+      events,
       coverage: {
         available: this.supportsExecutionEvents() || valueChangeEvents,
         ...(valueChangeEvents ? { valueChangeEvents } : {}),
+        ...(valueChangeEvents && this.snapshot?.overrideEvents && { overrideEvents: true }),
+        ...(noPriorOverrides && { noPriorOverrides: true as const }),
+        ...(valueChangeEvents && this.snapshot?.driverSamples && { driverSamples: true }),
+        ...(valueChangeEvents && this.snapshot?.driverChangeSamples && { driverChangeSamples: true }),
+        ...(valueChangeEvents && driverChangeMask && { driverChangeMask }),
         ...(statementScope
           ? { statementScope: true as const } : {}),
         missingOrdinals: this.missingOrdinals,
         olderEventsDiscarded:
           this.discardedThrough !== undefined &&
           BigInt(this.discardedThrough) >= first,
-        responseOmitted: matched - matching.length,
+        responseOmitted: matched - events.length,
       },
-    };
+    }));
   }
 
   sampledPath(name: string, aliases: readonly string[]) {
     if (this.sampleStarts.has(name)) return name;
     const matches = aliases.filter((alias) => this.sampleStarts.has(alias));
     return matches.length === 1 ? matches[0] : name;
+  }
+
+  sampledAt(name: string, tick: string) {
+    const first = this.sampleStarts.get(name);
+    return first !== undefined && BigInt(first) <= BigInt(tick);
   }
 
   compiledWriteProbes(instance: string, signal: string) {
@@ -2424,55 +2550,112 @@ export class LiveTraceSession {
     return this.writeProbeIds?.has(statementId);
   }
 
+  // VCS need not stop at every tick. Between retained slot ends an earlier
+  // observation is valid only with uninterrupted callbacks and no intervening
+  // event. Do not insert an extra snapshot or a synthetic transition.
+  private heldTraceSample(tick: bigint, signals: ReadonlyMap<number, string>, snapshots: readonly TraceSample[]) {
+    if (!this.vcs || this.missingOrdinals || !this.snapshot?.valueChangeEvents) return;
+    const index = snapshots.findIndex(sample => BigInt(sample.tick) > tick);
+    if (index < 1) return;
+    const earlier = snapshots[index - 1];
+    const later = snapshots[index];
+    const start = BigInt(earlier.tick);
+    if (!earlier.valueChangeEvents || !later.valueChangeEvents ||
+        (this.discardedThrough !== undefined && BigInt(this.discardedThrough) > start) ||
+        !this.recordedExecution(start + 1n, tick).next().done) return;
+    const watched = new Set(this.vcs.signals);
+    let sampled = false;
+    for (const signal of signals.values()) {
+      if (!Object.hasOwn(earlier.values, signal)) continue;
+      const dynamic = this.dynamicChangeStarts.get(signal);
+      if (!watched.has(signal) && (dynamic === undefined || dynamic > start)) return;
+      sampled = true;
+    }
+    if (sampled) return { earlier, nextTick: later.tick };
+  }
+
+  async traceWindow(signals: ReadonlyMap<number, string>, operation: AbortSignal, tick?: string, historyStart?: string) {
+    operation.throwIfAborted();
+    const current = this.snapshot;
+    if (!current || !this.discardedSnapshots || this.waveHistory.startTick === undefined) return;
+    if (tick !== undefined && !/^\d{1,20}$/.test(tick)) throw Error("Invalid live trace tick.");
+    if (historyStart !== undefined && !/^\d{1,20}$/.test(historyStart))
+      throw Error("The requested history is outside the live simulation window.");
+    const end = BigInt(tick ?? current.tick);
+    const start = historyStart === undefined ? undefined : BigInt(historyStart);
+    if (start !== undefined && start >= BigInt(this.snapshots[0].tick) && start <= end) return;
+    const history = this.waveHistory;
+    const names = [...new Set(signals.values())].filter(name => this.sampleStarts.has(name));
+    const { samples, limited } = await history.traceWindow(end, start, names, operation);
+    if (current !== this.snapshot || history !== this.waveHistory)
+      throw Error("The live simulation changed during trace.");
+    const snapshots = samples.map(sample => ({
+      ...sample, scale: current.scale, valueChangeEvents: this.uninterruptedValueCallbacks,
+    }));
+    return { snapshots, limited };
+  }
+
   observations(
     signals: ReadonlyMap<number, string>,
-    historyStart = this.snapshots[0]?.tick,
+    historyStart?: string,
     signedness?: ReadonlyMap<number, boolean>,
     bindings?: ReadonlyMap<number, Signal>,
     tick?: string,
     root?: number,
-    packedRoot?: { width: number; bit: number },
-  ): Awaited<ReturnType<typeof readTraceObservations>> {
+    packedRoot?: { width: number; bit?: number },
+    archive?: { snapshots: readonly TraceSample[]; limited: boolean },
+  ): Awaited<ReturnType<typeof readTraceObservations>> & {
+    heldSample?: { fromTick: string; nextSnapshotTick: string };
+  } {
     if (tick !== undefined && !/^\d{1,20}$/.test(tick))
       throw Error("Invalid live trace tick.");
-    const current =
-      tick === undefined
+    const snapshots = archive?.snapshots ?? this.snapshots;
+    const automaticSearchLimited = historyStart === undefined && archive?.limited;
+    historyStart ??= snapshots[0]?.tick;
+    const position = tick === undefined ? undefined : BigInt(tick);
+    const exact =
+      position === undefined
         ? this.snapshot
-        : this.snapshots.find(
-            (snapshot) => BigInt(snapshot.tick) === BigInt(tick),
-          );
+        : snapshots.find(snapshot => BigInt(snapshot.tick) === position);
+    const held = !exact && position !== undefined ? this.heldTraceSample(position, signals, snapshots) : undefined;
+    const current = exact ?? held?.earlier;
     if (tick !== undefined && !current)
       throw Error("The requested tick has no retained live snapshot.");
     if (
       !current ||
       !historyStart ||
       !/^\d{1,20}$/.test(historyStart) ||
-      BigInt(historyStart) > BigInt(current.tick)
+      BigInt(historyStart) > (position ?? BigInt(current.tick))
     )
       throw Error(
         "The requested history is outside the live simulation window.",
       );
     const requested = BigInt(historyStart);
-    const first = BigInt(this.snapshots[0].tick);
+    const first = BigInt(snapshots[0].tick);
     const lower = requested > first ? requested : first;
     const cursor = current;
-    const historyTruncated = requested < first && this.discardedSnapshots > 0;
+    const end = position ?? BigInt(current.tick);
+    const historyTruncated = requested < first && (archive ? archive.limited : this.discardedSnapshots > 0);
     function observe(
       signal: number,
       watchedSignal: string,
-      snapshots: readonly LiveSnapshot[],
       binding?: Signal,
       packedWidth?: number,
     ): Awaited<
       ReturnType<typeof readTraceObservations>
     >["observations"][number] {
       const selection = tracePackedSelection(binding);
-      const liveValue = (snapshot: LiveSnapshot) => {
+      const liveValue = (snapshot: TraceSample) => {
         const raw = Object.hasOwn(snapshot.values, watchedSignal)
           ? snapshot.values[watchedSignal]
           : undefined;
         if (packedWidth !== undefined && raw?.length !== packedWidth) return undefined;
         if (!binding || binding.real) return raw;
+        if (packedWidth !== undefined && !selection.projected && binding.width !== packedWidth) {
+          if (!selection.range || Math.abs(selection.range[0] - selection.range[1]) + 1 !== binding.width)
+            return undefined;
+          return sliceTraceBits(raw, [packedWidth - 1, 0], ...selection.range);
+        }
         return project(
           normalizeBits(raw, binding.sourceWidth ?? binding.width),
           binding,
@@ -2482,7 +2665,7 @@ export class LiveTraceSession {
       let initial: typeof previous;
       const history: { tick: string; value: string }[] = [];
       for (const snapshot of snapshots) {
-        if (BigInt(snapshot.tick) > BigInt(cursor.tick)) break;
+        if (BigInt(snapshot.tick) > end) break;
         const value = liveValue(snapshot);
         if (value === undefined || value === previous?.value) continue;
         previous = { tick: snapshot.tick, value };
@@ -2517,36 +2700,39 @@ export class LiveTraceSession {
     }
     const archiveRoot = root === undefined ? undefined : bindings?.get(root);
     // A reference dump can store a row separately while the simulator samples the entire declaration.
-    const rootBinding = packedRoot && archiveRoot ? {
+    const rootBinding = packedRoot?.bit !== undefined && archiveRoot ? {
       ...archiveRoot,
       sourceWidth: packedRoot.width,
       bitOffset: packedRoot.bit,
       packedRange: [packedRoot.width - 1, 0] as [number, number],
     } : archiveRoot;
     const observations = Array.from(signals, ([signal, waveformSignal]) =>
-      observe(signal, waveformSignal, this.snapshots,
+      observe(signal, waveformSignal,
         signal === root ? rootBinding : bindings?.get(signal),
         signal === root ? packedRoot?.width : undefined),
     );
     const rootSignal = root === undefined ? undefined : signals.get(root);
+    const sourceWidth = packedRoot?.width ?? rootBinding?.sourceWidth;
     const wholeRoot =
       root !== undefined &&
       rootSignal &&
-      rootBinding?.bitOffset !== undefined &&
-      rootBinding.sourceWidth
-        ? observe(root, rootSignal, this.snapshots, {
+      rootBinding && sourceWidth &&
+      (rootBinding.bitOffset !== undefined || rootBinding.width !== sourceWidth)
+        ? observe(root, rootSignal, {
             ...rootBinding,
-            width: rootBinding.sourceWidth,
+            width: sourceWidth,
+            ...(packedRoot && { packedRange: [sourceWidth - 1, 0] as [number, number] }),
             bitOffset: undefined,
             sourceWidth: undefined,
           }, packedRoot?.width)
         : undefined;
     return {
-      tick: current.tick,
+      tick: end.toString(),
       historyStart: lower.toString(),
-      historyEnd: current.tick,
+      historyEnd: end.toString(),
+      ...(held && { heldSample: { fromTick: current.tick, nextSnapshotTick: held.nextTick } }),
       scale: current.scale,
-      automaticSearchLimited: undefined,
+      automaticSearchLimited: automaticSearchLimited || undefined,
       observations,
       ...(wholeRoot ? { wholeRoot } : {}),
     };
@@ -3048,6 +3234,8 @@ export class LiveTraceSession {
       throw Error("Enter a fully qualified VCS signal path.");
     if (Object.hasOwn(snapshot.values, name))
       return this.status();
+    if (Object.keys(snapshot.values).length >= this.vcsWatchLimit)
+      throw Error(`This VCS probe supports up to ${this.vcsWatchLimit} sampled signals.`);
     if (this.waiting) throw Error("A live simulation request is pending.");
     this.dynamicallySampled.add(name);
     try {
@@ -3306,10 +3494,13 @@ export class LiveTraceSession {
     if (this.waiting)
       return Promise.reject(Error("A live simulation request is pending."));
     return new Promise((resolve, reject) => {
+      // VCS loads the design and initializes its PLI libraries before it can
+      // return the first snapshot. Subsequent commands use the interactive limit.
+      const startingVcs = this.vcs && command === "current";
       const timeout = setTimeout(() => {
         this.fail(Error("The live simulation timed out."));
         this.dispose();
-      }, fileReply === undefined ? 5000 : 60000);
+      }, fileReply || startingVcs ? 60000 : 5000);
       const settle = () => {
         clearTimeout(timeout);
         this.waiting = undefined;

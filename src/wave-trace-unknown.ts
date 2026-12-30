@@ -709,18 +709,24 @@ export async function* unknownOnsets(
   if (!descriptor.supported || descriptor.real)
     throw Error("Choose a dumped digital signal.");
   const ordered = source.meta.supportsOrderedHistory === true;
+  const events = readSignalEvents(source, descriptor, seed, end, operation, ordered);
+  yield* unknownOnsetsFromEvents(events, descriptor, begin, ordered, resumeFrom, state, byBit);
+}
+
+export async function* unknownOnsetsFromEvents(
+  events: AsyncIterable<[bigint, string]>,
+  descriptor: Signal,
+  begin: bigint,
+  ordered: boolean,
+  resumeFrom: UnknownOnsetPosition | undefined,
+  state: "x" | "z",
+  byBit: boolean,
+) {
   const bitOrders = byBit && ordered && descriptor.width > 1 ? new Uint32Array(descriptor.width) : undefined;
   let previous: string | undefined;
   let lastTick: bigint | undefined;
   let order = 0;
-  for await (const [tick, raw] of readSignalEvents(
-    source,
-    descriptor,
-    seed,
-    end,
-    operation,
-    ordered,
-  )) {
+  for await (const [tick, raw] of events) {
     const value = digitalValue(raw, descriptor);
     if (byBit && value === previous) continue;
     if (tick !== lastTick) {

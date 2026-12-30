@@ -14,12 +14,18 @@ import { backendPlan, isWaveform, type WaveBackend } from "./backend-selection";
 import { loadDecoderProfiles } from "./decoder-config";
 import { type DecoderInstance } from "./decoder-runtime/types";
 import { serveWaveMcp } from "./mcp";
-import { isAnalysisTool } from "./wave-analysis";
+import { isAnalysisTool, type TraceHost } from "./wave-analysis";
+import { createWaveMcp, isWaveMcpTool } from "./wave-mcp";
 import { editWaveView } from "./wave-view-tools";
 import { createComparisonRunner } from "./wave-compare-run";
 import { createComparisonTracer } from "./wave-divergence";
 import { scanDutPorts } from "./wave-dut-boundary";
 import { findWaveEvent } from "./wave-find-event";
+import { isDigitalQuery, runDigitalQuery } from "./wave-query-tools";
+import { runWaveDiff } from "./wave-run-diff";
+import { convertToFst } from "./wave-convert-fst";
+import { presentWaveTrace, traceFirstDifference } from "./wave-diff-trace";
+import { waveToolTask } from "./wave-tasks";
 import {
   decoderVerificationResult,
   verificationEventsTool,
@@ -82,6 +88,21 @@ function isLiveTool(name: string) {
 
 type VSCodeApi = typeof vscode;
 
+async function closeManagedPane(api: VSCodeApi, viewer: Viewer) {
+  if (viewer.disposed || viewer.document.dirty) return;
+  // Let VS Code finish the editor-group layout before closing the next pane.
+  const tab = api.window.tabGroups?.all.flatMap(group => group.tabs).find(({ input }) =>
+    input instanceof api.TabInputCustom &&
+    input.viewType === "waveWorkbench.viewer" &&
+    input.uri.fsPath === viewer.uri.fsPath,
+  );
+  if (tab) {
+    if (!tab.isDirty) await api.window.tabGroups.close(tab, true);
+  } else {
+    viewer.panel.dispose();
+  }
+}
+
 export function registerWaveForegroundTools(
   vscode: VSCodeApi,
   {
@@ -92,9 +113,12 @@ export function registerWaveForegroundTools(
     trackTask,
     viewers,
     createAnalysisTools,
+    presentationContext,
+    traceHost,
     handleLiveTool,
     openKdbSource,
     showWaveSchematic,
+    showTracePresentation,
     showModuleSchematic,
     openWaveform,
     openProject,
@@ -114,6 +138,8 @@ export function registerWaveForegroundTools(
     trackTask: TrackTask;
     viewers: Set<Viewer>;
     createAnalysisTools: WaveAnalysis["tools"];
+    presentationContext: WaveAnalysis["presentationContext"];
+    traceHost: TraceHost;
     handleLiveTool: ReturnType<typeof createLiveDebugSession>["handleTool"];
     openKdbSource: ReturnType<
       typeof createWaveSourceNavigation
@@ -121,6 +147,7 @@ export function registerWaveForegroundTools(
     showWaveSchematic: ReturnType<
       typeof createWaveSchematics
     >["showWaveSchematic"];
+    showTracePresentation: ReturnType<typeof createWaveSchematics>["showTracePresentation"];
     showModuleSchematic: ReturnType<
       typeof createWaveSchematics
     >["showModuleSchematic"];
@@ -158,11 +185,71 @@ export function registerWaveForegroundTools(
           ? [...viewers].find((viewer) => viewer.uri.fsPath === filename)
           : getCurrent(),
       );
-      const comparison = createComparisonRunner(
-        context,
-        (filename) => vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(filename)),
-        (message) => output.append(message),
-      );
+      const configFor = (filename: string) =>
+        vscode.workspace.getConfiguration("waveWorkbench", vscode.Uri.file(filename));
+      const log = (message: string) => output.append(message);
+      const waveMcp = createWaveMcp({
+        workspace, traceHost, createBackend: createIndependentBackend,
+        verdiHome: file => configFor(file).get<string>("verdiHome"),
+        waveMcpPython: () => configFor(workspace).get<string>("waveMcpPython"),
+        runDiff: (args, signal) => runWaveDiff("wave_diff", args, workspace, context, configFor, log, signal, true),
+        views: {
+          async open(filename, index, signal) {
+            if (!isWaveform(filename) || !fs.existsSync(filename))
+              throw Error("Waveform not found: " + filename);
+            let close: (() => Promise<void>) | undefined;
+            try {
+              const viewer = await openWaveform(filename, {
+                column: index === 1 ? vscode.ViewColumn.Beside : undefined,
+                preserveFocus: true,
+                keepExistingColumn: true,
+                signal,
+                onOpened(viewer, created) {
+                  if (!created && !viewer.closeAfterTcl) return;
+                  viewer.closeAfterTcl = undefined;
+                  const release = () => closeManagedPane(vscode, viewer);
+                  close = async () => {
+                    // A Tcl close command needs its owning interpreter until
+                    // it can return the result to its caller.
+                    if (viewer.running) viewer.closeAfterTcl = release;
+                    else await release();
+                  };
+                  if (signal.aborted) {
+                    void close().catch(error => log(String(error)));
+                    close = undefined;
+                  }
+                },
+              });
+              signal.throwIfAborted();
+              if (!viewer || viewer.disposed || !viewer.meta)
+                throw Error(viewer?.openError ?? "Unable to read waveform: " + filename);
+              return {
+                waveform: viewer.uri.fsPath, backend: viewer.backend, meta: viewer.meta,
+                snapshot: () => viewer.document.view ?? viewer.document.savedView,
+                ui: async (action, args) => {
+                  if (!viewer.panel.visible) viewer.panel.reveal(undefined, true);
+                  return viewer.ui(action, args);
+                },
+                isOpen: () => !viewer.disposed && !viewer.backend.closed,
+                canClose: () => !viewer.document.dirty, close,
+              };
+            } catch (error) {
+              await close?.();
+              throw error;
+            }
+          },
+          annotate(id, title, annotations) {
+            output.appendLine(`[${title || id}]`);
+            for (const note of annotations) {
+              output.appendLine(`${note.timestamp} ${note.confidence ?? ""} ${note.markdown}`);
+              for (const item of note.evidence ?? []) output.appendLine(item);
+            }
+            output.show(true);
+          },
+        },
+      });
+      context.subscriptions.push(waveMcp);
+      const comparison = createComparisonRunner(context, configFor, log);
       const traceComparison = createComparisonTracer<Viewer>(
         (file) => /\.waveproj$/i.test(file) ? openProject(file) : openWaveform(file),
         (source, args, operation) => analysisTools(
@@ -183,30 +270,14 @@ export function registerWaveForegroundTools(
           args: Record<string, unknown>,
           operation: AbortSignal,
         ) => {
-          const labels = {
-            wave_open: "打开波形",
-            wave_clip: "截取波形",
-            wave_export: "导出波形",
-            wave_tcl: "执行波形 Tcl",
-            wave_schematic: "读取原理图",
-            wave_save_project: "保存波形工程",
-          };
-          if (name === "wave_list") return handler(name, args, operation);
-          const filename =
-            name === "wave_open"
-              ? args.path
-              : (args.waveform ?? getCurrent()?.uri.fsPath);
-          return trackTask(
-            labels[name] ?? name,
-            typeof filename === "string"
-              ? path.resolve(workspace, filename)
-              : undefined,
-            () => handler(name, args, operation),
-          );
+          if (name === "wave_list" || name === "wave_trace_job") return handler(name, args, operation);
+          const task = waveToolTask(workspace, name, args, getCurrent()?.uri.fsPath);
+          return trackTask(task.label, task.filename, () => handler(name, args, operation));
         };
       const createAutomation = () =>
         withTask(
           async function request(name, args, operation): Promise<unknown> {
+            if (isWaveMcpTool(name)) return waveMcp.call(name, args, operation);
             if (name === "wave_trace_divergence") {
               const { project, result } = await comparison.traceInput(path.resolve(workspace, String(args.project)), args, operation);
               return traceComparison(project, result, operation, args);
@@ -291,6 +362,12 @@ export function registerWaveForegroundTools(
                 },
                 operation,
               );
+            if (name === "wave_convert_to_fst")
+              return convertToFst(workspace, args, operation, createIndependentBackend,
+                configFor(path.resolve(workspace, String(args.path))).get<string>("verdiHome"));
+            if (name === "wave_diff_trace") return traceFirstDifference(args, request, operation);
+            if (name === "wave_diff" || name === "wave_diff_clusters")
+              return runWaveDiff(name, args, workspace, context, configFor, log, operation);
             if (name === "wave_compare")
               return comparison.fromTool(workspace, args, operation);
             if (name === "wave_list")
@@ -380,6 +457,19 @@ export function registerWaveForegroundTools(
               }
             }
             if (!viewer) throw Error("Open a waveform first");
+            if (name === "wave_present_trace") {
+              await viewer.ready;
+              if (args.apply === true && !viewer.panel.visible) viewer.panel.reveal(undefined, true);
+              const result = await presentWaveTrace(viewer, viewer.uri.fsPath, args, analysisTools, operation,
+                presentationContext(viewer, workspace, args));
+              operation.throwIfAborted();
+              if (args.show === true) showTracePresentation(viewer, result.schematic);
+              return result;
+            }
+            if (isDigitalQuery(name)) {
+              await viewer.ready;
+              return runDigitalQuery(viewer, name, args, operation);
+            }
             if (name === "wave_find_event") {
               await viewer.ready;
               return findWaveEvent(viewer, args, operation);

@@ -589,6 +589,12 @@ impl Database {
                 result["warnings"] = json!(wave.warnings);
             }
         }
+        if let Self::Fst(reader, _) = self {
+            result["supportsFstAnalysis"] = json!(true);
+            if let Some(warning) = &reader.borrow().parameter_warning {
+                result["warnings"] = json!([warning]);
+            }
+        }
         #[cfg(fsdb)]
         if let Self::Fsdb(wave) = self {
             if let Some(warning) = &wave.object_warning {
@@ -876,7 +882,15 @@ impl Store {
                 }
                 None => self.read_block(id, start, end, limit)?,
             };
-            output.insert(id.clone(),json!({"events":block.events.iter().map(|(t,v)|(t.to_string(),v)).collect::<Vec<_>>(),"truncated":block.truncated}));
+            let mut result = json!({"events":block.events.iter().map(|(t,v)|(t.to_string(),v)).collect::<Vec<_>>(),"truncated":block.truncated});
+            if let Database::Fst(reader, _) = &self.database {
+                if block.events.first().is_none_or(|(tick, _)| *tick > start) {
+                    if let Some(value) = reader.borrow().initial_parameters.get(id) {
+                        result["initial"] = json!(value);
+                    }
+                }
+            }
+            output.insert(id.clone(), result);
         }
         Ok(Value::Object(output))
     }
@@ -1174,7 +1188,7 @@ impl Store {
         }
         Ok(json!({"matches":matches,"truncated":truncated}))
     }
-    fn scope_signals(&mut self, scope: String, offset: usize, limit: usize, include_vhdl_members: bool) -> Value {
+    fn scope_signals(&mut self, scope: String, offset: usize, limit: usize, include_vhdl_members: bool, declarations: bool) -> Value {
         if self
             .scope_search
             .as_ref()
@@ -1195,7 +1209,18 @@ impl Store {
             self.scope_search = Some((scope.clone(), include_vhdl_members, found));
         }
         let found = &self.scope_search.as_ref().unwrap().2;
-        json!({"scope":scope,"offset":offset,"total":found.len(),"signals":found.iter().skip(offset).take(limit).map(|&i|&self.database.signals()[i]).collect::<Vec<_>>()})
+        let page = found.iter().skip(offset).take(limit);
+        let mut result = json!({"scope":scope,"offset":offset,"total":found.len(),"signals":page.clone().map(|&i|&self.database.signals()[i]).collect::<Vec<_>>()});
+        if declarations {
+            if let Database::Fst(reader, _) = &self.database {
+                let fst = reader.borrow();
+                result["declarations"] = json!(page.map(|&i| {
+                    let (var_type, direction) = fst.declarations[i];
+                    (var_type, direction, fst.declaration_names.get(&i))
+                }).collect::<Vec<_>>());
+            }
+        }
+        result
     }
     fn search(&mut self, query: String, offset: usize, limit: usize, starts_with: bool) -> Value {
         if self
@@ -1275,6 +1300,8 @@ struct Request {
     raw_logic: Option<bool>,
     #[serde(rename = "includeVhdlMembers")]
     include_vhdl_members: Option<bool>,
+    declarations: Option<bool>,
+    analysis: Option<Value>,
     query: Option<String>,
     #[serde(rename = "startsWith")]
     starts_with: Option<bool>,
@@ -1323,7 +1350,7 @@ fn run(
                     .map_err(|err| err.to_string())?;
                 *session = Some(opened);
                 return Ok(
-                    json!({"attached":true, "backend":"rust-independent-kdb", "portLinks":true, "interfaceMembers":true, "genericInterfaceTypes":true}),
+                    json!({"attached":true, "backend":"rust-independent-kdb", "portLinks":true, "interfaceMembers":true, "genericInterfaceTypes":true, "packedStructs":true}),
                 );
             }
             let query = if method == "kdbResolve" {
@@ -1511,11 +1538,29 @@ fn run(
             }).collect();
             Ok(json!(languages))
         }
+        "fstAnalyze" => {
+            let Database::Fst(reader, _) = &db.as_ref().ok_or("No open database")?.database else {
+                return Err("FST analysis requires an FST recording".into());
+            };
+            let request = serde_json::from_value(r.analysis.ok_or("Missing FST analysis request")?)
+                .map_err(|error| error.to_string())?;
+            reader.borrow_mut().analyze(request)
+        }
+        "fstScopes" => {
+            let Database::Fst(reader, _) = &db.as_ref().ok_or("No open database")?.database else {
+                return Err("FST hierarchy requires an FST recording".into());
+            };
+            let fst = reader.borrow();
+            let offset = r.offset.unwrap_or(0).min(fst.scopes.len());
+            let end = (offset + r.limit.unwrap_or(512).clamp(1, 1500)).min(fst.scopes.len());
+            Ok(json!({"total":fst.scopes.len(),"scopes":&fst.scopes[offset..end]}))
+        }
         "scopeSignals" => Ok(db.as_mut().ok_or("No open database")?.scope_signals(
             r.query.unwrap_or_default(),
             r.offset.unwrap_or(0),
             r.limit.unwrap_or(512).clamp(1, 1500),
             r.include_vhdl_members.unwrap_or(false),
+            r.declarations.unwrap_or(false),
         )),
         "search" => {
             let store = db.as_mut().ok_or("No open database")?;

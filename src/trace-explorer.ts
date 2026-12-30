@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import type * as vscode from "vscode";
+import { timeZeroGapNotes } from "./rtl-trace-gaps";
+import { delayedDriveLabel, formatFemtoseconds } from "./wave-time";
 import {
   isPortIndex,
   portSourceSelection,
@@ -8,8 +10,13 @@ import {
   temporalGapLabel,
   temporalGapUseLabel,
   guardEntryLabels,
+  loopIndexLabel,
+  driverInputLabel,
+  staticDriverDetails,
   recordedBranchEdgeLabel,
   staticTraceCoverage,
+  traceAssignmentLabel,
+  traceSignalName,
   wordWriteLabel,
   type mergeTemporalContinuationGraph,
   type TemporalContinuation,
@@ -23,6 +30,8 @@ import type {
 } from "./rtl-trace-candidates";
 import type { mergeStaticContinuationGraph } from "./rtl-static-continuations";
 import {
+  memorySourceLabel,
+  memoryWordLocation,
   runtimeInputLabel,
   type RuntimeInputEvidence,
 } from "./rtl-runtime-inputs";
@@ -40,6 +49,7 @@ type CombinedStaticGraph = ReturnType<typeof mergeStaticContinuationGraph>;
 type StaticAssignment = Pick<
   Assignment,
   | "kind"
+  | "initialOffsetFs"
   | "location"
   | "instance"
   | "inputs"
@@ -148,12 +158,55 @@ type Node =
       step?: ResolvedExternalStep;
       label?: string;
     }
-  | { kind: "notice"; label: string; location?: TraceLocation };
+  | {
+      kind: "notice";
+      label: string;
+      location?: TraceLocation;
+      candidate?: { waveformSignal: string; generation: number };
+    };
 
-function recordedTaskSources(point: TemporalTrace["nodes"][number]): Node[] {
+function gapSources(
+  gap: TemporalGap,
+  generation: number,
+  source: (id: number) => Pick<Assignment, "kind" | "location"> | undefined,
+): Node[] {
+  const items: Node[] = [];
+  if (gap.use && gap.declaration) {
+    const use = source(gap.use.assignment);
+    if (use) items.push({ kind: "notice", label: "Used by " + use.kind, location: use.location });
+  }
+  if (!gap.staticDrivers) return items;
+  const { assignments, total, partial } = gap.staticDrivers;
+  for (const [index, id] of assignments.entries()) {
+    const site = source(id);
+    if (site) items.push({ kind: "notice", label: "Static driver · " + site.kind, location: site.location });
+    const details = staticDriverDetails(gap, index);
+    if (!details) continue;
+    if (details.label) items.push({ kind: "notice", label: details.label, location: site?.location });
+    for (const input of details.inputs)
+      items.push({
+        kind: "notice", location: input.declaration,
+        candidate: input.waveformSignal ? { waveformSignal: input.waveformSignal, generation } : undefined,
+        label: `Candidate · ${driverInputLabel(input)}` +
+          (input.endValue === undefined ? "" : ` at end of tick ${gap.tick}`),
+      });
+    if (details.omitted) items.push({ kind: "notice", label: `${details.omitted} more candidate bits` });
+  }
+  if (assignments.length < total || partial)
+    items.push({ kind: "notice", label: "Open the static driver trace for more assignments" });
+  return items;
+}
+
+function transitionSources(point: TemporalTrace["nodes"][number]): Node[] {
+  const sources: Node[] = [];
+  for (const load of point.memorySources ?? []) {
+    const location = memoryWordLocation(load.path, load.word);
+    if (location) sources.push({ kind: "notice", label: memorySourceLabel(load), location });
+  }
   const task = point.recordedTaskTransfer;
-  if (!task) return [];
+  if (!task) return sources;
   return [
+    ...sources,
     {
       kind: "executionSource",
       label: "Task input commit " + task.input.ordinal,
@@ -415,8 +468,9 @@ export function createTraceExplorer(
             .slice(node.start, node.end)
             .map((gap) => ({ kind: "combinedGap", gap }))
         : [];
-    if (node.kind === "combinedGap" || node.kind === "resumeCombined")
-      return [];
+    if (node.kind === "resumeCombined") return [];
+    if (node.kind === "combinedGap")
+      return gapSources(node.gap.evidence, signalGeneration, id => combined?.assignmentSources[node.gap.segment]?.[id]);
     if (node.kind === "combinedTransition") {
       if (
         combined?.nodes[node.index] !== node.event ||
@@ -438,7 +492,7 @@ export function createTraceExplorer(
             : { kind: "combinedGap", gap },
         );
       }
-      children.push(...recordedTaskSources(node.event.point));
+      children.push(...transitionSources(node.event.point));
       for (const step of node.event.point.recordedWriter?.evaluation
         ?.externalSteps ?? [])
         children.push({ kind: "executionSource", source: step.source, step });
@@ -470,10 +524,11 @@ export function createTraceExplorer(
       node.kind === "executionSource"
     )
       return [];
-    if (node.kind === "temporalGap")
-      return node.gap.continuation
-        ? [{ kind: "temporalContinuation", gap: node.gap }]
-        : [];
+    if (node.kind === "temporalGap") {
+      const sources = gapSources(node.gap, signalGeneration, id => trace?.assignments[id]);
+      if (node.gap.continuation) sources.unshift({ kind: "temporalContinuation", gap: node.gap });
+      return sources;
+    }
     if (node.kind === "runtimeInputs")
       return runtimeInputs.map((input) => ({ kind: "runtimeInput", input }));
     if (node.kind === "stableSamples") {
@@ -521,7 +576,7 @@ export function createTraceExplorer(
         target: node,
         evidence,
       }));
-      assignments.push(...recordedTaskSources(node.point));
+      assignments.push(...transitionSources(node.point));
       for (const { ordinal, value } of node.point.recordedWordChanges ?? [])
         assignments.push({
           kind: "notice",
@@ -622,10 +677,12 @@ export function createTraceExplorer(
           const waveformPath = item.waveformSignal;
           const choices = item.continuationSignals?.length
             ? item.continuationSignals.map((path) => ({
-                selection: path.endsWith("." + node.signal.name)
-                  ? undefined
-                  : /\[-?\d+\]$/.exec(path)?.[0],
-                waveformSignal: waveformPath ? path : undefined,
+                selection: item.continuationBits?.[path] !== undefined
+                  ? selectionText(undefined, item.continuationBits[path])
+                  : path.endsWith("." + traceSignalName(node.signal))
+                    ? undefined
+                    : /\[-?\d+\]$/.exec(path)?.[0],
+                waveformSignal: waveformPath || item.declarationOnly ? path : undefined,
               }))
             : [
                 {
@@ -793,6 +850,7 @@ export function createTraceExplorer(
     const target = (id: number, bit?: number) => {
       const signal = signals.get(id);
       return signal?.instance &&
+        !signal.declarationOnly &&
         !signal.parameterValue &&
         !signal.instanceParameter &&
         !signal.packageParameterValue &&
@@ -801,6 +859,10 @@ export function createTraceExplorer(
         : [];
     };
     switch (node.kind) {
+      case "notice":
+        return node.candidate?.generation === signalGeneration
+          ? [{ waveformSignal: node.candidate.waveformSignal }]
+          : [];
       case "signal":
         return node.generation === signalGeneration
           ? target(
@@ -974,6 +1036,7 @@ export function createTraceExplorer(
           summary.pending.toLocaleString() + " pending gaps",
           summary.unmatched.toLocaleString() + " unmatched gaps",
           summary.unresolved.toLocaleString() + " unresolved gaps",
+          ...timeZeroGapNotes(summary),
         ];
         if (combined.coverage.reasons.includes("gapBudget"))
           details.push("The gap budget omitted additional entries.");
@@ -1003,6 +1066,8 @@ export function createTraceExplorer(
           ? undefined
           : "Change " + point.orderAtTick,
         point.initialSample ? "Initial waveform sample" : undefined,
+        point.unorderedMembers ? "Settled value, member order unknown" : undefined,
+        ...(point.memorySources ?? []).map(memorySourceLabel),
         point.recordedWriter &&
           "Recorded commit " + point.recordedWriter.commitOrdinal,
         point.recordedWriter?.evaluation &&
@@ -1011,7 +1076,7 @@ export function createTraceExplorer(
             " at tick " +
             point.recordedWriter.evaluation.tick,
         commits.size ? commits.size + " recorded writes" : undefined,
-        point.enumConstant
+        point.loopIndex ? loopIndexLabel(point.loopIndex) : point.enumConstant
           ? "RTL enum constant"
           : point.packageParameter
             ? "RTL package parameter"
@@ -1093,6 +1158,7 @@ export function createTraceExplorer(
       const { gap } = node;
       const item = new api.TreeItem(
         gap.signal + " · " + temporalGapLabel(gap.evidence),
+        collapsible(),
       );
       item.description =
         "Tick " +
@@ -1139,7 +1205,7 @@ export function createTraceExplorer(
     }
     if (node.kind === "staticFrontier") {
       const item = new api.TreeItem(
-        "Continue from " + node.signal.name + (node.selection ?? ""),
+        "Continue from " + traceSignalName(node.signal) + (node.selection ?? ""),
       );
       item.description = node.reason + " limit";
       item.command = {
@@ -1235,7 +1301,7 @@ export function createTraceExplorer(
       return item;
     }
     if (node.kind === "stableSample") {
-      const item = new api.TreeItem(node.signal.name);
+      const item = new api.TreeItem(traceSignalName(node.signal));
       item.description = [observations.get(node.signal.id), node.signal.instance]
         .filter(Boolean)
         .join(" · ");
@@ -1279,7 +1345,7 @@ export function createTraceExplorer(
       const subject = signals.get(signal);
       const point = use && temporal?.nodes[use.target];
       const item = new api.TreeItem(
-        (subject?.name ?? "Signal " + signal) +
+        (subject ? traceSignalName(subject) : "Signal " + signal) +
           selectionText(undefined, bit) +
           " · " +
           temporalGapLabel(node.gap),
@@ -1313,8 +1379,11 @@ export function createTraceExplorer(
         value,
         orderAtTick,
         initialSample,
+        unorderedMembers,
         beforeTick,
         sampleOnly,
+        loopIndex,
+        memorySources,
         elaboratedParameter,
         enumConstant,
         packageParameter,
@@ -1326,6 +1395,7 @@ export function createTraceExplorer(
         sameValueWrite,
         recordedRhsCombinations,
         valueChangeOrdinal,
+        initialCallbackOrdinal,
         restoredFromCallbacks,
         restoredFromCommits,
         compatibleModportComponent,
@@ -1334,15 +1404,17 @@ export function createTraceExplorer(
       const subject = signals.get(signal);
       const edge = node.edge;
       const item = new api.TreeItem(
-        (subject?.name ?? "Signal") + selectionText(undefined, bit),
+        (subject ? traceSignalName(subject) : "Signal") + selectionText(undefined, bit),
         collapsible(),
       );
       item.description = [
         "Tick " + tick,
         value,
         initialSample ? "Initial waveform sample" : undefined,
+        unorderedMembers ? "Settled value, member order unknown" : undefined,
+        ...(memorySources ?? []).map(memorySourceLabel),
         orderAtTick === undefined ? undefined : "Change " + orderAtTick,
-        enumConstant
+        loopIndex ? loopIndexLabel(loopIndex) : enumConstant
           ? "RTL enum constant"
           : packageParameter
             ? "RTL package parameter"
@@ -1370,6 +1442,7 @@ export function createTraceExplorer(
         valueChangeOrdinal === undefined
           ? undefined
           : "Value-change callback " + valueChangeOrdinal,
+        initialCallbackOrdinal === undefined ? undefined : "Initial sample callback " + initialCallbackOrdinal,
         nativeStatementWrite && "Matched RTL statement entry " + nativeStatementWrite.entryOrdinal +
           " " + selectionText(nativeStatementWrite.range) +
           (nativeStatementWrite.rangeSource === "rtl" ? " · Range from RTL" :
@@ -1402,6 +1475,8 @@ export function createTraceExplorer(
           : edge?.waitResumeCause === "orderedCallbacks"
             ? "Callback " + edge.waitResumeCallbackOrdinal + " enabled wait"
             : undefined,
+        edge?.driveDelay && delayedDriveLabel(edge.driveDelay),
+        edge?.portTransfer && `matching ${edge.portTransfer} port transition`,
         edge?.continuousCause
           ? "Callback " +
             edge.continuousCause.sourceOrdinal +
@@ -1450,14 +1525,14 @@ export function createTraceExplorer(
     }
     const item = new api.TreeItem(
       node.kind === "signal"
-        ? node.signal.name +
+        ? traceSignalName(node.signal) +
           (node.rootSelection ||
             (node.bits ? "[" + node.bits.join(", ") + "]" : ""))
         : (node.assignment.port?.modportAlias
             ? "Modport alias"
             : node.assignment.port?.expression
               ? "Port expression"
-              : node.assignment.kind) +
+              : traceAssignmentLabel(node.assignment)) +
           " · L" +
           (node.assignment.location.range.start.line + 1),
       collapsible(),
@@ -1485,6 +1560,7 @@ export function createTraceExplorer(
       item.contextValue = "traceSignal";
       item.description = [
         relationship,
+        signal.declarationOnly ? "RTL declaration" : undefined,
         ancestry.has(signalKey(signal.id, node.bits)) ? "cycle" : undefined,
         observations.get(signal.id),
         signal.instance,
@@ -1492,7 +1568,7 @@ export function createTraceExplorer(
         .filter(Boolean)
         .join(" · ");
     } else {
-      const { port, targetRange, instance } = node.assignment;
+      const { port, targetRange, instance, initialOffsetFs } = node.assignment;
       const from = portSourceSelection(port);
       const to = selectionText(port?.toRange ?? targetRange, port?.toBit);
       const writes =
@@ -1502,8 +1578,9 @@ export function createTraceExplorer(
                 trace.assignments[assignment] === node.assignment,
             )
           : undefined;
-      if (from || to || instance || writes?.length)
+      if (from || to || instance || writes?.length || initialOffsetFs)
         item.description = [
+          initialOffsetFs && `Initial +${formatFemtoseconds(initialOffsetFs)}`,
           from && "Source " + from,
           to && "Target " + to,
           ...(writes ?? []).map(

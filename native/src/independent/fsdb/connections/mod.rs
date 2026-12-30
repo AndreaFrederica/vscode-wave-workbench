@@ -47,9 +47,11 @@ pub(super) struct Connections {
 
 impl Connections {
     pub(super) fn open(file: &mut FileReader) -> io::Result<Self> {
-        let [inputs, outputs] = archive::maps(file)?;
+        let [mut inputs, outputs] = archive::maps(file)?;
         let mut drivers = HashMap::new();
         for (signal, vertex) in outputs {
+            // An indexed signal can also be computed after a recorded tick.
+            inputs.entry(signal).or_insert(vertex);
             if drivers.insert(vertex, signal).is_some() {
                 return Err(invalid(
                     "Multiple physical FSDB drivers for the same vertex",
@@ -156,6 +158,9 @@ impl Connections {
         sample_tick: Option<u64>,
     ) -> io::Result<Trace> {
         let Some(&vertex) = self.inputs.get(&id) else {
+            if events.indexed(id) {
+                return Err(invalid("Missing FSDB connection for an indexed driver"));
+            }
             return Ok(Arc::new(Vec::new()));
         };
         let mut sources = PhysicalSources {
@@ -257,14 +262,21 @@ impl Connections {
     ) -> io::Result<Trace> {
         let graph = self.graph(key.0)?;
         let node = key.1 as usize;
+        let mut prefix = None;
         if let Some(&signal) = self.drivers.get(&key) {
             let width = *graph
                 .widths
                 .get(node)
                 .filter(|&&width| width <= 65536)
                 .ok_or_else(|| invalid("FSDB driver exceeds vertex or width bounds"))?;
-            let trace = physical.read(signal, width)?;
-            return Ok(Arc::new(trace));
+            let (trace, transition) = physical.read(signal, width)?;
+            let Some(tick) = transition else {
+                return Ok(Arc::new(trace));
+            };
+            if !graph.edges.contains_key(&key.1) {
+                return Err(invalid("Missing program for an FSDB connection marker"));
+            }
+            prefix = Some((trace, tick));
         }
         if let Some(&driver) = self.bindings.get(&key) {
             if node >= graph.widths.len() + graph.secondary as usize {
@@ -356,6 +368,16 @@ impl Connections {
                 }
                 Ok(result)
             })?;
+            if let Some((events, tick)) = prefix {
+                let cutoff = match physical.range {
+                    ReadRange::Complete => 0,
+                    ReadRange::Sample(time) => time,
+                    ReadRange::Window { start, .. } => start,
+                };
+                if cutoff < tick {
+                    return join_recorded_prefix(events, trace, tick).map(Arc::new);
+                }
+            }
             return Ok(Arc::new(trace));
         }
         let slices = graph
@@ -399,6 +421,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connection_switch_preserves_the_last_actual_change() {
+        let tick = (1u64 << 32) + 17;
+        let prefix = vec![(0, "z".into()), (5, "0".into())];
+        let next = (tick + 2, "1".to_owned());
+        let held = vec![(0, "x".into()), (9, "0".into()), next.clone()];
+        assert_eq!(
+            join_recorded_prefix(prefix.clone(), held, tick).unwrap(),
+            [(0, "z".into()), (5, "0".into()), next.clone()]
+        );
+        let changed = vec![(3, "x".into()), next.clone()];
+        assert_eq!(
+            join_recorded_prefix(prefix.clone(), changed, tick).unwrap(),
+            [(0, "z".into()), (5, "0".into()), (tick, "x".into()), next.clone()]
+        );
+        assert!(join_recorded_prefix(prefix, vec![next], tick).is_err());
+    }
+
+    #[test]
     fn clipped_inputs_merge_the_values_held_at_the_same_boundary() {
         let mut inputs = Inputs::new();
         inputs
@@ -424,6 +464,18 @@ struct PhysicalSources<'a> {
     partial: HashMap<Vertex, Trace>,
 }
 
+fn join_recorded_prefix(mut prefix: Events, mut derived: Events, tick: u64) -> io::Result<Events> {
+    // Use the program's held value at the switch. The last physical sample
+    // supplies the timestamp if the switch itself caused no change.
+    let seed = derived.partition_point(|event| event.0 <= tick)
+        .checked_sub(1)
+        .ok_or_else(|| invalid("Missing FSDB connection value at transition"))?;
+    derived[seed].0 = tick;
+    let repeated = prefix.last().is_some_and(|event| event.1 == derived[seed].1);
+    prefix.extend(derived.into_iter().skip(seed + usize::from(repeated)));
+    Ok(prefix)
+}
+
 fn sample_trace(events: &[(u64, String)], tick: u64) -> Events {
     let end = events.partition_point(|event| event.0 <= tick);
     events[..end].last().cloned().into_iter().collect()
@@ -440,7 +492,7 @@ fn clip_trace(events: &[(u64, String)], start: u64, end: u64) -> Events {
 }
 
 impl PhysicalSources<'_> {
-    fn read(&mut self, signal: u32, expected_width: usize) -> io::Result<Events> {
+    fn read(&mut self, signal: u32, expected_width: usize) -> io::Result<(Events, Option<u64>)> {
         let &(width, supported) = self
             .widths
             .get(&signal)
@@ -453,14 +505,15 @@ impl PhysicalSources<'_> {
             ReadRange::Sample(tick) => (tick, tick),
             ReadRange::Window { start, end } => (start, end),
         };
-        let events = self.events.events(
+        let block = self.events.events(
             self.file, signal, super::events::Encoding::Digital(width), start, end,
         )?;
-        Ok(match self.range {
-            ReadRange::Complete => events,
-            ReadRange::Sample(tick) => sample_trace(&events, tick),
-            ReadRange::Window { start, end } => clip_trace(&events, start, end),
-        })
+        let events = match self.range {
+            ReadRange::Complete => block.events,
+            ReadRange::Sample(tick) => sample_trace(&block.events, tick),
+            ReadRange::Window { start, end } => clip_trace(&block.events, start, end),
+        };
+        Ok((events, block.derive_from))
     }
 }
 

@@ -1,8 +1,178 @@
 # Wave Workbench 检查 TODO
 
-[当前实现目标](IMPLEMENTATION_GOAL.md) 优先交付模拟波形和原理图。此清单记录验收、复核与需要实际环境的检查。功能实施见 [多引擎解码器计划](DECODER_PLAN.md) 与 [RTL Trace 实施计划](RTL_TRACE_PLAN.md)。
+[当前实现目标](IMPLEMENTATION_GOAL.md) 优先完善自动化波形分析。此清单记录验收、复核与需要实际环境的检查。功能实施见 [多引擎解码器计划](DECODER_PLAN.md) 与 [RTL Trace 实施计划](RTL_TRACE_PLAN.md)。
 
 [对照 Verdi 手册的分阶段 TODO](VERDI_GAP_TODO.md) 记录双运行比较、波形查看、因果追踪和在线调试的功能差距及验收用例。
+
+## 自动化波形分析
+
+- [x] 对 `examples/demo.vcd` 通过前台处理器、后台 stdio 和 Tcl `waveTool` 交叉验证六个数字分析接口。前台测试使用模拟的 VS Code 宿主和真实 Native Reader。
+- [x] 对照 Tencent/wave-mcp `c1fdbf0` 的 `examples/sample/dump.fst` 检查 10 个边沿、2 路活动统计、5 个窗口和 1 笔事务。CRC 两份 FST 的按事件和按上升沿对比都得到 3 路分歧，最早在 35 ns。无采样的 `GOLDEN` 单独报告 `missingSample`。
+- [x] 对 VCS `apu_dispatch_cases/overlap.fsdb` 比较 Verdi SDK 与 Rust 独立读取路径。以 `cv32_apu_overlap_tb.dut.clk_i` 上升沿的稳定值采样，`apu_req && apu_gnt` 开始，`apu_rvalid` 结束。两边 292 个边沿、6 个握手窗口、5 笔 FIFO 配对、1 个未完成请求和 1 个未配对响应一致。
+- [x] 在独立 VS Code 1.124.2 扩展开发宿主中打开示例 VCD，前台 MCP 和前台 `wave_tcl` 调用的六个接口均与后台结果逐项一致。Linux 本地 MCP IPC 冒烟通过。
+- [x] VS Code 桌面上用 512 路、每路 3600 个采样的 VCD 并行读取六份输入。前台和后台分别显示「比较多次仿真」，MCP `notifications/cancelled` 后状态栏清空，取消请求无迟到结果，后续 `wave_list` 成功。
+- [x] 无波形 RTL 会话验证 filelist、已有 `vide.toml`、修改版 VIDE 的 drivers/loads、输入变化和关闭。腾讯 UART 样例 `tx_serial` 的四处驱动行与 pyslang 一致。当前从源码位置或行内唯一标识符进入。
+- [x] `xprop` 的 `data_out` 数据依赖包含 `byte_cnt[2:0]`，计数器在测试区间始终为 X。`fsm_stuck` 的 `state` 控制依赖包含 `ack`，180–230 ns 内 `req=1`、`ack=0`、`state=01`、`rd_count=3` 均保持。两例保留部分覆盖和候选标记。
+- [x] `wave_diff_trace` 在 35 ns 定位 `crc_diff_tb.dut.crc` 的 `0110` 与 `0111`。用两份 Verilator JSON 和各自的编译宏追踪 `crc[0]`，分别定位源码第 52 和 50 行，参考侧多一个 `data[0]` 输入。独立 VS Code 1.124.2 宿主加载修改版 VIDE 1.3.0，验证双波形、两个追踪图、游标和标记。前后台图与驱动结果一致，前台 Tcl 复核静态负载、活跃驱动和追踪图。
+- [x] `test/fixtures/trace/trace_tb.sv` 分别关闭和启用 `TRACE_PREFER_HART_1`，用 Verilator 生成 VCD 及独立的执行记录。`TOP.trace_tb.dut.owner_q` 于 3 ps 首次分歧。两侧 `cursorExecution` 均匹配源码第 47 行、提交序号 7、写入值分别为 0 和 1。参考侧同值写回，最近波形变化仍为 tick 0。
+- [x] 腾讯 UART 的 Verilator JSON 可列出 `u_tx`、`u_baud_gen`、3 个模块和 `u_tx` 的 12 个信号。按 `uart_top.u_tx.tx_serial` 找到 4 处驱动。
+- [x] 2026-12-25 在独立 VS Code 1.124.2 开发宿主加载修改版 VIDE 1.3.0，复验 CRC 双编辑器、双追踪图和标记，新增 JSON 实例、文件与信号查询、层次定位、按赋值查询、默认窗口、跨进程均匀抽样和前台 Tcl 转 FST。比较跨请求的驱动证据和图时排除每次独立生成的 `revision`。
+- [x] `npm test` 通过 423 项，失败 0 项，按环境和夹具跳过 772 项。单独复跑数字查询、差分、静态设计、驱动及追踪显示的 29 项测试全部通过。Linux MCP IPC 冒烟通过。
+- [x] 对照真实 Verdi `fsdbreport`、腾讯 `pylibfst` 和两条 FSDB 后端，逐拍核验 1168 个值。两版 nCompare 核验 CRC 和 CV32 共 18 段差异。见 [批次 1483](VERDI_GAP_TODO.md#长期对齐批次-1483)。
+- [x] 复验大型 KDB 与 VCS-MX 混合语言的多运行首分歧、双图、源码、标记和 Tcl。Earlgrey 三运行分歧位于 `3706235701 ps`，VHDL 双运行分歧位于 `3 ns`。 [全芯片与混合语言证据](RTL_TRACE_AUDIT.md#2026-12-27-全芯片和混合语言分歧追踪)
+
+### 2026-12-31 从静态上游到在线变化
+
+- [x] 用修改版 VIDE 追踪 `apu_en_o`，复核 37,331 次续查、150,746 条端点路径及 124,367 处 tick 0 证据缺口。 [自动遍历和时间图校验](RTL_TRACE_AUDIT.md#自动遍历和时间图校验)
+- [x] 从 Driver 规划 3,302 路 VCS 采样，核对两版 VPI、两条 FSDB 路径及拆分成员。复核 4,096 路边界和 300 输入宽赋值。 [静态规划和重新采样](RTL_TRACE_AUDIT.md#静态规划和重新采样)
+- [x] 在前台选 `ready` 导出，逐项比对菜单、MCP 和 Tcl 的清单，按清单启动 VCS，查询 tick 1 并打开原理图。 [使用方法](RTL_TRACE_QUICKSTART.md#从上游生成-vcs-采样清单)
+- [x] 缓存已封存块，在同一时间窗一次扫描多个信号。三轮复跑并核对时间图及报告内容。 [大图耗时对照](RTL_TRACE_AUDIT.md#大图耗时对照)
+
+### 2026-12-30 从总线变化追到控制输入
+
+- [x] 按信号查输入、使用点和证据缺口。复核时间点到 Driver、Load 的跳转，单列只能跳到整数组的存储器。 [上下游导航](RTL_TRACE_AUDIT.md#从节点查看所有输入和使用点)
+- [x] 从 VCS 的目标和时钟开始，用 MCP、Tcl 导出的监视列表做六轮补采。核对初值回调、在线回放与 FSDB 执行记录的 101 个时间节点和 108 条边。 [补采核验](RTL_TRACE_AUDIT.md#从在线缺口补采输入)
+- [x] 在 FPnew 的四个运算组核对 5 位状态的字段名、位号、原理图和报告。核对 Verdi SDK、独立 FSDB 和 VCD 上的多路归约、未采样局部变量、X/Z 和源码跳转。 [循环输入核验](RTL_TRACE_AUDIT.md#未转储的循环归约输入)
+- [x] 在 VCS 实测 256 路监视，分别对注册序号 64 和 255 设置条件采样及变化断点。复用旧探针核对 64 路限制和剩余补采列表。 [在线容量核验](RTL_TRACE_AUDIT.md#扩大在线采样范围)
+
+- [x] 用 VCD 和两种 FSDB 入口逐位重走 168 条静态路径，核对循环赋值、反向 Load 与 12 个真实 `lzc` 实例。 [逐位路径](RTL_TRACE_AUDIT.md#循环内的逐位路径)
+- [x] 从 150,746 个时间端点读完最长 69 跳的证据路径。检查跨页链接、源码行和 VS Code 预览跳转。 [分页核验](RTL_TRACE_AUDIT.md#长路径和跨页导航)
+- [x] 在同一组真实分段上对照时序、Driver 和 Load 的合并图与内存占用，核对预算中止时的待查入口。 [内存复核](RTL_TRACE_AUDIT.md#大图内存复核)
+- [x] 从缺失的 `q[4]` 和 `q[6]` 区分静态候选写入，核对三种读取方式、图分页、报告与 Linux 桌面右键源码定位。 [候选写入](RTL_TRACE_AUDIT.md#缺少波形时核对候选写入)
+- [x] 核对 150,649 个节点、4,668,122 条报告链接和剩余 121,897 条起点缺口。固定输入回放 16,000 段并比较结果哈希和回收后堆内存。 [大图与报告复核](RTL_TRACE_AUDIT.md#大图与报告复核)
+- [x] 复查 `any_enabled_multi` 的实际生成分支及 KDB 缺失的 `reg_ena`，用 VPI 直连端口清单核实两种读取器的 Driver 和 Load。对同一组结构体表项、枚举函数、未知及越界下标合计运行 72 次查询。 [结果与边界](RTL_TRACE_AUDIT.md#生成块端口和常量查表)
+- [x] 对同一过程中的三个同名计数器分别核对写入范围、条件和右值位选。两种 KDB 入口复查 FPnew 的 12 个 `in_tmp` 实例及 `local_operands`。 [实测](RTL_TRACE_AUDIT.md#过程循环和参数化位选)
+- [x] 同一个模块使用标量和升序向量两种类型参数，交叉核对实例位宽、下标、端口和 X/Z 值。复读 18 份单信号报告并渲染全部 99 张图。 [实测](RTL_TRACE_AUDIT.md#类型参数与实例位宽)
+- [x] 在 VCD、Verdi FSDB 和独立 FSDB 核对计数器自反馈、同宽不同字段的类型参数、成员变化顺序和生成式多路选择树。核对深度 1 续查与深度 8 的目标位和图规模。 [实测](RTL_TRACE_AUDIT.md#打包计数器结构体和多路选择树)
+- [x] 以 FPnew `info_q` 复查 120 个字段，在三种读取方式下对照 42 对多维结构体时间图。核对同循环不同输出的位选和下标变化的次序缺口。 [实测](RTL_TRACE_AUDIT.md#多维结构体与多输出循环)
+- [x] 强制每段深度为 1，核对数组、结构体和整总线自动续查与手动选点。用 VCD、Verdi FSDB、独立 FSDB 比对同一位在两个时刻的值与来源。 [实测](RTL_TRACE_AUDIT.md#分段时间图的数组和成员)
+- [x] 从非零下标的结构体成员反查输入位，验证 X/Z、打包数组的行偏移和跨模块端口。核对 FPnew 接口扩展后的静态图连通性。 [样例与结果](RTL_TRACE_AUDIT.md#生成端口与结构体数组)
+- [x] 追踪含同名循环变量的多个生成实例，逐位核对 X/Z、双下标、参数化复制和枚举端口。 [过程循环核查](RTL_TRACE_AUDIT.md#过程循环和参数化位选)
+- [x] 对 CV32 的 101,689 个时序节点逐一复核根可达性和报告引用。 [大图复核](RTL_TRACE_AUDIT.md#大图与报告复核)
+- [x] 核对多维 packed 端口和数组查询的位号。按 VCS 实例覆盖值检查升序生成掩码、枚举数组、局部变量和 `case` 默认分支。用同一记录复测大图的导出峰值和链接。 [核验结果](RTL_TRACE_AUDIT.md#生成分支局部变量和打包数组)
+- [x] 从 `apu_en_o` 按 Driver 和 Load 方向检查每条赋值的可达性。用同一份 KDB 和不同的转储核对重复声明、枚举、比较端口和 FSDB 表达式切换。 [端口与事件对照](RTL_TRACE_AUDIT.md#端口连接与-fsdb-事件)
+- [x] 对照整条信号、分片和源码声明三次静态结果。核对 VCS 未转储的升序总线、Verilator VCD 与 FST 的数组初值和后续写入。在完整时间图核实 tick 0 证据及 2,262 组触发关系。 [静态续查与起点证据](RTL_TRACE_AUDIT.md#静态续查与起点证据)
+
+- [x] 用修改版 VIDE 复查门、双向开关的 Driver 和 Load、数据脚、控制脚、位选择与延时。分别从整条总线和单个位查询，核对同一 tick 的多次变化。
+- [x] 对齐在线、回放及离线的逐位 X 来源、保持期间的驱动交接、强制与释放、开关控制变化。核对 544 组点查和 143 组从 tick 1 开始的区间查询，另记录 tick 0 的采样差异。 [复现及边界](RTL_TRACE_AUDIT.md#2026-12-30-从总线变化追到控制输入)
+- [x] 核验菜单、前台和静默 MCP、Tcl、争用原理图、键盘与右键跳转、添加波形及 201 份争用、门和延时输出报告。检查快照间保持值、过期续页和运行条件不符的行为。
+- [x] 验证自动历史经过多级固定延时、端口和高频输入，保留实际触发的输入变化。回看 tick 5020 之前的两段争用并核对临时存储失败时报告的缺口。 [回看和延时](RTL_TRACE_AUDIT.md#延时门和归档回看)
+- [x] 用实际翻转 5,000 次的目标信号和同波形的强制驱动信号复查末次 X。核对跨层级端口方向、延时与回调次序，前台从保留会话打开完整上游图。 [密集波形及跨端口证据](RTL_TRACE_AUDIT.md#延时门和归档回看)
+- [x] 从 `data @5017` 的争用采样 #35017 跳到循环后的第 21 行，核对输入回调 #35016 和入口 #35015。模拟 6 秒启动延迟，VCS 会话可暂停。 [前台验证](RTL_TRACE_AUDIT.md#前台和平台验证)
+- [x] 反查 APU 的 306 个未接合请求，区分整字、位选和静态预算。用升序、降序计数器核对在线、回放、带记录和普通 FSDB 的回溯。 [续查核验](RTL_TRACE_AUDIT.md#接回位选与整条总线)
+- [x] 从 `apu_en_o` 启动长任务，核对 14,048 次续查、95,221 个端点及 2,088,755 处链接。复读时间图时计入已接合的续查，按缺失证据保留 `partial`。 [APU 全图复核](RTL_TRACE_AUDIT.md#从-cv32-apu-单信号遍历到全部可达端点)
+- [x] 用四路和三路生成树核对按实例选择分支、打包结构体字段与枚举。用 APU 的整字输出核对同 tick 地址切换时的两个存储器候选。 [核验样本](RTL_TRACE_AUDIT.md#生成树实例参数和存储器读)
+- [x] 用 UCLI 的 27 组读数核对 VCS 启动参数、NPI 和独立 KDB。覆盖旧波形、源码变化、构建库变化、位宽冲突、空生成分支和打包枚举数组。 [实例取值](RTL_TRACE_AUDIT.md#生成树实例参数和存储器读)
+- [x] 用 `mem[38][9]` 和 `idata[2]` 对照 VCS 在线、封存回放与 FSDB 离线的字下标、镜像内容及回调顺序。用缺样和后续字节写入验证来源边界，在桌面从时间图右键跳转到 `overlap.hex` 第 7 行。 [初值来源](RTL_TRACE_AUDIT.md#从动态地址到镜像文件)
+- [x] 使用早期执行记录及新 VPI 取值各复跑一次 `apu_en_o` 长任务，逐个核对图中端点、报告链接和未决证据。 [两种录制方式](RTL_TRACE_AUDIT.md#同一信号的两种录制方式)
+- [x] 运行 Linux x64 桌面、QEMU Linux ARM64、Wine Windows x64 的适用冒烟。原生桌面验收见下方 [RTL Trace](#rtl-trace)。
+
+### 2026-12-29 在线与离线 X 追踪
+
+- [x] 从一个信号对照 VCS 在线采样、回放与离线执行记录。40 个样本的 396 组查询及补充的 93 组查询通过，逐页核对驱动变化、来源、缺口及 MCP 和 Tcl 的详细报告。 [证据和适用范围](RTL_TRACE_AUDIT.md#2026-12-29-从一个信号追踪-x-来源和持续争用)
+- [x] 从保持 X 的总线回到首次争用，复核其后驱动交接。用 VCD、FST 核对默认历史回溯。用 VCS FSDB 核对时钟采样前的 `initial`、总线序号与位序号、force、release 和监视不完整的诊断。
+- [x] 用同一份 KDB、FSDB 和执行日志复核固定延时。`held_driver` 的 3 处静态过程时序缺口均已解析，逐个查询输入并用 Tcl 复读。核对 `clk` 在 tick 6 保持 tick 5 的写入。
+- [x] 从已安装的 VS Code 扩展菜单打开暂停与停止后的在线报告，核对选择向量位后的源码位置和添加扇入波形。
+- [x] 复读 33 份导出，解析 267 个图文件，渲染 35 个 X 图。核对超过摘要容量的 32 个来源以及跨页的 80 条驱动变化。
+
+### 2026-12-27 单信号 Trace 复核
+
+- [x] 用外部覆盖验证无延迟连续赋值的游标计算。基准侧 `1 → 1`，注入侧 `1 → 0`。分别记录表达式与波形差异、实际的仿真器操作及可验证的证据等级。
+- [x] 续查时保存累计静态与时间图，导出失败后原游标可重试。RV32A 逐页验证 10,773 个时间端点，三方向均已走完可查询入口。 [续查结果](RTL_TRACE_AUDIT.md#2026-12-27-续查报告与离线图页)
+
+- [x] 导出四组单信号报告和 VCS 同范围、嵌套拼接写入的离线、暂停、回放报告。关闭宿主后核对已采集端点，RV32A 归档保留 1,836 个端点。 [复读结果](RTL_TRACE_AUDIT.md#2026-12-27-导出与离线复读)
+- [x] 核对 VIDE 预处理改动前后的 17 份输出，复测 Linux arm64 用户态和 Windows x64 Wine 环境的 MCP、Tcl 和原生进程。Windows 版 VS Code 在 Wine 中复核双包安装和 VCD/FST。 [平台证据](RTL_TRACE_AUDIT.md#2026-12-27-全芯片索引优化与平台验证)
+- [x] 在 VCD、FST 和 Tcl 对照 A 游标值、选中变化、证据路径和图覆盖。1 ms 续查预算仍保留三张初始图及待查游标。
+- [x] Earlgrey 全芯片从 VCS 的构建记录自动恢复 UVM 与 RTL，复核 1,485 个根输入、1,611 个实际编译文件和三方向的分时续查。验证 include 遮蔽、同长度文件替换、关闭后的清单失效。
+- [x] 从 Xcelium 原波形、Verilator 展开树及 `sources.f` 独立生成写入探针。`q`、`q[2]`、`q[1]` 的 13 个 `changeOrder` 选择逐个匹配 RTL 行、物理回调和提交。
+- [x] 2026-12-27 拼接写入在 VCS 和 Xcelium 分别核对 19、21 组波形选择。VCS 在线暂停时对照执行日志与实时流，13 组结果的实际写入、贡献位、源码和回调相符。[位级证据](RTL_TRACE_AUDIT.md#2026-12-27-嵌套拼接写入)
+- [x] 四组工程逐页读取静态两方向和时间图。续查后核对节点身份、边引用、末端路径、赋值索引和报告。最小工程走完可查询分支，保留 16 处初始顺序未知。[性能记录](RTL_TRACE_AUDIT.md#2026-12-27-三方向续查和插桩开销)
+
+- [x] Linux VS Code 安装两份 VSIX 后，从 A 游标、前台 MCP 和 Tcl 复查单信号追踪。静默 MCP 复查无波形静态工程及分页续查。
+- [x] VCS KDB 验证兄弟实例短路径、带宏的跨层引用、虚接口物理读写和同一时刻多次写入。Verilator 宏赋值验证两个实例、两个调用点和六次提交。
+- [x] RV32A 两次仲裁，在线暂停和离线回放均匹配提交、同值数据来源及握手回调。多驱动用例逐一验证 `changeOrder` 与未观测的写入。
+- [x] 对照独立 KDB、Verdi NPI 的多实例接口参数、升降序位段和拼接映射。
+- [x] VCS 同范围合并写入按语句采集 NBA 标记。2 ns、4 ns 的总线和两个位选在离线、在线和回放中核对了六个标记、两次提交及四个观测缺口。 [验收数据](RTL_TRACE_AUDIT.md) · [复现](test/fixtures/trace/README.md#vcs-site-tags-for-coalesced-writes)
+- [x] 在 Linux 桌面复查四组信号、104 次 A 游标切换及六个 RTL 赋值链接。在线与回放共 18 组前台 MCP 与 Tcl 查询核对写入摘要和图表。 [性能预算](RTL_TRACE_AUDIT.md#2026-12-27-配套-vsix图表与性能预算)
+- [ ] 复验其他桌面平台。 [分阶段清单](RTL_TRACE_PLAN.md)
+
+### 2026-12-26 腾讯原名接口验收
+
+- [x] 对照 Tencent/wave-mcp 1.1.1 `c1fdbf0a9b3b66c5251b94351943031e3132d97a`。从上游 `server.py` 抽取 37 个公开工具，在 Workbench 的 `tools/list` 中逐项核对名称、参数名和必填项。前台和后台各自的 MCP 与 Tcl `waveTool` 都在独立 VS Code 1.124.2 开发宿主中通过全部 37 项。双波形检查两侧游标、标记、信号、注释、浏览器地址及关闭状态。
+- [x] 使用上游客户端检查 37 个工具的类型、默认值及结果结构。前后台各通过 stdio 21 项和 HTTP 双客户端 19 项，另在后台通过认证、网表复用及审计 30 项。独立回归验证 `--session`、两个连接使用相同请求 ID 时分别取消与断连、令牌与查询内容的日志边界。
+- [x] 将腾讯原版断言接到真实 Workbench stdio。245 项工具断言、12 个位选与数组用例、3 组精确时间查询、31 项差分断言通过。固定种子 937，887 组四态查询覆盖未知值、重复写入、嵌套表达式、交易 ID、双沿与越界窗口。
+- [x] 1,584 组查询与差分参数边界、1,200 组不同时间精度、位宽和数组录制形式的差分通过。16 种时间精度下的 336,320 个显示标签与腾讯参考实现一致。浏览器双面板用 1 ns 与 100 ps 的独立录波复核缩放、拖动和恢复窗口。
+- [x] 五份样例分别使用原会话、静态会话、仅映射、映射加录波、源码列表和 `.f` 文件生成的静态及带波形会话。共 40 个会话，6,512 项层次、信号与源码查询和 2,511 项波形、驱动与追踪对照通过。对同一份会话核对 `_fp` 与 `_query`。单独生成的网表路径不同，比较时排除对应数据集标识。耗时、运行时 ID 和解释文案单独处理。
+- [x] `vcd2fst` 的 `fastlz`、`lz4`、`zlib` 三种输出逐事件核对，另测串行回退、错误退出和缓存命中。重开显式输出目录核对数据指纹、实时会话的默认值与新会话隔离，独立修改过的 `netlist/maps.json` 得以保留。
+- [x] 1,000,003 周期 FST 的 3 个均匀时钟样本和总边沿数一致。前 220,003 周期内读到 440,005 次时钟变化，命中 220,002 个正时长窗口，另核对状态迁移和事务配对。独立双波形用例在 440,003 ns 捕捉晚发分歧，数据超限的比较报告 `coverage: truncated`。
+- [x] CV32 `overlap.fsdb` 在 Verdi T-2022.06-SP2 环境通过腾讯 `fsdb2fst` 读到 8,989 条唯一路径，8,988 条可转换。筛选 `cv32_apu_overlap_tb.dut.core_i.id_stage_i.decoder_i.apu_en_o` 后读到 13 条记录。通过用户级 Python 环境验证首次构建与后续使用。
+- [x] CV32 210 个作用域、8,988 路信号共 103,888 项对照，VCS 两个四态设计共 5,312 项对照通过。双运行的 326 路分歧以腾讯工具核验，选定的 18 段差异另用 nCompare 核验。 [批次 1484](VERDI_GAP_TODO.md#长期对齐批次-1484)
+- [x] 单测复核独立默认值、资源共享、旧版本冲突、输入变化、执行中关闭、FIFO 排队、超时、取消和空闲回收。释放最后一个会话后还在进行的查询持有自己的引用。
+- [x] Linux x64 类型检查、编译、Tcl 和 MCP IPC 冒烟通过。`npm test` 通过 474 项、失败 0 项、按环境和夹具跳过 764 项。Rust 通过 23 项，单独复跑忽略项通过 1 项。Playwright 57 项全部通过，包含实际 AMS、VCS UVM、TL-UL、KDB、大型 FSDB 和 FST。`npm run format:check` 与 `858e430` 的 166 份已有告警文件逐项相同。
+- [x] 纯 Verilator 与修改版 VIDE 对照 5 个示例、100 次驱动位置集合、356 次守卫判断和 138 个追踪根。对选中行差异使用 VCS 探针、VPI 与原始波形复核。保留默认分支和同值写回的语义差异。 [分支判定和实际提交](RTL_TRACE_AUDIT.md#2026-12-27-分支判定和实际提交)
+
+### 复现命令
+
+在仓库根目录执行 `npm run build`，准备匹配本机平台的 Native 后端。以下命令的第一个参数指向上述提交的本地检出目录。基础对照依赖 Python 3.10+ 与 `pylibfst`。`--protocol` 使用上游测试辅助程序，需安装该检出版本的依赖、`pytest` 和 `httpx`，PATH 需包含 `vcd2fst`。`--long` 包含 `--protocol`，生成独立长波形。下列命令在专用测试环境中运行。
+
+```bash
+python3 -m pip install /path/to/wave-mcp pytest httpx
+python3 test/compare-wave-mcp.py /path/to/wave-mcp
+python3 test/compare-wave-mcp.py /path/to/wave-mcp --protocol --rtl --long
+python3 test/compare-wave-mcp.py /path/to/wave-mcp --verdi /path/to/apu_dispatch_cases
+python3 test/compare-wave-mcp.py /path/to/wave-mcp --rtl --protocol --long --verdi /path/to/apu_dispatch_cases
+python3 test/compare-wave-mcp.py /path/to/wave-mcp --routes /path/to/isolated-workspace /path/to/apu_dispatch_cases/overlap.fsdb
+```
+
+`--rtl` 同时检查 Workbench 原有的 CRC、X 传播和状态机工具，需支持 `--json-only` 的 Verilator 和修改版 VIDE，可用 `VERILATOR` 与 `WAVE_WORKBENCH_VIDE_PATH` 指定。新建腾讯网表的可选 Python 环境见[配置说明](COMMANDS.md#腾讯-wave-mcp-接口)。设置 `WAVE_WORKBENCH_WAVE_MCP_PYTHON=native` 可单独运行 Verilator 和 VIDE 路径。
+
+`--verdi` 目录应含 `overlap.fsdb`、`issue_order_comparison/overlap.fsdb`、`simv.daidir`、`sources.f` 及对应源码。使用 PATH 中的 `fsdbreport`、`nCompare`、`vcd2fsdb`、`fst2vcd` 和 `vcd2fst`，`fsdb2vcd` 优先取自 `VERDI_HOME/bin`。联用 `--protocol` 时需 `fsdb2fst`，可通过 `FSDB2FST_BIN` 或上述专用 Python 环境提供。联用 `--long` 时还会调用 `vcs` 编译和运行两个腾讯四态 testbench。规则和报告写入临时目录。
+
+`--routes` 需要独立的 VS Code 工作区打开当前版本并启用 `waveWorkbench.mcpEnabled`。测试前台会打开、调整并关闭 CRC 波形。命令在每条路径上从会话创建运行到关闭，重放腾讯样例和本机 CV32 录波，并访问本地视图服务。将 `WAVE_TEST_EXTENSION` 设为已安装扩展的根目录，可直接验证 VSIX 中的 `dist/mcp.js` 和 `dist/mcp-headless.js`。
+
+## 腾讯工具对照
+
+第一列名称可直接在前台、后台 MCP 和 Tcl 使用。第二列列出 Workbench 专用工具，分别沿用自己的参数和返回格式。见[会话与使用示例](COMMANDS.md#腾讯-wave-mcp-接口)。
+
+| 腾讯工具 | Workbench 相关入口 | 已实现范围 |
+| --- | --- | --- |
+| `open_session` | `wave_open` | 打开会话目录或 JSON，解析相对路径、映射与 FST，支持复用和输入版本检查 |
+| `close_session` | `wave_close`、`wave_static_close` | 释放该会话的默认值和资源引用，报告重复关闭 |
+| `session_info` | `wave_list`、`wave_view` | 会话清单、数据集版本、网表健康度、查询默认值和运行统计 |
+| `query_defaults_set` | `wave_query_defaults_set` | 按会话原子更新信号和时间，检查 `defaults_revision` |
+| `query_defaults_get` | `wave_query_defaults_get` | 返回 tick、物理时间、信号和版本 |
+| `query_defaults_clear` | `wave_query_defaults_clear` | 清空条件并递增版本 |
+| `prepare_session` | `wave_open`、`wave_design_attach`、`wave_save_project` | 从 FST、VCD 或 FSDB 加可选 RTL 生成可重新打开的 `session.json` |
+| `open_static_session` | `wave_static_open` | 从源码列表、`.f`、宏和包含目录构建无波形会话 |
+| `convert_vcd_to_fst` | `wave_convert_to_fst` | `vcd2fst` 三种压缩选项、超时和缓存 |
+| `convert_fsdb_to_fst` | `wave_convert_to_fst` | `fsdb2fst`、`.hier`、`info_only`、作用域与信号清单，兼容 Verdi 两步转换 |
+| `find_instances` | `wave_static_instances` | 模块、父实例、名称、层数、数量和噪声过滤 |
+| `list_modules` | `wave_static_modules` | 模块定义和名称筛选 |
+| `scope_info` | `wave_static_instances`、`wave_static_signals` | 实例、定义、子实例和局部信号 |
+| `list_signals` | `wave_search`、`wave_static_signals` | 端口和内部类型、名称、下划线规则、总线聚合 |
+| `signal_info` | `wave_static_signal_info`、`wave_source` | 录波声明、方向、位范围与源码位置 |
+| `signal_values` | `wave_signal_values` | 单点保持值、区间记录、位选、数组与全区间均匀抽样 |
+| `signal_activity` | `wave_activity` | 起点初始化、终点变化、四态占比、首末变化与截断信息 |
+| `find_time_windows` | `wave_find_windows` | 嵌套表达式、四态值、不可判定时长、最短持续时间和命中总数 |
+| `signal_connectivity` | `wave_static_connectivity`、`wave_schematic` | 驱动、负载与跨层次端口连接 |
+| `signal_drivers` | `wave_trace_drivers`、`wave_static_trace` | 赋值、数据和控制输入、唯一编号及源码行 |
+| `signal_loads` | `wave_trace_loads`、`wave_static_trace` | 本地负载和跨模块端口 |
+| `signal_fanin` | `wave_trace_drivers` | 上游依赖和深度、数量限制 |
+| `active_drivers` | `wave_trace_active_drivers` | 游标时刻守卫、候选驱动及选择依据 |
+| `driver_contributors` | `wave_driver_contributors` | 用同一会话的 `driver_unique_id` 读取赋值输入 |
+| `trace_value` | `wave_trace_context` | 追溯驱动、守卫、波形值及分支依据 |
+| `trace_x` | `wave_trace_x`、`wave_trace_x_causes` | 沿数据与控制路径追溯 X/Z |
+| `files` | `wave_static_files` | 按文件名筛选和精确匹配、查文件内模块 |
+| `sample_at_clock` | `wave_sample_at_clock` | 上升沿、下降沿、双沿、稳定值和均匀抽样 |
+| `fsm_transitions` | `wave_fsm` | 状态集合、迁移计数、首次时间和守卫观察 |
+| `signal_downstream` | `wave_trace_downstream` | 逐级下游连接与指定时间后的首次变化 |
+| `fold_transactions` | `wave_fold_transactions` | 条件上升沿触发，FIFO 或四态 ID 配对，保留未配对记录 |
+| `diff_waveforms` | `wave_diff`、`wave_diff_clusters` | 事件与时钟采样、`after`、多次运行分组、首分歧和覆盖标记 |
+| `open_wave_view` | `wave_open`、`wave_diff_trace` | 单波形与双波形联动，返回 `view_id` 和本地浏览器入口 |
+| `update_wave_view` | `wave_view`、`wave_present_trace` | 信号、游标、时间范围、标记和 Markdown 注释 |
+| `get_view_state` | `wave_view` | 请求状态、实际面板状态、注释与版本 |
+| `list_wave_views` | `wave_list` | 列出当前服务管理的波形组 |
+| `close_wave_view` | `wave_close` | 按 `view_id` 或 `all_views` 关闭，释放本地监听 |
 
 ## 扩展宿主
 
@@ -24,6 +194,14 @@
 
 ## RTL Trace
 
+- [x] 在 185 ns 的 A 游标和 445 ns 的在线暂停点之间核对菜单取值。用真实 VCS 仿真、执行回放、VCD、FSDB、Tcl 和 MCP 确认 `apu_en_o` 的输入回调与 RTL 写入位置。比较插桩前后的 13,871 路数字信号记录。[执行核查](RTL_TRACE_AUDIT.md#2026-12-27-从波形变化定位到执行写入)
+- [x] 默认 Node 堆完成带记录的 CV32 APU 遍历，复核 15,072 张分图和 4,171 份分项报告。检查无进展、缺少波形和初始时序证据的标注。[内存与完整度](RTL_TRACE_AUDIT.md#带执行记录的长任务)
+- [x] 长报告改为按图和正文分段生成。验证多字节源码、跨页锚点、图围栏、取消清理和短报告兼容。按游标定位宿主，忙碌窗口可直接续查。 [大报告与窗口路由](RTL_TRACE_AUDIT.md#2026-12-27-大报告与窗口路由)
+- [x] 从波形菜单、MCP 和 Tcl 一次启动单信号遍历，显示分方向进度并支持取消、重新开始和保存报告。RV32A、CV32 APU 在同一预算下的自动遍历与手工续查结果逐字节相同。扩大单段缺口预算后，CV32 APU 的前台与静默三份图再次逐字节相同。[长任务实测](RTL_TRACE_AUDIT.md#2026-12-27-单信号长任务)
+
+- [x] 从单条信号自动追踪变化原因、所有可达驱动和静态负载。双配置仲裁器的 VCD、FST 和 Tcl 核对保持值、变化时刻、静态图、分页、限深后的续查入口及可选详细报告。独立 RTL 会话支持无波形查询。 [使用方法](RTL_TRACE_QUICKSTART.md)
+- [x] 用修改版 VIDE 与真实 KDB 核对省略祖先的跨层兄弟实例引用。VCS 虚接口表达式按实际物理接口列出读写，带副作用的未知分支标为采集不完整。三次在线断点与回放匹配。同步和异步 Verilator DPI 作在线与离线对照。 [核查记录](RTL_TRACE_AUDIT.md)
+- [x] 复跑 RV32A 两个 hart 的三种探针，在求值点截断同 tick 的候选回调，核对保持时刻仍可追到此前的 `ready`。测量同一个 189 根文件工程的冷、热查询。 [性能数据](RTL_TRACE_AUDIT.md)
 - [x] 将扩展宿主的追踪协调文件 `src/wave-analysis.ts` 从 4,851 行拆到 88 行。Linux VS Code 前台 MCP 与静默 MCP 通过真实 VCS/KDB 的两组在线断点和离线回放。拆分前后的分页节点、边、Mermaid 和报告一致，比较报告时归一化了 VIDE revision 与会话标识。类型检查和构建通过，Node 163 项通过、70 项跳过，Playwright 含单独补跑的大型 FST 共 42 项通过，百万信号 FSDB 用例跳过。 [模块职责](ARCHITECTURE.md)
 - [x] 真实 VCS 的动态位选阻塞赋值保留两层分支入口、请求位与写入下标。在线断点与离线回放从 7 ns 的提交 8 追到 `q[2]` 的目标下标，8 ns 的无目标结果 11 可回到带入口证据的求值 10。前台与静默 MCP 的分页图和报告一致，报告比较归一化本地 revision 和会话标识。Chromium 渲染两图，原始和探针波形的四个设计信号共 13 条记录一致。Node 162 项通过、70 项跳过。 [复现步骤](test/fixtures/trace/README.md#vcs-indexed-packed-writes)
 - [x] 真实 VCS 验证带嵌套条件的动态位段 NBA。7 ns 的提交 9 写入 `q[2:3]`，从 `q[2]` 追到 6 ns 的目标下标及两处条件实际读取的位。前台与静默 MCP 的在线图和离线图分别一致，报告比较时归一化本地 revision 和会话标识。Chromium 渲染两图，原始和探针 VCD 的四个设计信号共 12 条初值及变化记录一致。Node 160 项通过、70 项跳过，随后单独通过旧索引和截断范围回归。 [复现步骤](test/fixtures/trace/README.md#vcs-indexed-packed-writes)
@@ -135,7 +313,8 @@
 - [x] 同一构建清单的单个 MCP 批次复用相同信号、方向和预算的 RTL 查询。OpenTitan 三批共 192 段实测复用 37 次，前台与静默 MCP 的节点、边、缺口和源码分页，与缓存前的静默结果逐项一致。Node 108 项通过、67 项跳过。
 - [x] 用真实 VCS VCD 验证单一无延迟连续驱动的组合输入归因。直连和反相排除了无法产生输出的旧值，显式延迟、net 声明延迟和多驱动保留候选。五张时间图在前台和静默 MCP 一致。
 - [x] 验证 VCS 同槽三次重叠 modport 求值。VCD、恢复槽内变化后的 FSDB、在线 MCP 及 VS Code 报告对五次物理值变化返回相同的求值序号。回归覆盖缺失回调时保留兼容组件。
-- [ ] 复核不同调度器、复杂左值与合并更新中的实际物理提交。VCS 同范围 NBA 在观测前合并时保留未观测。支持唯一可核对的 modport 延后传播。
+- [x] 实测参数化 modport 的升降序、拼接和实例覆盖。独立 KDB 和 Verdi NPI 分别验证 VCD、FSDB 的 Driver、Load 及时间图，`BASE=5` 时的 `BASE+1` 指向第 6 位。 [核查](RTL_TRACE_AUDIT.md#2026-12-27-参数覆盖与位映射)
+- [x] 对照 VCS 和 Xcelium 的重叠写入、同范围更新及嵌套拼接。VCS 同范围 NBA 在观测前合并时保留未观测。唯一可核对的 modport 延后传播可归因，存在竞争的回调保留候选。
   - [x] 复验 8 项开放的 RTL Trace 验收，按非跨平台的 7 项更新实现和验证记录。记录包含真实 VCS 和 Verilator 的跨文件引用、虚接口、KDB 端口表达式、宏插桩、外部事件、延后物理回调和单次 `x28` 查询。 [逐项结果](RTL_TRACE_AUDIT.md#2026-11-23-非跨平台修复)
   - [x] 用同一份 RTL 比较同槽三次写入 `q[2:1]`。VCS T-2022.06-SP2 在 2 ns 和 4 ns 分别观测到最终提交 11 和 20，两槽各保留两条未观测结果，位级时间图保留 `incomplete`。Xcelium 23.09-s013 的 VCD 与 VPI 在两槽各保留三次总线变化，4 ns 的 `q[2]` 可按 `changeOrder` 定位回调 9 和 11，写入来源仍为候选。Linux VS Code 前台与静默 MCP 的六份分页图、Mermaid 和报告一致，在线报告仅需归一化会话 ID。VCS 在线与离线原始执行记录逐字节一致，Chromium 渲染六张图。 [复现步骤](test/fixtures/trace/README.md#same-range-nba-writes-in-vcs-and-xcelium)
   - [x] VCS T-2022.06-SP2 同步重叠 modport 样本在 3 ns 取得四次物理提交。VCD、FSDB 及在线暂停回放对提交 13、15、22、23 的归因一致。前台和静默 MCP 设置的提交断点均命中 23，图与报告一致，VS Code 界面报告保留四条提交。延后传播及 4 ns 两组件同时兼容的反例继续报告 `assignment-unobserved`。Node 回归 144 项通过、58 项跳过。

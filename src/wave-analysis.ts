@@ -10,12 +10,15 @@ import type {
   TraceHost,
 } from "./wave-analysis-types";
 import type { TrackTask } from "./wave-extension-types";
-import { createAnalysisProjects } from "./wave-analysis-projects";
+import { createAnalysisProjects, traceProjectOverride } from "./wave-analysis-projects";
 import { createAnalysisBindings } from "./wave-analysis-bindings";
 import { createAnalysisObservations } from "./wave-analysis-observations";
 import { createAnalysisContext } from "./wave-analysis-context";
 import { createAnalysisDesign } from "./wave-analysis-design";
 import { createAnalysisTools } from "./wave-analysis-tools";
+import { createTraceJobs } from "./wave-trace-jobs";
+import type { PresentSignalTrace } from "./wave-signal-report";
+import { createStaticTools } from "./wave-static-tools";
 import { createXCausePages } from "./wave-x-causes";
 import {
   traceExecutionComparisonReport,
@@ -38,6 +41,8 @@ export function createWaveAnalysis<V extends AnalysisView>(
     trackTask,
   );
   const bindings = createAnalysisBindings(host, projects);
+  const lifetime = new AbortController();
+  const staticRtl = createStaticTools(host, projects);
   const observations = createAnalysisObservations(host, getLive, bindings);
   const evidence = createAnalysisContext(host, getLive, bindings, observations);
   const xCausePages = createXCausePages();
@@ -49,6 +54,11 @@ export function createWaveAnalysis<V extends AnalysisView>(
   );
 
   return {
+    presentationContext(viewer: V, workspace: string, args: Record<string, unknown>) {
+      const selection = traceProjectOverride(workspace, args) ?? traceProjectSelection(viewer);
+      const workingDirectory = selection && "workingDirectory" in selection ? selection.workingDirectory : undefined;
+      return { workspace, host, getLive, workingDirectory };
+    },
     traceRtlPosition: projects.traceRtlPosition,
     openTraceBuildProject: projects.openTraceBuildProject,
     readSimulationTrace: projects.readSimulationTrace,
@@ -60,6 +70,7 @@ export function createWaveAnalysis<V extends AnalysisView>(
     bindStaticFrontier: bindings.bindStaticFrontier,
     focusWaveTrace: bindings.focusWaveTrace,
     traceWaveContext: evidence.traceWaveContext,
+    traceWaveX: evidence.traceWaveX,
     verifyWaveTrace: evidence.verifyWaveTrace,
     traceExecutionComparisonReport,
     traceLiveContext: evidence.traceLiveContext,
@@ -74,6 +85,7 @@ export function createWaveAnalysis<V extends AnalysisView>(
       workspace: string,
       findView: (waveform?: unknown) => V | undefined,
       ensureDesign?: (viewer: V) => Promise<unknown>,
+      presentSignalTrace?: PresentSignalTrace<V>,
     ) =>
       createAnalysisTools(
         host,
@@ -85,8 +97,15 @@ export function createWaveAnalysis<V extends AnalysisView>(
         workspace,
         findView,
         xCausePages,
+        staticRtl,
+        createTraceJobs(trackTask, lifetime.signal),
         ensureDesign,
+        presentSignalTrace,
       ),
-    dispose: projects.dispose,
+    dispose() {
+      lifetime.abort();
+      staticRtl.dispose();
+      projects.dispose();
+    },
   };
 }

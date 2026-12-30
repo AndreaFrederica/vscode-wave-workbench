@@ -103,6 +103,7 @@ export interface Viewer {
   attachKdb: (database?: string, edited?: boolean) => Promise<boolean>;
   disposed?: boolean;
   running?: boolean;
+  closeAfterTcl?: () => Promise<void>;
   debugLayout?: boolean;
   syncedEditor?: string;
   revealScope?: string;

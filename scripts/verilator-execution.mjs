@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createReadStream, existsSync } from "node:fs";
+import { mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { Backend } from "../dist/backend.js";
+import { findFsdbPackedMembers } from "../dist/wave-compare-array.js";
 import {
-  digitalValue, femtosecondsPerTick, findComparisonSignal, readSignalEvents,
+  comparisonSignalIssue, digitalValue, femtosecondsPerTick, findComparisonSignal, readSignalEvents,
 } from "../dist/wave-compare.js";
 import {
   codeOnly,
+  fixedPackedWriteMembers,
   packedExecutionIndexOperand,
   synchronousCallEnd,
   simpleAssignmentMacro,
@@ -28,6 +30,7 @@ import {
   vscOperandExpression,
 } from "../dist/rtl-selection.js";
 import {
+  isExecutionEvent,
   isObservationCoverage,
   isStatementScopes,
   readExecutionSourceMap,
@@ -106,13 +109,16 @@ function offset(lineStarts, position) {
   return offset;
 }
 
-async function generate(mapsFile, output, externalFile, vcsNba = false, liveScale) {
+async function generate(mapsFile, output, externalFile, { nbaSimulator, liveScale } = {}) {
+  const taggedNba = !!nbaSimulator;
+  const xcelium = nbaSimulator === "xcelium";
   const maps = JSON.parse(await readFile(mapsFile, "utf8"));
   if (!Array.isArray(maps) || !maps.length)
     throw Error("Supply an array of execution maps.");
   const files = new Map();
   const statements = {};
   const sites = [];
+  const scheduleSites = new Set();
   const processSites = new Map();
   const seen = new Set();
   const externalAssignments = new Set();
@@ -169,7 +175,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
     }
     if (external.fileReads !== undefined) {
       if (
-        !vcsNba ||
+        !taggedNba ||
         !external.fileReads ||
         typeof external.fileReads !== "object" ||
         Array.isArray(external.fileReads)
@@ -184,7 +190,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
         fileReads.set(assignment, step);
       }
     }
-    if (vcsNba && [...externalAssignments].some((id) => !fileReads.has(id)))
+    if (taggedNba && [...externalAssignments].some((id) => !fileReads.has(id)))
       throw Error("VCS external captures currently require a fileReads entry.");
   }
   for (const map of maps) {
@@ -192,12 +198,15 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
       map.signal ?? "",
     );
     const [, signal, word] = target ?? [];
+    if (map.captureNbaSchedule && nbaSimulator !== "vcs")
+      throw Error("Use generate-vcs-nba for VCS schedule tag capture.");
     if (
       map.schemaVersion !== 1 ||
+      (map.captureNbaSchedule !== undefined && typeof map.captureNbaSchedule !== "boolean") ||
       !target ||
       !Array.isArray(map.statements) ||
       (word !== undefined &&
-        (!vcsNba ||
+        (!taggedNba ||
           !map.statements.length ||
           String(Number(word)) !== word ||
           Number(word) < -2147483648 ||
@@ -225,6 +234,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
         guardEntries,
         arrayElement,
         modport,
+        concatenation,
         macro,
         macroRewrite,
       } = entry;
@@ -245,14 +255,14 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
           (frameLocals.shapes !== undefined && !isLocalOperandShapes(frameLocals.shapes, frameLocals.widths)) || macro))
         throw Error("Invalid Verilator local variable probe.");
       const arraySelector = arrayElement?.selector;
-      if (indexedTags !== undefined && (indexedTags !== true || !vcsNba ||
+      if (indexedTags !== undefined && (indexedTags !== true || !taggedNba ||
           kind !== "nonblocking" || word !== undefined ||
           !(targetIndex || (Array.isArray(packedTarget?.selectors) &&
             packedTarget.selectors.some(packedExecutionIndexOperand)))))
         throw Error("Indexed NBA tags require a dynamic packed write.");
       if (packedTarget !== undefined) {
         const { selectors, dimensions, part } = packedTarget ?? {};
-        if (!vcsNba || !["blocking", "nonblocking"].includes(kind) || targetIndex || targetRange ||
+        if (!taggedNba || !["blocking", "nonblocking"].includes(kind) || targetIndex || targetRange ||
             arrayElement || !Array.isArray(selectors) || !Array.isArray(dimensions) ||
             dimensions.length < 2 || dimensions.length > 8 ||
             !selectors.length || selectors.length > dimensions.length ||
@@ -281,7 +291,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
       const packedSelectors = packedTarget?.selectors.map(packedExecutionIndexOperand).filter(Boolean) ?? [];
       if (
         sampleOperands !== undefined &&
-        (!vcsNba ||
+        (!taggedNba ||
           (kind !== "nonblocking" && kind !== "blocking") ||
           !Array.isArray(sampleOperands) ||
           !sampleOperands.length ||
@@ -298,7 +308,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
         );
       if (
         sampleGuards !== undefined &&
-        (!vcsNba ||
+        (!taggedNba ||
           !Array.isArray(sampleGuards) ||
           !sampleGuards.length ||
           new Set(sampleGuards).size !== sampleGuards.length ||
@@ -368,14 +378,14 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
         );
       if (
         macro &&
-        (vcsNba ||
+        (taggedNba ||
           !identifier.test(macro.name ?? "") ||
           macro.definition?.file !== source.file ||
           macro.definition?.sha256 !== source.sha256)
       )
         throw Error("Invalid Verilator macro source mapping.");
       if (macroRewrite !== undefined && (
-        !vcsNba || kind !== "nonblocking" || word !== undefined || modport ||
+        !taggedNba || kind !== "nonblocking" || word !== undefined || modport ||
         !source.macro || !identifier.test(source.macro.name ?? "") ||
         !hash.test(source.macro.definition?.sha256 ?? "") ||
         !source.macro.definition?.file || !macroRewrite ||
@@ -396,7 +406,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
       )) throw Error("Invalid VCS macro source mapping.");
       if (
         targetRange !== undefined &&
-        (!vcsNba ||
+        (!taggedNba ||
           !Array.isArray(targetRange) ||
           targetRange.length !== 2 ||
           !targetRange.every(
@@ -412,7 +422,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
         );
       if (
         targetIndex !== undefined &&
-        (!vcsNba ||
+        (!taggedNba ||
           (kind !== "nonblocking" && kind !== "blocking") ||
           targetRange !== undefined ||
           typeof targetIndex !== "string" ||
@@ -433,7 +443,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
         );
       if (
         modport !== undefined &&
-        (!vcsNba ||
+        (!taggedNba ||
           !modport ||
           kind !== "blocking" ||
           word !== undefined ||
@@ -455,6 +465,18 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
           externalAssignments.has(statementId))
       )
         throw Error("Invalid VCS output modport component.");
+      if (concatenation !== undefined) {
+        const { component, width, rhsRange } = concatenation ?? {};
+        if (!taggedNba || word !== undefined || modport || targetIndex || packedTarget ||
+            macro || macroRewrite || guardEntries || sampleGuards || externalAssignments.has(statementId) ||
+            !Number.isInteger(component) || component < 0 || component >= 64 ||
+            !Number.isInteger(width) || width < 1 || width > 4096 ||
+            !Array.isArray(rhsRange) || rhsRange.length !== 2 ||
+            !rhsRange.every(bit => Number.isInteger(bit) && bit >= 0 && bit < width) ||
+            rhsRange[0] < rhsRange[1] ||
+            (targetRange && Math.abs(targetRange[0] - targetRange[1]) !== rhsRange[0] - rhsRange[1]))
+          throw Error("Invalid packed concatenation component.");
+      }
       if (seen.has(statementId))
         throw Error("Duplicate selected statement " + statementId);
       if (Object.hasOwn(statements, statementId))
@@ -515,6 +537,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
       }
       const site = digest(
         JSON.stringify([source.sha256, source.line, source.column, map.signal,
+          ...(concatenation ? ["component", concatenation.component] : []),
           ...(macroRewrite?.site ? [macroRewrite.site.statement] : [])]),
       );
       const previous = file.replacements.get(site);
@@ -531,6 +554,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
           JSON.stringify(previous.guardEntries) !==
             JSON.stringify(guardEntries) ||
           JSON.stringify(previous.packedTarget) !== JSON.stringify(packedTarget) ||
+          JSON.stringify(previous.concatenation) !== JSON.stringify(concatenation) ||
           previous.indexedTags !== indexedTags ||
           JSON.stringify(previous.macroRewrite) !== JSON.stringify(macroRewrite))
       )
@@ -550,6 +574,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
             ":" +
             source.line,
         );
+      if (map.captureNbaSchedule && kind === "nonblocking") scheduleSites.add(site);
       file.replacements.set(site, {
         site,
         signal,
@@ -558,6 +583,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
         operator,
         macro,
         macroRewrite,
+        concatenation,
         kind,
         frameLocals: frameLocals ?? previous?.frameLocals,
         targetRange,
@@ -588,6 +614,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
         processId,
         kind,
         ...(frameLocals ? { frameLocals } : {}),
+        ...(concatenation ? { concatenation } : {}),
         ...(targetRange ? { targetRange } : {}),
         ...(targetIndex ? { targetIndex } : {}),
         ...(targetIndexedPart ? { targetIndexedPart } : {}),
@@ -637,7 +664,13 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
     if (!seen.has(assignment))
       throw Error("Unknown external evaluation assignment " + assignment);
   if (!sites.length) throw Error("No assignments were selected.");
+  const hasBlockingParts = sites.some(
+    ({ kind, targetIndexedPart, packedTarget, concatenation, targetRange }) =>
+      kind === "blocking" && (targetIndexedPart || packedTarget || (concatenation && targetRange)),
+  );
+  const imports = probeImports(sites, liveScale, taggedNba, hasBlockingParts, fileReads);
   const nbaTags = new Map();
+  const scheduleTags = new Map();
   const names = new Set([
     "wave_workbench_probe.sv",
     "wave_workbench_probes.h",
@@ -660,6 +693,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
     const nbaDeclarations = new Map();
     const nbaGroups = new Map();
     const arrayWrites = new Map();
+    const compoundWrites = new Map();
     const guardLocals = new Map();
     const guardWraps = new Map();
     const guardReaders = new Map();
@@ -681,7 +715,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
       for (const instance of instances)
         sites.push({ site, instance, processId: "", statementId: "", signal: "", kind: "call" });
     }
-    if (vcsNba) {
+    if (taggedNba) {
       for (const write of file.replacements.values()) {
         if (write.kind !== "nonblocking") continue;
         const start = offset(lineStarts, write.source);
@@ -698,15 +732,37 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
             throw Error("NBA probe variable already exists in " + filename);
           declarations.set(tag, group[0].indexedTags);
           for (const write of group) nbaTags.set(write.site, tag);
+          // Independent per-site tags can still fire when VCS coalesces the
+          // common destination tag. Keep that common tag for commit checks.
+          if (group.length < 2 || !group.some(write => scheduleSites.has(write.site))) continue;
+          for (const write of group) {
+            if (write.word !== undefined || write.indexedTags || write.packedTarget ||
+                write.macroRewrite || write.targetIndex || write.concatenation) continue;
+            const scheduleTag = "wave_workbench_nba_schedule_" + write.site.slice(0, 16);
+            if (lexical.includes(scheduleTag) || declarations.has(scheduleTag))
+              throw Error("NBA schedule variable already exists in " + filename);
+            declarations.set(scheduleTag, false);
+            scheduleTags.set(write.site, scheduleTag);
+          }
         }
         nbaDeclarations.set(headerEnd, declarations);
       }
     }
+    for (const write of file.replacements.values()) {
+      if (!write.concatenation) continue;
+      const start = offset(lineStarts, write.source);
+      const components = compoundWrites.get(start) ?? [];
+      components.push(write);
+      compoundWrites.set(start, components);
+    }
+    for (const [start, components] of compoundWrites)
+      edits.push(packedConcatenationEdit(start, components, text, lexical, lineStarts, nbaTags, xcelium));
     for (const {
       site,
       signal,
       source,
       operator,
+      concatenation,
       macro,
       macroRewrite,
       kind,
@@ -724,6 +780,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
       word,
       arraySelector,
     } of file.replacements.values()) {
+      if (concatenation) continue;
       const start = offset(lineStarts, source);
       const op = offset(lineStarts, operator);
       const token = kind === "blocking" ? "=" : "<=";
@@ -809,7 +866,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
         calls.delete(start);
       }
       const lexicalRhs = macroRewrite ? codeOnly(originalRhs) : lexical.slice(op + token.length, end);
-      let rhs = vcsNba ? originalRhs : originalRhs.trim();
+      let rhs = taggedNba ? originalRhs : originalRhs.trim();
       const descriptor =
         fileRead &&
         /^\s*\$fgetc\s*\(\s*([A-Za-z_][\w$]*)\s*\)\s*$/.exec(
@@ -1010,12 +1067,14 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
         ");";
       let write = savedTarget + " " + token + " " + sample + ";";
       let nbaToken;
-      if (kind === "nonblocking" && vcsNba) {
+      if (kind === "nonblocking" && taggedNba) {
         nbaToken = sample + "_ordinal";
         const tag = nbaTags.get(site) +
           (indexedTags ? "[" + nbaToken + " % " + nbaIndexTagCount + "]" : "");
-        const taggedWrite = "{ " + savedTarget + ", " + tag + " } <= { " +
-          sample + ", " + nbaToken + " };";
+        const scheduleTag = scheduleTags.get(site);
+        const taggedWrite = scheduleTag
+          ? taggedNbaWrite(savedTarget, sample, `${scheduleTag}, ${tag}`, `${nbaToken}, ${nbaToken}`, false)
+          : taggedNbaWrite(savedTarget, sample, tag, nbaToken, xcelium);
         let observedWrite = taggedWrite;
         if (targetIndexedPart) {
           const base = "$signed(64'(" + savedIndex + "))";
@@ -1146,7 +1205,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
           : []),
         "end",
         ...(liveScale ? ["end"] : []),
-      ].join(vcsNba ? " " : "\n");
+      ].join(taggedNba ? " " : "\n");
       if (macroRewrite) {
         const before = macroRewrite.prefix + " ";
         const after = macroRewrite.suffix ? " " + macroRewrite.suffix : "";
@@ -1168,7 +1227,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
             // Preserve subsequent KDB line numbers when the generated path is mapped to the original RTL.
             replacement:
               replacement +
-              (vcsNba
+              (taggedNba
                 ? "\n".repeat(
                     text.slice(start, fileRead ? end : op).match(/\n/g)
                       ?.length ?? 0,
@@ -1197,7 +1256,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
     }
     for (const write of arrayWrites.values())
       edits.push(
-        wrapStandaloneWait(text, vcsArrayNbaEdit(write), write.standaloneWait),
+        wrapStandaloneWait(text, vcsArrayNbaEdit(write, xcelium), write.standaloneWait),
       );
     for (const [key, group] of file.modports) {
       const start = offset(lineStarts, group.source);
@@ -1314,7 +1373,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
       const first = offset(lineStarts, body.first);
       const wraps = body.wrapEnd !== undefined;
       if (wraps) {
-        if (!vcsNba || kind !== "process" || body.wrapEnd?.file !== body.first.file || begin !== first)
+        if (!taggedNba || kind !== "process" || body.wrapEnd?.file !== body.first.file || begin !== first)
           throw Error("Invalid VCS process body in " + filename);
         const end = offset(lineStarts, body.wrapEnd);
         if (end <= first || !/(?:;|\bend)\s*$/.test(lexical.slice(first, end)))
@@ -1347,6 +1406,7 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
         });
       }
     }
+    if (xcelium) localizeProbeImports(edits, lexical, filename, imports);
     edits.sort((a, b) => b.start - a.start || b.end - a.end);
     let previous = text.length;
     file.contents = text;
@@ -1364,29 +1424,32 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
       throw Error("Duplicate generated filename " + file.name);
     names.add(file.name);
   }
+  if (maps.some(map => map.captureNbaSchedule) && !scheduleTags.size)
+    throw Error("Schedule capture requires repeated fixed nonblocking writes to the same destination.");
   await mkdir(output);
-  if (vcsNba)
+  if (taggedNba)
     for (const site of sites) {
       if (nbaTags.has(site.site)) site.nbaTag = nbaTags.get(site.site);
+      if (scheduleTags.has(site.site)) site.nbaScheduleTag = scheduleTags.get(site.site);
     }
   const hasModports = sites.some(({ owner }) => owner);
-  const hasBlockingParts = sites.some(
-    ({ kind, targetIndexedPart, packedTarget }) =>
-      kind === "blocking" && (targetIndexedPart || packedTarget),
-  );
   const probeMap =
     JSON.stringify(
       {
         statements,
         sites,
-        ...(vcsNba ? { vcsNba: true } : {}),
+        ...(xcelium ? { xceliumNba: true } : taggedNba ? { vcsNba: true } : {}),
         ...(hasModports ? { vcsModportCallbacks: true } : {}),
       },
       null,
       2,
     ) + "\n";
-  const vcsMetadata = vcsNba
+  const vcsMetadata = taggedNba
     ? "#define WAVE_WORKBENCH_VCS_NBA_TAGS 1\n" +
+      (scheduleTags.size
+        ? "#define WAVE_WORKBENCH_NBA_SCHEDULE_TAGS { " +
+          sites.map(site => site.nbaScheduleTag ? JSON.stringify(site.nbaScheduleTag) : "0").join(", ") + " }\n"
+        : "") +
       (sites.some(({ indexedTags }) => indexedTags)
         ? "#define WAVE_WORKBENCH_NBA_INDEX_TAG_COUNT " + nbaIndexTagCount + "\n" : "") +
       "#define WAVE_WORKBENCH_VCS_PROBE_TARGETS { " +
@@ -1436,97 +1499,12 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
       scale: liveScale,
       statements,
     }) + "\n")] : []),
-    writeFile(
+    !xcelium && writeFile(
       path.join(output, "wave_workbench_probe.sv"),
       [
         "/* verilator lint_off TIMESCALEMOD */",
         "package wave_workbench_probe;",
-        '  import "DPI-C" context function void wave_workbench_write(input string site, input string value, input bit committed);',
-        ...(liveScale ? [
-          '  import "DPI-C" context function void wave_workbench_statement_entry_scoped(input string site, input string scope_name, input string file, input int line, input int column);',
-          '  import "DPI-C" context function void wave_workbench_statement_entry_locals(input string site, input string scope_name, input string file, input int line, input int column, input string routine_name, input string values);',
-          '  import "DPI-C" context function void wave_workbench_write_scoped(input string site, input string scope_name, input string value, input bit committed);',
-          '  import "DPI-C" context function void wave_workbench_process_scoped(input string site, input string scope_name);',
-          '  import "DPI-C" context function void wave_workbench_branch_scoped(input string site, input string scope_name);',
-          '  import "DPI-C" function void wave_workbench_call_enter(input string caller, input string callee, input string file, input int line, input int column);',
-          '  import "DPI-C" function void wave_workbench_call_leave(input string callee);',
-          '  import "DPI-C" function void wave_workbench_call_enter_scoped(input string site, input string scope_name, input string caller, input string callee, input string file, input int line, input int column);',
-          '  import "DPI-C" function void wave_workbench_call_leave_scoped(input string site, input string scope_name, input string callee);',
-        ] : []),
-        ...(vcsNba
-          ? [
-              '  import "DPI-C" context function longint unsigned wave_workbench_nba_evaluate(input string site, input string value);',
-              '  import "DPI-C" context function longint unsigned wave_workbench_nba_evaluate_index(input string site, input string value, input string index_value);',
-              ...(sites.some(
-                ({ kind, targetIndex, sampleOperands, sampleGuards, packedTarget }) =>
-                  kind === "nonblocking" && (packedTarget || (targetIndex && (sampleOperands || sampleGuards))),
-              )
-                ? [
-                    '  import "DPI-C" context function longint unsigned wave_workbench_nba_evaluate_index_sampled(input string site, input string value, input string index_value, input string operands, input string guards);',
-                  ]
-                : []),
-              ...(sites.some(
-                ({ kind, targetIndex }) => kind === "blocking" && targetIndex,
-              )
-                ? [
-                    '  import "DPI-C" context function void wave_workbench_blocking_write_index(input string site, input string value, input string index_value, input int low_index, input int high_index, input bit committed, input string operands);',
-                  ]
-                : []),
-              ...(hasBlockingParts
-                ? [
-                    '  import "DPI-C" context function void wave_workbench_blocking_write_part(input string site, input string value, input string index_value, input int left, input int right, input bit committed, input string storage, input string operands, input string guards);',
-                  ]
-                : []),
-              ...(sites.some(
-                ({ kind, targetIndex, guardEntries }) =>
-                  kind === "blocking" && targetIndex && guardEntries,
-              )
-                ? [
-                    '  import "DPI-C" context function void wave_workbench_blocking_evaluate_index_guarded(input string site, input string value, input string index_value, input int low_index, input int high_index, input string operands, input string guards);',
-                  ]
-                : []),
-              ...(sites.some(
-                ({ sampleOperands, sampleGuards }) =>
-                  sampleOperands || sampleGuards,
-              )
-                ? [
-                    '  import "DPI-C" context function longint unsigned wave_workbench_nba_evaluate_sampled(input string site, input string value, input string operands);',
-                  ]
-                : []),
-              ...(sites.some(
-                ({ kind, targetIndex, sampleOperands, sampleGuards }) =>
-                  kind === "blocking" &&
-                  !targetIndex &&
-                  (sampleOperands || sampleGuards),
-              )
-                ? [
-                    '  import "DPI-C" context function void wave_workbench_blocking_evaluate_sampled(input string site, input string value, input string operands);',
-                  ]
-                : []),
-              ...(sites.some(({ guardEntries }) => guardEntries)
-                ? [
-                    '  import "DPI-C" context function longint unsigned wave_workbench_nba_evaluate_guarded(input string site, input string value, input string operands, input string guards);',
-                    '  import "DPI-C" context function longint unsigned wave_workbench_guard_tick();',
-                    '  import "DPI-C" context function longint unsigned wave_workbench_guard_next_ordinal();',
-                  ]
-                : []),
-              ...(sites.some(
-                ({ kind, guardEntries }) => kind === "blocking" && guardEntries,
-              )
-                ? [
-                    '  import "DPI-C" context function void wave_workbench_blocking_evaluate_guarded(input string site, input string value, input string operands, input string guards);',
-                  ]
-                : []),
-            ]
-          : []),
-        '  import "DPI-C" context function void wave_workbench_begin_evaluation(input string site);',
-        ...(fileReads.size
-          ? [
-              '  import "DPI-C" context function void wave_workbench_file_read(input string site, input int offset, input int value);',
-            ]
-          : []),
-        '  import "DPI-C" context function void wave_workbench_process(input string site);',
-        '  import "DPI-C" context function void wave_workbench_branch(input string site);',
+        ...imports,
         "endpackage",
         "/* verilator lint_on TIMESCALEMOD */",
         "",
@@ -1560,6 +1538,215 @@ async function generate(mapsFile, output, externalFile, vcsNba = false, liveScal
         "\n",
     ),
   ]);
+}
+
+function probeImports(sites, liveScale, taggedNba, hasBlockingParts, fileReads) {
+  return [
+    '  import "DPI-C" context function void wave_workbench_write(input string site, input string value, input bit committed);',
+    ...(liveScale ? [
+      '  import "DPI-C" context function void wave_workbench_statement_entry_scoped(input string site, input string scope_name, input string file, input int line, input int column);',
+      '  import "DPI-C" context function void wave_workbench_statement_entry_locals(input string site, input string scope_name, input string file, input int line, input int column, input string routine_name, input string values);',
+      '  import "DPI-C" context function void wave_workbench_write_scoped(input string site, input string scope_name, input string value, input bit committed);',
+      '  import "DPI-C" context function void wave_workbench_process_scoped(input string site, input string scope_name);',
+      '  import "DPI-C" context function void wave_workbench_branch_scoped(input string site, input string scope_name);',
+      '  import "DPI-C" function void wave_workbench_call_enter(input string caller, input string callee, input string file, input int line, input int column);',
+      '  import "DPI-C" function void wave_workbench_call_leave(input string callee);',
+      '  import "DPI-C" function void wave_workbench_call_enter_scoped(input string site, input string scope_name, input string caller, input string callee, input string file, input int line, input int column);',
+      '  import "DPI-C" function void wave_workbench_call_leave_scoped(input string site, input string scope_name, input string callee);',
+    ] : []),
+    ...(taggedNba
+      ? [
+          '  import "DPI-C" context function longint unsigned wave_workbench_nba_evaluate(input string site, input string value);',
+          '  import "DPI-C" context function longint unsigned wave_workbench_nba_evaluate_index(input string site, input string value, input string index_value);',
+          ...(sites.some(
+            ({ kind, targetIndex, sampleOperands, sampleGuards, packedTarget }) =>
+              kind === "nonblocking" && (packedTarget || (targetIndex && (sampleOperands || sampleGuards))),
+          )
+            ? [
+                '  import "DPI-C" context function longint unsigned wave_workbench_nba_evaluate_index_sampled(input string site, input string value, input string index_value, input string operands, input string guards);',
+              ]
+            : []),
+          ...(sites.some(
+            ({ kind, targetIndex }) => kind === "blocking" && targetIndex,
+          )
+            ? [
+                '  import "DPI-C" context function void wave_workbench_blocking_write_index(input string site, input string value, input string index_value, input int low_index, input int high_index, input bit committed, input string operands);',
+              ]
+            : []),
+          ...(hasBlockingParts
+            ? [
+                '  import "DPI-C" context function void wave_workbench_blocking_write_part(input string site, input string value, input string index_value, input int left, input int right, input bit committed, input string storage, input string operands, input string guards);',
+              ]
+            : []),
+          ...(sites.some(
+            ({ kind, targetIndex, guardEntries }) =>
+              kind === "blocking" && targetIndex && guardEntries,
+          )
+            ? [
+                '  import "DPI-C" context function void wave_workbench_blocking_evaluate_index_guarded(input string site, input string value, input string index_value, input int low_index, input int high_index, input string operands, input string guards);',
+              ]
+            : []),
+          ...(sites.some(
+            ({ sampleOperands, sampleGuards }) =>
+              sampleOperands || sampleGuards,
+          )
+            ? [
+                '  import "DPI-C" context function longint unsigned wave_workbench_nba_evaluate_sampled(input string site, input string value, input string operands);',
+              ]
+            : []),
+          ...(sites.some(
+            ({ kind, targetIndex, sampleOperands, sampleGuards }) =>
+              kind === "blocking" &&
+              !targetIndex &&
+              (sampleOperands || sampleGuards),
+          )
+            ? [
+                '  import "DPI-C" context function void wave_workbench_blocking_evaluate_sampled(input string site, input string value, input string operands);',
+              ]
+            : []),
+          ...(sites.some(({ guardEntries }) => guardEntries)
+            ? [
+                '  import "DPI-C" context function longint unsigned wave_workbench_nba_evaluate_guarded(input string site, input string value, input string operands, input string guards);',
+                '  import "DPI-C" context function longint unsigned wave_workbench_guard_tick();',
+                '  import "DPI-C" context function longint unsigned wave_workbench_guard_next_ordinal();',
+              ]
+            : []),
+          ...(sites.some(
+            ({ kind, guardEntries }) => kind === "blocking" && guardEntries,
+          )
+            ? [
+                '  import "DPI-C" context function void wave_workbench_blocking_evaluate_guarded(input string site, input string value, input string operands, input string guards);',
+              ]
+            : []),
+        ]
+      : []),
+    '  import "DPI-C" context function void wave_workbench_begin_evaluation(input string site);',
+    ...(fileReads.size
+      ? [
+          '  import "DPI-C" context function void wave_workbench_file_read(input string site, input int offset, input int value);',
+        ]
+      : []),
+    '  import "DPI-C" context function void wave_workbench_process(input string site);',
+    '  import "DPI-C" context function void wave_workbench_branch(input string site);',
+  ];
+}
+
+// A package-level DPI import gives Xcelium the package scope. Import in the
+// writing module so svGetScope() identifies the actual elaborated instance.
+function localizeProbeImports(edits, lexical, filename, imports) {
+  const modules = new Set();
+  for (const edit of edits) {
+    if (!edit.replacement.includes("wave_workbench_probe::")) continue;
+    const calls = codeOnly(edit.replacement).matchAll(
+      /\bwave_workbench_probe::(?=wave_workbench_\w+\()/g,
+    );
+    let end = 0;
+    let text = "";
+    for (const call of calls) {
+      text += edit.replacement.slice(end, call.index);
+      end = call.index + call[0].length;
+    }
+    if (!end) continue;
+    edit.replacement = text + edit.replacement.slice(end);
+    modules.add(moduleHeaderEnd(lexical, edit.start, filename));
+  }
+  for (const start of modules)
+    edits.push({ start, end: start, replacement: imports.join(" ") });
+}
+
+function taggedNbaWrite(target, value, tag, ordinal, xcelium) {
+  // The tag callback samples the target. Xcelium updates the right-hand
+  // concatenation member first, VCS updates the left-hand member first.
+  return xcelium
+    ? `{ ${tag}, ${target} } <= { ${ordinal}, ${value} };`
+    : `{ ${target}, ${tag} } <= { ${value}, ${ordinal} };`;
+}
+
+// All selected components share one RHS evaluation and one physical assignment.
+// A trace may select just one member of a larger concatenation.
+function packedConcatenationEdit(start, writes, text, lexical, lineStarts, nbaTags, xcelium) {
+  writes.sort((a, b) => a.concatenation.component - b.concatenation.component);
+  const first = writes[0];
+  const { width } = first.concatenation;
+  const nba = first.kind === "nonblocking";
+  const operator = nba ? "<=" : "=";
+  const op = offset(lineStarts, first.operator);
+  const end = lexical.indexOf(";", op + operator.length);
+  const members = fixedPackedWriteMembers(text.slice(start, op));
+  const expression = vscOperandExpression(text.slice(op + operator.length, end));
+  if (!members || !expression || end < 0 || !lexical.startsWith(operator, op))
+    throw Error("Source does not match a fixed packed concatenation write.");
+  const lhs = lexical.slice(start, op).replace(/\s+/g, "");
+  const sample = "wave_probe_" + first.site.slice(0, 16);
+  if (lexical.includes(sample)) throw Error("Concatenation probe variable already exists.");
+  const rhs = expression.code.trim().replace(/\s+/g, " ");
+  const declarations = [`automatic logic [${width - 1}:0] ${sample} = ${rhs};`];
+  const before = [];
+  const after = [];
+  const tags = [];
+  const tokens = [];
+  let previousComponent = -1;
+  let remaining = width;
+  // A partial map can omit intervening destinations. Explicit ranges still
+  // have known widths, and every unselected whole signal consumes at least one bit.
+  function checkGap(component, gap) {
+    const skipped = members.slice(previousComponent + 1, component);
+    const minimum = skipped.reduce((total, { range }) =>
+      total + (range ? Math.abs(range[0] - range[1]) + 1 : 1), 0);
+    if (gap < minimum || (gap > minimum && skipped.every(member => member.range)))
+      throw Error("Invalid packed concatenation RHS offsets.");
+  }
+  for (const write of writes) {
+    const { component, rhsRange } = write.concatenation;
+    const member = members[component];
+    const range = write.targetRange;
+    if (first.kind !== write.kind || offset(lineStarts, write.operator) !== op ||
+        width !== write.concatenation.width || component <= previousComponent ||
+        !member || member.name !== write.signal || member.range?.[0] !== range?.[0] ||
+        member.range?.[1] !== range?.[1])
+      throw Error("Conflicting packed concatenation probe mappings.");
+    checkGap(component, remaining - rhsRange[0] - 1);
+    previousComponent = component;
+    remaining = rhsRange[1];
+    const target = write.signal + (range ? `[${range.join(":")}]` : "");
+    const part = sample + "_part_" + component;
+    declarations.push(`automatic type(${target}) ${part} = ${sample}[${rhsRange.join(":")}];`);
+    const operands = write.sampleOperands;
+    if (operands && (operands.length !== expression.names.length ||
+        !operands.every(name => expression.names.includes(name))))
+      throw Error("Concatenation operands do not match the sampled RHS.");
+    const values = operands
+      ? `, $sformatf("${operands.map(name => name + "=%b").join(",")}", ${operands.join(", ")})`
+      : "";
+    const args = `${JSON.stringify(write.site)}, $sformatf("%b", ${part})`;
+    const probe = "wave_workbench_probe::wave_workbench_";
+    if (nba) {
+      const token = part + "_ordinal";
+      const evaluate = probe + "nba_evaluate" + (operands ? "_sampled" : "");
+      declarations.push(`automatic longint unsigned ${token} = ${evaluate}(${args}${values});`);
+      tokens.push(token);
+      tags.push(nbaTags.get(write.site));
+    } else {
+      before.push(operands
+        ? `${probe}blocking_evaluate_sampled(${args}${values});`
+        : `${probe}write(${args}, 0);`);
+      after.push(range
+        ? `${probe}blocking_write_part(${args}, "${range[1]}", $left(${write.signal}), $right(${write.signal}), 1, $sformatf("%b", ${write.signal}), "", "");`
+        : `${probe}write(${JSON.stringify(write.site)}, $sformatf("%b", ${target}), 1);`);
+    }
+  }
+  checkGap(members.length, remaining);
+  // Mirror the simulator's member update order for the post-write readbacks.
+  // Correlation still checks the observed bus transitions against the probes.
+  if (xcelium) after.reverse();
+  const original = `${lhs} ${operator} ${sample};`;
+  const tagged = nba && taggedNbaWrite(lhs, sample, tags.join(", "), tokens.join(", "), xcelium);
+  const assignment = nba ? `if (|{${tokens.join(", ")}}) ${tagged} else ${original}` : original;
+  return {
+    start, end: end + 1,
+    replacement: ["begin", ...declarations, ...before, assignment, ...after, "end"].join(" ") +
+      "\n".repeat(text.slice(start, end).match(/\n/g)?.length ?? 0),
+  };
 }
 
 function moduleHeaderEnd(lexical, start, filename) {
@@ -1617,7 +1804,7 @@ function groupVcsNbaTags(writes) {
     let tag = prefix;
     const dynamic = write.targetIndex !== undefined ||
       write.packedTarget?.selectors.some(packedExecutionIndexOperand);
-    if (dynamic) {
+    if (dynamic || write.concatenation) {
       tag += "_statement_" + write.site.slice(0, 16);
     } else if (write.targetRange) {
       const low = Math.min(...write.targetRange);
@@ -1859,7 +2046,7 @@ function vcsArrayNbaEdit({
   precedingLines,
   variants,
   guardLocals,
-}) {
+}, xcelium) {
   const local = "wave_probe_" + variants[0].site.slice(0, 16);
   const index = local + "_word";
   const value = local + "_value";
@@ -1906,15 +2093,9 @@ function vcsArrayNbaEdit({
         vcsGuardArguments(entryValues) +
         "); if (" +
         ordinal +
-        " != 0) { " +
-        target +
-        ", " +
-        tag +
-        " } <= { " +
-        value +
-        ", " +
-        ordinal +
-        " }; else " +
+        " != 0) " +
+        taggedNbaWrite(target, value, tag, ordinal, xcelium) +
+        " else " +
         write +
         " end"
       );
@@ -2091,7 +2272,28 @@ async function seal(probesFile, waveform, scale, raw, output, coverageFile) {
     coverageFile && JSON.parse(await readFile(coverageFile, "utf8"));
   if (coverageFile) validateCoverage(coverage, sites);
   async function* events() {
-    yield* createReadStream(raw);
+    // Verilator writes a diagnostic to the harness stdout on $finish.
+    // Preserve the original event sequence, including any gaps for replay.
+    const capture = createReadStream(raw);
+    const lines = createInterface({ input: capture, crlfDelay: Infinity });
+    try {
+      let buffer = "";
+      for await (const line of lines) {
+        if (!line.trim() || /^- .+:\d+: Verilog \$finish\s*$/.test(line)) continue;
+        const event = JSON.parse(line);
+        if (event?.type !== "end" && !isExecutionEvent(event))
+          throw Error("Invalid Verilator execution event.");
+        buffer += line + "\n";
+        if (buffer.length >= 65536) {
+          yield buffer;
+          buffer = "";
+        }
+      }
+      if (buffer) yield buffer;
+    } finally {
+      lines.close();
+      capture.destroy();
+    }
   }
   await sealRecording(waveform, scale, events(), output, probes, {
     statements,
@@ -2161,7 +2363,10 @@ async function sealVpi(
           .map(({ instance, signal }) => instance + "." + signal),
       );
       if (!targets.size) throw Error("Reference validation needs recorded signal names.");
-      await checkReferenceHistory(referenceWave, waveform, targets);
+      // Older driver captures carry one mask character per registered bit.
+      const widths = new Map(coverage?.signals.map(({ instance, signal, width, driverChangeMask }) =>
+        [instance + "." + signal, width ?? driverChangeMask?.length]));
+      await checkReferenceHistory(referenceWave, waveform, targets, widths);
     }
     const unit = Math.ceil(-precision / 3);
     const scale =
@@ -2192,10 +2397,32 @@ async function sealVpi(
   }
 }
 
-async function checkReferenceHistory(reference, waveform, signals) {
-  const binary = process.env.WAVE_WORKBENCH_BACKEND_PATH ??
-    fileURLToPath(new URL("../native/target/release/wave-backend", import.meta.url));
-  const backends = [new Backend(binary), new Backend(binary)];
+async function referenceMembers({ backend, meta }, signal, width) {
+  try {
+    const descriptor = await findComparisonSignal(backend, signal);
+    if (width !== undefined && descriptor.width !== width)
+      throw Error("VPI and dumped signal widths differ: " + signal);
+    return new Map([["", descriptor]]);
+  } catch (error) {
+    if (!width || comparisonSignalIssue(error) !== "missingSignal" ||
+        (meta.backend !== "native-fsdb" && meta.backend !== "rust-independent-fsdb"))
+      throw error;
+    return findFsdbPackedMembers(backend, signal, width);
+  }
+}
+
+async function checkReferenceHistory(reference, waveform, signals, widths) {
+  const suffix = process.platform === "win32" ? ".exe" : "";
+  const packaged = fileURLToPath(new URL(`../bin/wave-backend-independent${suffix}`, import.meta.url));
+  const binary = process.env.WAVE_WORKBENCH_BACKEND_PATH ?? process.env.WAVE_WORKBENCH_INDEPENDENT_BACKEND ??
+    (existsSync(packaged) ? packaged :
+      fileURLToPath(new URL(`../native/target/release/wave-backend${suffix}`, import.meta.url)));
+  // The packaged reader selects its independent FSDB path at startup,
+  // including in a Verdi-enabled installation.
+  const options = path.resolve(binary) === packaged
+    ? { args: ["--independent"], useVerdiLibraries: false }
+    : undefined;
+  const backends = [new Backend(binary, options), new Backend(binary, options)];
   try {
     const sources = await Promise.all([reference, waveform].map(async (filename, index) => {
       const backend = backends[index];
@@ -2210,10 +2437,7 @@ async function checkReferenceHistory(reference, waveform, signals) {
         throw Error("Reference and recorded waveform time ranges differ.");
     }
     const operation = new AbortController().signal;
-    for (const signal of signals) {
-      const descriptors = await Promise.all(
-        sources.map(({ backend }) => findComparisonSignal(backend, signal)),
-      );
+    async function compareHistory(signal, descriptors) {
       if (descriptors.some(({ real, width }) => real || width !== descriptors[0].width))
         throw Error("Reference and recorded digital signal shapes differ: " + signal);
       const histories = sources.map((source, index) =>
@@ -2234,6 +2458,18 @@ async function checkReferenceHistory(reference, waveform, signals) {
         hasSamples = true;
       }
       if (!hasSamples) throw Error("Reference validation found no values for " + signal);
+    }
+    for (const signal of signals) {
+      const [left, right] = await Promise.all(
+        sources.map(source => referenceMembers(source, signal, widths.get(signal))),
+      );
+      if (left.size !== right.size)
+        throw Error("Reference and recorded signal member counts differ: " + signal);
+      for (const [suffix, descriptor] of left) {
+        const match = right.get(suffix);
+        if (!match) throw Error("Missing recorded signal member: " + signal + suffix);
+        await compareHistory(signal + suffix, [descriptor, match]);
+      }
     }
   } finally {
     for (const backend of backends) backend.dispose();
@@ -2260,15 +2496,22 @@ async function sealRecording(
     waveformSha256,
     ...metadata,
   };
-  await pipeline(
-    Readable.from(
-      (async function* () {
-        yield JSON.stringify(header) + "\n";
-        yield* events;
-      })(),
-    ),
-    createWriteStream(output, { flag: "wx" }),
-  );
+  const recording = await open(output, "wx");
+  try {
+    await pipeline(
+      Readable.from(
+        (async function* () {
+          yield JSON.stringify(header) + "\n";
+          yield* events;
+        })(),
+      ),
+      recording.createWriteStream(),
+    );
+  } catch (error) {
+    await recording.close();
+    await rm(output, { force: true });
+    throw error;
+  }
 }
 
 const [command, ...args] = process.argv.slice(2);
@@ -2295,9 +2538,11 @@ if (command === "seal-live-build" && (args.length === 3 ||
 } else if (command === "generate" && [2, 3].includes(args.length))
   await generate(...args);
 else if (command === "generate-verilator-live" && args.length === 3 && /^(?:1|10|100)(?:fs|ps|ns|us|ms|s)$/.test(args[2]))
-  await generate(args[0], args[1], undefined, false, args[2]);
-else if (command === "generate-vcs-nba" && [2, 3].includes(args.length))
-  await generate(args[0], args[1], args[2], true);
+  await generate(args[0], args[1], undefined, { liveScale: args[2] });
+else if (["generate-vcs-nba", "generate-xcelium-nba"].includes(command) && [2, 3].includes(args.length))
+  await generate(args[0], args[1], args[2], {
+    nbaSimulator: command === "generate-xcelium-nba" ? "xcelium" : "vcs",
+  });
 else if (command === "generate-vcs-pli" && args.length === 2)
   await generateVcsPli(...args);
 else if (command === "scheduler" && args.length === 3)
@@ -2325,5 +2570,5 @@ else if (command === "seal-vpi") {
 }
 else
   throw Error(
-    "Usage: verilator-execution.mjs generate MAPS_JSON NEW_OUTPUT_DIRECTORY [EXTERNAL_JSON], generate-verilator-live MAPS_JSON NEW_OUTPUT_DIRECTORY SCALE, generate-vcs-nba MAPS_JSON NEW_OUTPUT_DIRECTORY [EXTERNAL_JSON], generate-vcs-pli CALLS_JSON NEW_OUTPUT_DIRECTORY, scheduler PROBES_JSON MODEL_DIRECTORY NEW_MODEL_DIRECTORY, seal-live-build EXECUTABLE TREE_JSON NEW_MANIFEST_JSON [--execution-log SOURCE_JSONL], seal PROBES_JSON WAVEFORM SCALE RAW_JSONL NEW_OUTPUT_JSONL [COVERAGE_JSON], or seal-vpi WAVEFORM RAW_JSONL NEW_OUTPUT_JSONL [PROBES_JSON [COVERAGE_JSON]] [--task-transfers TASK_PROBES_JSON] [--reference-wave WAVEFORM]",
+    "Usage: verilator-execution.mjs generate MAPS_JSON NEW_OUTPUT_DIRECTORY [EXTERNAL_JSON], generate-verilator-live MAPS_JSON NEW_OUTPUT_DIRECTORY SCALE, generate-vcs-nba MAPS_JSON NEW_OUTPUT_DIRECTORY [EXTERNAL_JSON], generate-xcelium-nba MAPS_JSON NEW_OUTPUT_DIRECTORY [EXTERNAL_JSON], generate-vcs-pli CALLS_JSON NEW_OUTPUT_DIRECTORY, scheduler PROBES_JSON MODEL_DIRECTORY NEW_MODEL_DIRECTORY, seal-live-build EXECUTABLE TREE_JSON NEW_MANIFEST_JSON [--execution-log SOURCE_JSONL], seal PROBES_JSON WAVEFORM SCALE RAW_JSONL NEW_OUTPUT_JSONL [COVERAGE_JSON], or seal-vpi WAVEFORM RAW_JSONL NEW_OUTPUT_JSONL [PROBES_JSON [COVERAGE_JSON]] [--task-transfers TASK_PROBES_JSON] [--reference-wave WAVEFORM]",
   );

@@ -3,23 +3,56 @@
 use crate::vcd::{Events, Signal};
 use fst_reader::{
     FstFilter, FstHierarchyEntry, FstReader, FstSignalHandle, FstSignalValue, FstVarType,
-    ReadSignalsError,
+    ReadSignalsError, ReaderError,
 };
 use std::{collections::HashMap, fs::File, io::BufReader, path::Path};
+
+mod analysis;
+mod frame;
+pub use analysis::Analysis;
 
 pub struct Fst {
     reader: FstReader<BufReader<File>>,
     widths: HashMap<usize, Option<usize>>,
     pub signals: Vec<Signal>,
+    pub scopes: Vec<FstScope>,
+    // Indexed by declaration, not by handle. Aliases can have different port directions.
+    pub declarations: Vec<(u8, u8)>,
+    pub declaration_names: HashMap<usize, String>,
+    pub initial_parameters: HashMap<String, String>,
+    pub parameter_warning: Option<String>,
     pub start: u64,
     pub end: u64,
     pub scale: String,
 }
 
+#[derive(serde::Serialize)]
+pub struct FstScope {
+    path: String,
+    kind: u8,
+    component: String,
+}
+
 impl Fst {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        let mut reader = FstReader::open(BufReader::new(file)).map_err(|e| e.to_string())?;
+        let path = path.as_ref();
+        let input = || {
+            File::open(path)
+                .map(BufReader::new)
+                .map_err(|e| e.to_string())
+        };
+        let mut reader = match FstReader::open(input()?) {
+            Ok(reader) => reader,
+            Err(ReaderError::MissingGeometry() | ReaderError::MissingHierarchy()) => {
+                let mut sidecar = path.as_os_str().to_owned();
+                sidecar.push(".hier");
+                let hierarchy = File::open(sidecar)
+                    .map_err(|e| format!("Cannot read external FST hierarchy (.hier): {e}"))?;
+                FstReader::open_incomplete(input()?, BufReader::new(hierarchy))
+                    .map_err(|e| e.to_string())?
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         let header = reader.get_header();
         let exponent = i32::from(header.timescale_exponent);
         let (unit, unit_exponent) = [
@@ -36,16 +69,29 @@ impl Fst {
         let scale = format!("{}{}", 10f64.powi(exponent - unit_exponent), unit);
         let mut signals = Vec::new();
         let mut scopes = Vec::new();
+        let mut hierarchy = Vec::new();
+        let mut declarations = Vec::new();
+        let mut declaration_names = HashMap::new();
         let mut scope = String::new();
         let mut widths = HashMap::new();
+        let mut parameters = frame::Parameters::default();
         reader
             .read_hierarchy(|entry| match entry {
-                FstHierarchyEntry::Scope { name, .. } => {
+                FstHierarchyEntry::Scope {
+                    name,
+                    tpe,
+                    component,
+                } => {
                     scopes.push(scope.len());
                     if !scope.is_empty() {
                         scope.push('.');
                     }
                     scope.push_str(&name);
+                    hierarchy.push(FstScope {
+                        path: scope.clone(),
+                        kind: tpe as u8,
+                        component,
+                    });
                 }
                 FstHierarchyEntry::UpScope => {
                     if let Some(length) = scopes.pop() {
@@ -57,8 +103,13 @@ impl Fst {
                     name,
                     length,
                     tpe,
-                    ..
+                    direction,
+                    is_alias,
                 } => {
+                    if !is_alias {
+                        parameters.declare(tpe, length);
+                    }
+                    declarations.push((tpe as u8, direction as u8));
                     let real = tpe.is_real();
                     let supported = real
                         || (!matches!(tpe, FstVarType::GenericString | FstVarType::Port)
@@ -66,14 +117,17 @@ impl Fst {
                     if supported {
                         widths.insert(handle.get_index(), (!real).then_some(length as usize));
                     }
+                    let name = if let Some((base, range)) = name.rsplit_once(" [") {
+                        let normalized = format!("{base}[{range}");
+                        declaration_names.insert(signals.len(), name);
+                        normalized
+                    } else {
+                        name
+                    };
                     signals.push(Signal {
                         id: handle.get_index().to_string(),
                         scope: scope.clone(),
-                        name: if let Some((name, range)) = name.rsplit_once(" [") {
-                            format!("{name}[{range}")
-                        } else {
-                            name
-                        },
+                        name,
                         width: length.max(1),
                         supported,
                         text: false,
@@ -87,9 +141,21 @@ impl Fst {
                 _ => {}
             })
             .map_err(|e| e.to_string())?;
+        let (initial_parameters, parameter_warning) = match parameters.read(input()?) {
+            Ok(values) => (values, None),
+            Err(error) => (
+                HashMap::new(),
+                Some(format!("FST parameter snapshot unavailable: {error}")),
+            ),
+        };
         Ok(Self {
             reader,
             signals,
+            scopes: hierarchy,
+            declarations,
+            declaration_names,
+            initial_parameters,
+            parameter_warning,
             widths,
             start: header.start_time,
             end: header.end_time,

@@ -262,10 +262,11 @@
               },
               "signals": {
                 "type": "array",
+                "maxItems": 4096,
                 "items": {
                   "type": "string"
                 },
-                "description": "Sampled hierarchical paths for VCS."
+                "description": "Sampled hierarchical paths for VCS. Up to 4096 signals, subject to the VCS probe limit reported by wave_live_status."
               },
               "vcsWaveSignalList": {
                 "type": "string",
@@ -415,6 +416,27 @@
         "command": "waveWorkbench.traceWaveAtCursor",
         "title": "%command.traceWaveAtCursor%",
         "icon": "$(target)"
+      },
+      {
+        "command": "waveWorkbench.traceSignalReport",
+        "title": "%command.traceSignalReport%",
+        "icon": "$(report)"
+      },
+      {
+        "command": "waveWorkbench.traceRecordedReport",
+        "title": "%command.traceRecordedReport%"
+      },
+      {
+        "command": "waveWorkbench.exportSignalReport",
+        "title": "%command.exportSignalReport%"
+      },
+      {
+        "command": "waveWorkbench.exportReachableTrace",
+        "title": "%command.exportReachableTrace%"
+      },
+      {
+        "command": "waveWorkbench.exportVcsWatches",
+        "title": "%command.exportVcsWatches%"
       },
       {
         "command": "waveWorkbench.openTraceSchematic",
@@ -620,6 +642,14 @@
       {
         "command": "waveWorkbench.traceLiveSignal",
         "title": "Wave Workbench: Trace Live Signal"
+      },
+      {
+        "command": "waveWorkbench.traceLiveReport",
+        "title": "%command.traceLiveReport%"
+      },
+      {
+        "command": "waveWorkbench.traceLiveXCauses",
+        "title": "%command.traceLiveXCauses%"
       },
       {
         "command": "waveWorkbench.traceLiveContinuations",
@@ -1242,6 +1272,11 @@
           "group": "navigation@4"
         },
         {
+          "command": "waveWorkbench.traceSignalReport",
+          "when": "view == waveWorkbench.traceExplorer || view == waveWorkbench.panelTrace",
+          "group": "navigation@5"
+        },
+        {
           "command": "waveWorkbench.open",
           "when": "view == workbench.explorer.fileView",
           "group": "navigation@1"
@@ -1437,6 +1472,12 @@
           "scope": "machine",
           "description": "Verdi installation containing share/FsdbReader/linux64. Defaults to VERDI_HOME or NOVAS_HOME."
         },
+        "waveWorkbench.waveMcpPython": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Python interpreter with Tencent wave-mcp for RTL elaboration and optional Linux fsdb2fst discovery or build. Defaults to WAVE_WORKBENCH_WAVE_MCP_PYTHON or ~/.wave-workbench/wave-mcp when available. Set native to use Verilator and VIDE and skip Python discovery."
+        },
         "waveWorkbench.eventsPerSignal": {
           "type": "integer",
           "default": 20000,
@@ -1444,18 +1485,29 @@
           "maximum": 100000,
           "description": "Maximum events returned per signal/window. Zoom in when truncated."
         },
+        "waveWorkbench.traceBackgroundBudgetMs": {
+          "type": "integer",
+          "scope": "resource",
+          "minimum": 1,
+          "maximum": 86400000,
+          "default": 3600000,
+          "description": "%configuration.traceBackgroundBudgetMs%"
+        },
         "waveWorkbench.kdbPath": {
           "type": "string",
+          "scope": "resource",
           "default": "",
           "description": "Matching VCS simv.daidir or its simv.kdb. Empty automatically checks beside the waveform."
         },
         "waveWorkbench.verilatorTreePath": {
           "type": "string",
+          "scope": "resource",
           "default": "",
           "description": "Path to Verilator's elaborated .tree.json, relative to the workspace or absolute. Keep the companion .tree.meta.json beside it. Leave empty to detect a matching file beside the VCD or FST."
         },
         "waveWorkbench.sourcePathMappings": {
           "type": "object",
+          "scope": "resource",
           "default": {},
           "additionalProperties": {
             "type": "string"
@@ -1464,6 +1516,7 @@
         },
         "waveWorkbench.hierarchyMappings": {
           "type": "object",
+          "scope": "resource",
           "default": {},
           "additionalProperties": {
             "type": "string"
@@ -1483,6 +1536,7 @@
         },
         "waveWorkbench.cacheSizeMB": {
           "type": "integer",
+          "scope": "resource",
           "default": 128,
           "minimum": 0,
           "maximum": 1048576,
@@ -1490,6 +1544,7 @@
         },
         "waveWorkbench.psfxlMemoryCacheSizeMB": {
           "type": "integer",
+          "scope": "resource",
           "default": 64,
           "minimum": 0,
           "maximum": 1048576,
@@ -1497,6 +1552,7 @@
         },
         "waveWorkbench.psfxlCacheSizeMB": {
           "type": "integer",
+          "scope": "resource",
           "default": 768,
           "minimum": 0,
           "maximum": 1048576,

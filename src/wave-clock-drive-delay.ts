@@ -6,6 +6,8 @@ import type { AssignmentValue } from "./shared/protocol";
 import { timeScaleRatio } from "./shared/time";
 import type { ClockTrace } from "./wave-clock-observation";
 
+export const MAX_DRIVE_EVENTS = 4096;
+
 type Observation = NonNullable<ClockTrace["context"]>["observations"][number];
 type DataPoint = { tick: string; bits: string; changeOrder?: number };
 type DrivePoint = {
@@ -34,7 +36,7 @@ export function replayClockDrive(
   vcsFsdb: boolean,
   verilator: boolean,
   verilatorDelayArity: 1 | 2 | undefined,
-  operation: AbortSignal,
+  operation: AbortSignal | undefined,
   singleDriverWave?: { observation: Observation; ordered: boolean },
   retainFullTransition = false,
   competingOrderedDrivers = false,
@@ -86,7 +88,7 @@ export function replayClockDrive(
     for (const event of observation.history) {
       const time = BigInt(event.tick);
       if (time < start || time > end) continue;
-      if (++eventCount > 4096) return;
+      if (++eventCount > MAX_DRIVE_EVENTS) return;
       const group = events.get(time) ?? [];
       group.push({ id, value: event.value });
       events.set(time, group);
@@ -496,7 +498,7 @@ export function replayClockDrive(
   for (const [index, [time, group]] of ordered.entries()) {
     if (time === end) break;
     nextOperandTick = ordered[index + 1]?.[0];
-    operation.throwIfAborted();
+    operation?.throwIfAborted();
     if (state.pending && state.pending.effective < time) {
       state.effective = state.pending;
       state.pending = undefined;

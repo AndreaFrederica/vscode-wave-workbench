@@ -7,7 +7,7 @@ import { mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from "no
 import { isVcsCheckpointDepth, isVcsReadPath, vcsDebugReal, vcsDebugString, vcsFactoryClass, vcsForceValue, VcsUcliExited, VcsUcliSession, type VcsCheckpointCounts } from "./vcs-ucli";
 import { readWaveProject } from "./project";
 import { readSimulationBreakpoints, breakpointHitCondition } from "./shared/simulation-breakpoints";
-import { liveCaptureCategories, unavailableTextSample, vcsDesignScope, vcsDesignSignal, type LiveCaptureCategory, type LiveDesignScope, type LiveSignalLayout } from "./shared/live-wave";
+import { liveCaptureCategories, maxVcsWatches, unavailableTextSample, vcsDesignScope, vcsDesignSignal, type LiveCaptureCategory, type LiveDesignScope, type LiveSignalLayout } from "./shared/live-wave";
 import { femtosecondsPerTick } from "./wave-compare";
 import { timeFs as parseTimeFs } from "./wave-time";
 import { waveformHash } from "./rtl-execution";
@@ -886,12 +886,12 @@ export class VcsDebugSession {
     if (args.signals !== undefined) {
       if (
         !Array.isArray(args.signals) ||
-        args.signals.length > 64 ||
+        args.signals.length > maxVcsWatches ||
         !args.signals.every(
           (name) => typeof name === "string" && /^[\w$.[\]-]+$/.test(name),
         )
       )
-        throw Error("Set signals to at most 64 VCS hierarchical paths.");
+        throw Error(`Set signals to at most ${maxVcsWatches} VCS hierarchical paths.`);
       this.defaultSignals = [...new Set(args.signals as string[])];
     }
     this.openWaveCapture = args.waveformView === "panel" || args.waveformView === "editor" || args.waveformView === "docked";

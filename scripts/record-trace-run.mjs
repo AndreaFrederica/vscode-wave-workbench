@@ -13,6 +13,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
@@ -107,6 +108,22 @@ async function readVcsBuild(database, reference) {
     ...compiled,
     ...(await Promise.all((profile.libraryMaps ?? []).map(canonical))),
   ]);
+  const executable = path.dirname(rebuild.filelist).slice(0, -".daidir".length);
+  const recordedSources = executable + ".wave-vcs-build.json";
+  let compiledIdentity;
+  const { readVcsBuildSources, vcsBuildIdentity } = require("../dist/vcs-build-identity.js");
+  // record-vcs-build fingerprints the inputs before compilation. A current
+  // checkout alone cannot identify the files used to produce this simv.
+  if (!reference && (await fingerprint(recordedSources))) {
+    try {
+      const identity = await vcsBuildIdentity(executable);
+      const sources = await readVcsBuildSources(recordedSources, identity);
+      reference = { files: Array.from(sources, ([path, sha256]) => ({ path, sha256 })) };
+      compiledIdentity = identity;
+    } catch (error) {
+      console.warn(`Ignoring ${recordedSources}: ${error.message}`);
+    }
+  }
   const files = [];
   for (const file of reference?.files ?? []) {
     if (selected.has(await canonical(file.path))) files.push(file);
@@ -117,6 +134,7 @@ async function readVcsBuild(database, reference) {
   const filesComplete =
     !!reference &&
     reference.files_complete !== false &&
+    !inventory.invalidEncoding?.length &&
     !reference.unsupported?.includes(
       "Header hashes unavailable from VCS rebuild metadata",
     ) &&
@@ -158,8 +176,15 @@ async function readVcsBuild(database, reference) {
   const traceLibrary =
     profile.vcsTraceLibrary &&
     (await recordPliFile(profile.vcsTraceLibrary, 128 * 1024 * 1024));
+  const debug = rebuild.rebuild.args.filter(arg => /^-debug_(access|region)(\+|$)/.test(arg));
   return {
-    executable: path.dirname(rebuild.filelist).slice(0, -".daidir".length),
+    executable,
+    parameterCapture: compiledIdentity && traceLibrary?.sha256 && filesComplete
+      ? {
+          buildLibraries: compiledIdentity.buildLibraries, directory: rebuild.workingDirectory,
+          scalarPorts: debug.length === 1 && debug[0] === "-debug_access+all",
+        }
+      : undefined,
     build: {
       schemaVersion: 1,
       format: "wave-workbench-build",
@@ -183,8 +208,68 @@ async function readVcsBuild(database, reference) {
     assertCurrent: async () => {
       if (!(await simulationFilelistsCurrent(inputs)))
         throw Error("The VCS rebuild inputs changed during the simulation.");
+      if (compiledIdentity) {
+        const current = await vcsBuildIdentity(executable);
+        if (current.programHash !== compiledIdentity.programHash ||
+            JSON.stringify(current.buildLibraries) !== JSON.stringify(compiledIdentity.buildLibraries))
+          throw Error("The VCS executable or build libraries changed during the simulation.");
+      }
     },
   };
+}
+
+async function runSimulator(executable, args, cwd, capture) {
+  const directory = capture && await mkdtemp(path.join(tmpdir(), "wave-vpi-"));
+  const filename = directory && path.join(directory, "parameters.jsonl");
+  try {
+    await new Promise((resolve, reject) => {
+      const child = spawn(executable, args, {
+        cwd, stdio: "inherit",
+        env: filename ? { ...process.env, WAVE_WORKBENCH_VPI_PARAMETERS: filename } : process.env,
+      });
+      child.once("error", reject);
+      child.once("exit", (code, signal) => {
+        if (code === 0) resolve();
+        else reject(Error("Simulator exited with " + (signal ?? code)));
+      });
+    });
+    if (!filename || !(await fingerprint(filename))) return;
+    const info = await stat(filename);
+    if (!info.isFile() || info.size > 5 * 1024 * 1024) return;
+    const lines = (await readFile(filename, "utf8")).trimEnd().split("\n");
+    // Each terminator closes a complete hierarchy walk. An older probe
+    // emits parameters only. A capped variable walk must not hide them.
+    const end = lines.indexOf("[]");
+    if (end < 0) return;
+    const variableEnd = lines.indexOf("[]", end + 1);
+    function declaration(line, length) {
+      const entry = JSON.parse(line);
+      if (!Array.isArray(entry) || (entry.length !== length && !(length === 7 && entry.length === 8)))
+        throw Error("Invalid VPI declaration.");
+      entry[1] = path.resolve(capture.directory, entry[1]);
+      if (entry.length === 8) {
+        if (capture.scalarPorts) {
+          for (const port of entry[7]) port[2] = path.resolve(capture.directory, port[2]);
+        } else entry.pop();
+      }
+      return entry;
+    }
+    try {
+      const entries = lines.slice(0, end).map(line => {
+        const entry = declaration(line, 5);
+        entry[3] = entry[3].toLowerCase();
+        return entry;
+      });
+      const variables = variableEnd > end + 1
+        ? lines.slice(end + 1, variableEnd).map(line => declaration(line, 7))
+        : undefined;
+      if (entries.length || variables) return { entries, variables, buildLibraries: capture.buildLibraries };
+    } catch {
+      console.warn("Skipping malformed VCS instance parameter data.");
+    }
+  } finally {
+    if (directory) await rm(directory, { recursive: true, force: true });
+  }
 }
 
 async function main() {
@@ -233,14 +318,7 @@ async function main() {
     vcs && (await realpath(vcs.executable).catch(() => undefined));
   const harnessSha256 =
     harness && harness === expectedHarness ? await sha256(harness) : undefined;
-  await new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { cwd, stdio: "inherit" });
-    child.once("error", reject);
-    child.once("exit", (code, signal) => {
-      if (code === 0) resolve();
-      else reject(Error("Simulator exited with " + (signal ?? code)));
-    });
-  });
+  const parameters = await runSimulator(executable, args, cwd, harnessSha256 && vcs?.parameterCapture);
   const current = await fingerprint(values.waveform);
   if (!current || current === previous)
     throw Error("Simulator did not produce a fresh waveform.");
@@ -268,6 +346,20 @@ async function main() {
       files,
     },
   };
+  if (parameters) {
+    const { vcsParameterDigest, validVcsParameters } = createRequire(import.meta.url)("../dist/vcs-build-identity.js");
+    for (const variables of parameters.variables ? [parameters.variables, undefined] : [undefined]) {
+      const inventory = { ...parameters, variables };
+      const sha256 = vcsParameterDigest(harnessSha256, waveformSha256, inventory);
+      const snapshot = { ...inventory, sha256 };
+      if (!validVcsParameters(snapshot, harnessSha256, waveformSha256)) continue;
+      manifest.runtime.vcsParameters = snapshot;
+      if (Buffer.byteLength(JSON.stringify(manifest, null, 2)) < 8 * 1024 * 1024) break;
+      delete manifest.runtime.vcsParameters;
+    }
+    if (!manifest.runtime.vcsParameters)
+      console.warn("The VCS instance parameter inventory was ambiguous or exceeded the manifest budget.");
+  }
   const temporary = await mkdtemp(
     path.join(path.dirname(filename), ".wave-run-"),
   );

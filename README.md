@@ -23,6 +23,8 @@ npm run package:native
 
 ### 安装修改版 Vide
 
+完整 RTL Trace 需要配套的修改版 VIDE。下方公开基线提供基础追踪，2026-12-27 复验的层次引用、虚接口、嵌套拼接和大工程索引优化使用本项目本地配套构建。安装时请将两个 VSIX 放到同一个扩展宿主，Remote SSH 工程使用远端宿主。[验收记录](RTL_TRACE_AUDIT.md)
+
 使用本项目 fork 的 `wave-workbench-trace` 分支。以下命令固定到配套的 `cfb0a7c0` 提交。构建需要该仓库指定的 Rust 工具链、CMake 和支持 C++20 的编译器。 [Vide 分支](https://github.com/AndreaFrederica/vide/tree/wave-workbench-trace) · [配套提交](https://github.com/AndreaFrederica/vide/commit/cfb0a7c04e77a93e5f3f2396fc68f91bcc1b97ad)
 
 ```sh
@@ -101,7 +103,7 @@ Verdi 桥接需使用本机 SDK 和许可，在 Linux x64 执行 `VERDI_HOME=/pa
 
 1. **接入同一次仿真的设计数据**。用「源码 → 接入设计数据库」关联 Verilator `--json-only` 生成的 `*.tree.json` 和同目录的 `*.tree.meta.json`，或 VCS 的 `simv.daidir`。Verilator 应沿用仿真的顶层、源文件、include、宏和参数。可用 `waveWorkbench.verilatorTreePath` 或 `waveWorkbench.kdbPath` 指定路径，用 `waveWorkbench.sourcePathMappings` 映射迁移后的源码。
 2. **在实例、波形和源码之间跳转**。通过实例树或「源码」菜单打开信号声明、实例位置、模块定义。用「上方代码 / 下方波形」同时查看 RTL 与波形，在源码中悬停查看 A 游标取值，或选中一段 RTL，用 **Add Selected RTL Signals to Wave** 批量添加该实例里已记录的信号。
-3. **按实际编译配置追踪**。安装修改版 Vide 后，可用 **Preview VIDE Project from Simulation Filelist** 检查编译配置，再用 **Set Simulation Filelist for Active Waveform Trace** 绑定波形对应的 filelist。可从波形选中的信号或 RTL 光标位置发起静态驱动／负载查询。要查某个时刻，先放置 A 游标，再点「查看 A 游标追踪证据」。Trace Explorer 可跳源码、将节点加入波形、继续展开上游或下游，并生成可分页的 Mermaid 图和 Markdown 报告。
+3. **追踪单条信号**。安装修改版 VIDE 后，可用 **Preview VIDE Project from Simulation Filelist** 检查编译配置，再用 **Set Simulation Filelist for Active Waveform Trace** 绑定波形对应的 filelist。选中信号、放置 A 游标，点「追踪 → 分析 A 游标的变化原因与上下游」。报告列出最近变化、驱动条件、负载及可追溯的上游路径。Trace Explorer 可跳源码、将节点加入波形或继续展开。大设计可选「追踪 → 追踪全部可达分支并导出…」，查看进度并保存 Markdown、Mermaid 和 JSON。前台、静默 MCP 及 Tcl 均可调用 `wave_trace_signal`、`wave_trace_job` 和 `wave_trace_resume`。[调用示例](RTL_TRACE_QUICKSTART.md#一次启动长时间追踪)
 4. **查看局部与整模块原理图**。从「原理图」打开本次追踪、驱动／负载、信号所属模块或顶层。图中可按信号或模块看追踪结果、高亮连接、查看 A 游标数值、下钻子实例、跳源码或将端口和网加入波形。模块图可展示端口方向、总线切片、常量及可解析的赋值逻辑。
 
 离线追踪显示波形观测、候选关系和证据缺口。SHM 和 WDB 支持带 HDL 索引的模块内追踪，跨实例端口连接当前仅部分覆盖。 [从仲裁示例跑通 RTL 追踪](RTL_TRACE_QUICKSTART.md#构建并在-vs-code-追踪) · [Verilator VCD／FST 样例](test/fixtures/verilator/README.md) · [追踪参数与证据](COMMANDS.md#rtl-追踪与波形证据)
@@ -124,6 +126,8 @@ Verdi 桥接需使用本机 SDK 和许可，在 Linux x64 执行 `VERDI_HOME=/pa
 | **后台 MCP** | 使用 stdio 运行 `node <扩展目录>/dist/mcp-headless.js <工作区绝对路径>`，在波形所在机器上独立打开工程、分析和调试。RTL 分析可自动查找已安装的修改版 Vide，也可通过 `WAVE_WORKBENCH_VIDE_PATH` 指定其中的语言服务器。 |
 
 前台和后台 MCP 公开同一份工具接口，覆盖波形查询和导出、解码生命周期、数学、源码和原理图、追踪和分页、执行记录、在线仿真以及 DAP 调试。Tcl 控制台也可用 `waveTool` 调用这些工具。 [MCP 和 Tcl 接口](COMMANDS.md#前台-mcp后台-mcp-和-tcl) · [Tcl 示例](examples/nwave-demo.tcl) · [导出参数](COMMANDS.md#截取--导出波形091)
+
+已有 Tencent/wave-mcp 会话可用 `open_session` 打开。前台、后台与 Tcl 支持 1.1.1 的 37 个原名工具，包括逐拍采样、`trace_value`、多波形首分歧和双波形视图。新建 RTL 会话可选腾讯 `pyslang` 环境，或使用 Verilator 与修改版 VIDE。[配置与示例](COMMANDS.md#腾讯-wave-mcp-接口) · [对照记录](CHECK_TODO.md#腾讯工具对照)
 
 ### 原版 RTL 与 TB 绑定
 

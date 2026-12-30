@@ -35,6 +35,7 @@ await build({
     "src/webview/sidebar.ts",
     "src/webview/live-wave.ts",
     "src/webview/schematic.ts",
+    "src/webview/wave-managed-browser.ts",
   ],
   outdir: "dist/webview",
   bundle: true,

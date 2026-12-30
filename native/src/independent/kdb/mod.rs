@@ -16,7 +16,7 @@ use sdb::{Instance, Master, Sdb};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sources::{Position, Sources};
-pub use ports::{InputPortSite, InputPortSource};
+pub use ports::{InputPortSite, InputPortSource, SelectedPortSite};
 use std::{
     collections::{HashMap, HashSet},
     io,
@@ -186,6 +186,7 @@ impl Session {
             "kdbInterfaceUsers" => Ok(json!(self.interface_users(query)?)),
             "kdbGenericInterfaceTypes" => Ok(json!(self.generic_interface_types(query)?)),
             "kdbPortLinks" => Ok(json!(self.port_links(query)?)),
+            "kdbPackedStruct" => Ok(json!(self.packed_struct(query))),
             "kdbModuleSources" => {
                 let mut files: Vec<_> = self
                     .definitions
@@ -443,7 +444,8 @@ impl Session {
             Err(_) => self
                 .resolve_reference(query)
                 .map(|(location, _)| location)
-                .or_else(|_| self.value(query).map(|(location, _)| location)),
+                .or_else(|_| self.value(query).map(|(location, _)| location))
+                .or_else(|error| self.struct_member(query).ok_or(error)),
         }
     }
 
@@ -494,7 +496,9 @@ impl Session {
         if kind == "npiParameter" {
             location.parameter_value = self.integer_parameter(index, leaf);
         }
-        if !leaf.contains('[') && matches!(kind, "npiNet" | "npiReg" | "npiBitVar") {
+        if !leaf.contains('[')
+            && matches!(kind, "npiNet" | "npiReg" | "npiBitVar" | "npiEnumNet" | "npiEnumVar")
+        {
             location.packed_range = packed.and_then(|(left, right)| {
                 Some([i32::try_from(left).ok()?, i32::try_from(right).ok()?])
             });

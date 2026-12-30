@@ -18,11 +18,11 @@ import { availableParallelism, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const version = "8.6.18";
-const sourceUrl =
-  "https://codeload.github.com/tcltk/tcl/tar.gz/refs/tags/core-8-6-18";
-const sourceHash =
-  "8b9b554f3539b37bea20ee6cef14faa63df1259896e466328f596eca9f0c49a5";
 const sourceRevision = "515167c897a7c8066abfbd71e8fe7bd8bf3569de";
+// Tcl's mirrored tags can move to a new commit with the same source tree.
+const sourceUrl = `https://codeload.github.com/tcltk/tcl/tar.gz/${sourceRevision}`;
+const sourceHash =
+  "a505b3e801896e2273be4d922ef46179ee3c4f8d77823d9a53a64bddd1965978";
 
 function run(command, args, cwd) {
   const result = spawnSync(command, args, { cwd, stdio: "inherit" });

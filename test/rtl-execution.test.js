@@ -14,8 +14,81 @@ const { annotateRecordedValueChanges, attachRecordedTaskTransfers, correlateExec
 const { buildTemporalTrace, temporalTransitionKey } = require("../dist/rtl-trace-candidates");
 const { unknownPessimism } = require("../dist/wave-trace-unknown");
 const { LiveTraceSession, matchLiveExecution } = require("../dist/rtl-live-trace");
-const { codeOnly, vcsCaseEntry, vcsGuardEntry, vcsStandaloneWait, vcsWaitEntry, vcsWaitOperands } = require("../dist/rtl-selection");
-const { prepareLiveWriteTrace, restoreLiveCommitHistory, restoreLiveSignalHistory } = require("../dist/rtl-execution");
+const { codeOnly, fixedPackedWriteMembers, vcsCaseEntry, vcsGuardEntry, vcsStandaloneWait, vcsWaitEntry, vcsWaitOperands } = require("../dist/rtl-selection");
+const {
+  isObservationCoverage, matchesDriverChangeMask, prepareLiveWriteTrace, restoreLiveCommitHistory, restoreLiveSignalHistory,
+} = require("../dist/rtl-execution");
+
+test("sealing Verilator stdout accepts the finish message and cleans up a malformed capture", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "wave-verilator-stdout-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const raw = path.join(directory, "raw.jsonl");
+  const sealed = path.join(directory, "sealed.jsonl");
+  const seal = () => execFileSync(process.execPath, [
+    path.resolve(__dirname, "../scripts/verilator-execution.mjs"), "seal", "probes.json",
+    "reference.vcd", "1ns", raw, sealed,
+  ], { cwd: directory, stdio: "pipe" });
+  await fs.writeFile(path.join(directory, "probes.json"), JSON.stringify({ statements: {}, sites: [] }));
+  await fs.writeFile(path.join(directory, "reference.vcd"), "$timescale 1ns $end\n");
+  const end = { type: "end", tick: "4", eventCount: 0 };
+  await fs.writeFile(raw, "broken event\n" + JSON.stringify(end));
+  assert.throws(seal, /JSON/);
+  await assert.rejects(fs.stat(sealed), { code: "ENOENT" });
+  await fs.writeFile(raw, "- generated/macro_map_tb.sv:30: Verilog $finish\n" + JSON.stringify(end));
+  seal();
+  const saved = await fs.readFile(sealed, "utf8");
+  assert.deepEqual(saved.trim().split("\n").slice(1).map(JSON.parse), [end]);
+  assert.throws(seal, /EEXIST/);
+  assert.equal(await fs.readFile(sealed, "utf8"), saved);
+});
+
+test("statement entries accept distinct physical members and preserve incomplete interface evidence", () => {
+  const event = {
+    kind: "assignment-entered", instance: "tb", tick: "3", ordinal: 10,
+    statementId: "vcs-2", statementSite: { file: "tb.sv", line: 11 }, writeKind: "blocking",
+    interfaceAccesses: [
+      { direction: "read", instance: "tb.left", signal: "data" },
+      { direction: "read", instance: "tb.right", signal: "data" },
+      { direction: "write", instance: "tb.right", signal: "data" },
+    ],
+    interfaceAccessesIncomplete: true,
+  };
+  assert.equal(isExecutionEvent(event), true);
+  assert.deepEqual(executionEventLines([event]).slice(-4), [
+    "  - Interface read · tb.left.data",
+    "  - Interface read · tb.right.data",
+    "  - Interface write · tb.right.data",
+    "  - Interface access capture incomplete",
+  ]);
+  assert.equal(isExecutionEvent({ ...event, interfaceAccesses: [...event.interfaceAccesses, event.interfaceAccesses[0]] }), false);
+  assert.equal(isExecutionEvent({ ...event, interfaceAccessesIncomplete: "true" }), false);
+  const accesses = Array.from({ length: 33 }, (_, i) => ({ direction: "read", instance: "tb.dut", signal: `d${i}` }));
+  assert.equal(isExecutionEvent({ ...event, interfaceAccesses: accesses }), false);
+  assert.equal(isExecutionEvent({ ...event, interfaceAccesses: accesses.slice(1) }), true);
+});
+
+test("an independent NBA tag is a target sample linked to just its own evaluation", () => {
+  const site = { tick: "2", instance: "tb", signal: "q", statementId: "a",
+    processId: "main", writeKind: "nonblocking", targetRange: [2, 1] };
+  const evaluation = { ...site, kind: "assignment-evaluated", ordinal: 6, value: "01" };
+  const tag = { ...site, kind: "nba-tag-observed", ordinal: 9, taggedEvaluationOrdinal: 6, value: "1x" };
+  const loss = { ...site, kind: "assignment-unobserved", ordinal: 10, evaluationOrdinal: 6 };
+  assert.ok([evaluation, tag, loss].every(isExecutionEvent));
+  const events = [evaluation, tag, loss];
+  assert.match(executionMermaid({ events }), /e6 .*NBA site tag.* e9/);
+  assert.match(executionMermaid({ events }), /e6 .*outcome unobserved.* e10/);
+  assert.match(executionEventLines(events).join("\n"), /NBA site tag for evaluation 6/);
+  for (const invalid of [
+    { timing: "simulator-commit" }, { writeKind: "blocking" }, { evaluationOrdinal: 6 },
+    { taggedEvaluationOrdinal: 9 }, { taggedEvaluationOrdinal: -1 }, { value: "0" }, { value: "ab" },
+  ]) assert.equal(isExecutionEvent({ ...tag, ...invalid }), false);
+  assert.equal(isExecutionEvent({ ...loss, taggedEvaluationOrdinal: 6 }), false);
+  for (const invalid of [
+    { statementId: "b" }, { processId: "other" }, { instance: "sibling" },
+    { signal: "p" }, { targetRange: [1, 0] }, { tick: "3" }, { taggedEvaluationOrdinal: 5 },
+  ]) assert.doesNotMatch(executionMermaid({ events: [evaluation, { ...tag, ...invalid }] }), /NBA site tag/);
+  assert.doesNotMatch(executionMermaid({ events: [...events, { ...tag, ordinal: 11 }] }), /NBA site tag/);
+});
 
 test("execution evidence accepts and reports a VCS external VPI write", () => {
   const event = {
@@ -344,6 +417,41 @@ test("verified array callbacks refine coalesced waveform history only when slot 
   assert.equal(reconcileRecordedWordHistory(observation, recording, "0", "6"), undefined);
 });
 
+test("a verified memory image preserves tick-zero fill and load order for a projected bit", () => {
+  const { projectedCallbackChanges, restoreRecordedWordHistories } = require("../dist/rtl-execution");
+  const evidence = {
+    historyStart: "0", historyEnd: "0", tick: "0",
+    observations: [{
+      signal: 0, width: 1, bit: 1, projected: true, range: [0, 3], status: "observed",
+      history: [{ tick: "0", value: "1" }],
+    }],
+    wholeRoot: {
+      signal: 0, width: 4, range: [0, 3], history: [{ tick: "0", value: "1111" }],
+    },
+  };
+  const recording = {
+    waveformMatch: "verified", observationCoverage: { status: "complete" }, start: "0",
+    events: ["0001", "1001", "1111"].map((value, index) => ({
+      tick: "0", kind: "signal-value-changed", value, ordinal: 2 + index * 5,
+    })),
+  };
+  const run = () => restoreRecordedWordHistories(evidence, new Map([[0, recording]]));
+  const result = run();
+  assert.deepEqual(result.initialCallbacks.get(0).map(item => item.ordinal), [2, 7, 12]);
+  const slot = result.changes.get(0).get("0");
+  assert.equal(slot.before, "0001");
+  assert.deepEqual(result.restored.observations[0].history.map(item => item.value), ["0", "0", "1"]);
+  assert.deepEqual(projectedCallbackChanges(slot, 1, [0, 3]), [{ ordinal: 12, value: "1" }]);
+  assert.deepEqual(projectedCallbackChanges(slot, 0, [0, 3]), [{ ordinal: 7, value: "1" }]);
+  assert.deepEqual(projectedCallbackChanges(slot, 3, [0, 3]), []);
+  recording.truncated = true;
+  assert.equal(run().initialCallbacks.size, 0);
+  recording.truncated = false;
+  recording.events[2].value = "1101";
+  assert.equal(run().changes.size, 0);
+  assert.equal(run().restored, undefined);
+});
+
 test("complete callbacks restore a packed bit that returns to its prior value at slot end", () => {
   const signal = {
     signal: 0, status: "observed", width: 1, range: [0, 3], bit: 1, projected: true,
@@ -517,6 +625,144 @@ test("a single waveform callback attributes disjoint changed bits to their own c
   evaluations[1].targetRange = commits[1].targetRange = [2, 1];
   evaluations[1].value = commits[1].value = "10";
   assert.equal(compare()[0].status, "sequenceDiffers");
+});
+
+test("VCS schedule capture adds one callback tag per repeated fixed site and preserves the shared commit tag", async (t) => {
+  const instance = "same_range_tb";
+  const file = path.join(__dirname, "fixtures/trace", instance + ".sv");
+  const at = (line, character) => ({ uri: pathToFileURL(file).href, range: { start: { line, character } } });
+  const trace = {
+    root: 0, frontier: [],
+    signals: ["q", "a", "b", "c"].map((name, id) => ({ id, name, instance })),
+    assignments: [12, 13, 14, 19, 20, 21].map((line, index) => ({
+      kind: "nonblocking", instance, targets: [0], targetRange: [2, 1],
+      inputs: [{ signal: index % 3 + 1, kind: "data" }], location: at(line, 4), process: at(4, 2),
+    })),
+  };
+  const statements = await vcsExecutionStatements(trace, instance, "q", new Set(), true);
+  assert.equal(statements.length, 6);
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "wave-nba-tags-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const input = path.join(dir, "map.json");
+  const map = { schemaVersion: 1, instance, signal: "q", statements };
+  const generate = (name, simulator = "vcs") => execFileSync(process.execPath, [
+    path.resolve(__dirname, "../scripts/verilator-execution.mjs"),
+    `generate-${simulator}-nba`, input, path.join(dir, name),
+  ], { stdio: "pipe" });
+  const readSites = async name => JSON.parse(await fs.readFile(path.join(dir, name, "execution-probes.json"), "utf8")).sites;
+  await fs.writeFile(input, JSON.stringify([map]));
+  generate("plain");
+  const plain = await readSites("plain");
+  assert(plain.every(site => !site.nbaScheduleTag));
+  await fs.writeFile(input, JSON.stringify([{ ...map, captureNbaSchedule: true }]));
+  generate("tagged");
+  const sites = await readSites("tagged");
+  assert.equal(new Set(sites.map(site => site.nbaTag)).size, 1);
+  assert.equal(new Set(sites.map(site => site.nbaScheduleTag)).size, 6);
+  assert.deepEqual(sites.map(({ nbaScheduleTag, ...site }) => site), plain);
+  const text = await fs.readFile(path.join(dir, "tagged", instance + ".sv"), "utf8");
+  for (const { nbaScheduleTag } of sites) {
+    assert(nbaScheduleTag);
+    assert.equal(text.split(nbaScheduleTag).length - 1, 2);
+  }
+  assert.throws(() => generate("unsupported", "xcelium"), /generate-vcs-nba/);
+  await fs.writeFile(input, JSON.stringify([{ ...map, statements: statements.slice(0, 1), captureNbaSchedule: true }]));
+  assert.throws(() => generate("single"), /requires repeated fixed/);
+});
+
+async function nestedPackedWrite() {
+  const instance = "packed_concat_tb";
+  const file = path.join(__dirname, "fixtures/trace", instance + ".sv");
+  const at = (line, character) => ({ uri: pathToFileURL(file).href, range: { start: { line, character } } });
+  const packed = { op: "cast", args: [5, false, false, { op: "select", args: [1, 4, 0] }] };
+  const trace = {
+    root: 0, frontier: [],
+    signals: ["q", "d"].map((name, id) => ({ id, name, instance })),
+    assignments: [[3, 2], [1, 0]].map((targetRange, index) => ({
+      kind: "nonblocking", instance, targets: [0], targetRange,
+      inputs: [{ signal: 1, kind: "data" }], location: at(17, 4), process: at(6, 2),
+      value: { op: "slice", args: [packed, ...(index ? [1, 0] : [4, 3])] },
+    })),
+  };
+  const statements = await vcsExecutionStatements(trace, instance, "q", new Set(), true);
+  return { trace, map: { schemaVersion: 1, instance, signal: "q", statements } };
+}
+
+test("nested packed probes preserve one RHS sample and allow unselected destinations", async (t) => {
+  const { map } = await nestedPackedWrite();
+  assert.deepEqual(map.statements.map(site => site.concatenation), [
+    { component: 0, width: 5, rhsRange: [4, 3] },
+    { component: 2, width: 5, rhsRange: [1, 0] },
+  ]);
+  for (const invalid of ["{q[3:1], q[1]}", "{p, {p[0]}}", "{q[i], r}", "{a,}", "{a}{b}", "{q[1+:3], p}"])
+    assert.equal(fixedPackedWriteMembers(invalid), undefined);
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "wave-packed-concat-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const input = path.join(dir, "map.json");
+  const generate = (tool, output) => execFileSync(process.execPath, [
+    path.resolve(__dirname, "../scripts/verilator-execution.mjs"),
+    `generate-${tool}-nba`, input, output,
+  ], { stdio: "pipe" });
+  await fs.writeFile(input, JSON.stringify([map]));
+  for (const tool of ["vcs", "xcelium"]) {
+    const output = path.join(dir, tool);
+    generate(tool, output);
+    const { sites } = JSON.parse(await fs.readFile(path.join(output, "execution-probes.json"), "utf8"));
+    assert.equal(sites.length, 2);
+    assert.equal(new Set(sites.map(site => site.nbaTag)).size, 2);
+    const text = await fs.readFile(path.join(output, "packed_concat_tb.sv"), "utf8");
+    assert.equal(text.match(/automatic logic \[4:0\] \w+ = d\[4:0\];/g)?.length, 1);
+    assert.match(text, /\{q\[3:2\],\{r,q\[1:0\]\}\}/);
+  }
+  map.statements[1].concatenation.rhsRange = [2, 1];
+  await fs.writeFile(input, JSON.stringify([map]));
+  assert.throws(() => generate("vcs", path.join(dir, "bad")), /concatenation RHS offsets/);
+});
+
+test("live and recorded packed writes require complete, consistent bit coverage for a held bus", async () => {
+  const { trace, map: { instance, signal, statements } } = await nestedPackedWrite();
+  const target = { id: 0, instance, signal };
+  const tick = "4";
+  const layout = [3, 0];
+  const observation = { signal: 0, status: "observed", range: layout, width: 4,
+    initial: { tick: "0", value: "0100" }, history: [{ tick, value: "1110" }], value: "1110" };
+  const evidence = { tick, historyStart: "0", historyEnd: tick, observations: [observation] };
+  const probes = new Set(statements.map(site => site.statementId));
+  const evaluations = statements.map(({ statementId, processId, targetRange }, index) => ({
+    tick, instance, signal, statementId, processId, targetRange,
+    kind: "assignment-evaluated", writeKind: "nonblocking", ordinal: index + 1, value: index ? "10" : "11",
+  }));
+  const commits = evaluations.map(({ ordinal, ...event }) => ({
+    ...event, kind: "assignment-committed", targetPackedRange: layout,
+    ordinal: ordinal + 3, evaluationOrdinal: ordinal, timing: "simulator-commit",
+  }));
+  const callback = { tick, instance, signal, ordinal: 3, kind: "signal-value-changed", value: "1110" };
+  const live = events => prepareLiveWriteTrace(trace, target, events, evidence, new Set(), undefined, probes);
+  const graph = { nodes: [{ signal: 0, tick, value: "1110" }] };
+  const changed = await live([...evaluations, callback, ...commits]);
+  const [writer] = changed.match(graph).writers.values();
+  assert.deepEqual(writer.wordWriters.map(w => [w.commitOrdinal, w.contributingRanges]),
+    [[4, [[3, 3]]], [5, [[1, 1]]]]);
+
+  const events = [...evaluations, ...commits];
+  const recording = { waveformMatch: "verified", events, cursor: { latestCommit: commits[1] },
+    coverage: { status: "complete" }, observationCoverage: { status: "complete", start: "0" } };
+  const links = events.map(({ ordinal }, i) => ({ ordinal, assignment: i % 2 }));
+  const replay = () => recordedCursorWrite(trace, evidence, recording, links);
+  assert.equal(replay(), undefined);
+  observation.initial.value = "1110";
+  observation.history = [];
+  for (const held of [(await live(events)).cursorWrite, replay()])
+    assert.deepEqual(held.wordWriters.map(w => [w.commitOrdinal, w.contributingRanges]),
+      [[5, [[1, 0]]], [4, [[3, 2]]]]);
+  assert.equal((await live([evaluations[1], commits[1]])).cursorWrite, undefined);
+  probes.delete(evaluations[0].statementId);
+  assert.equal((await live(events)).cursorWrite, undefined);
+  recording.observationCoverage.status = "partial";
+  assert.equal(replay(), undefined);
+  recording.observationCoverage.status = "complete";
+  commits[1].targetRange = evaluations[1].targetRange = [2, 1];
+  assert.equal(replay(), undefined);
 });
 
 test("X completion overlays only the surviving ranges from each packed writer", () => {
@@ -979,12 +1225,12 @@ test("VCS execution maps and the generator agree on opt-in operand capture", asy
   assert.deepEqual(guarded.map(({ sampleGuards }) => sampleGuards), [
     ["a", "enable"], undefined, undefined, undefined, undefined, undefined,
   ]);
-  const runGenerator = async (statements, output) => {
+  const runGenerator = async (statements, output, command = "generate-vcs-nba") => {
     const map = path.join(dir, "maps.json");
     await fs.writeFile(map, JSON.stringify([{ schemaVersion: 1, instance: "top", signal: "q", statements }]));
     return execFileSync(process.execPath, [
       path.resolve(__dirname, "../scripts/verilator-execution.mjs"),
-      "generate-vcs-nba", map, path.join(dir, output),
+      command, map, path.join(dir, output),
     ], { stdio: "pipe" });
   };
   await runGenerator(guarded, "generated");
@@ -995,6 +1241,12 @@ test("VCS execution maps and the generator agree on opt-in operand capture", asy
   assert.match(generated, /_operand_0 << [\w$]+_operand_1/);
   assert.match(generated, /_operand_0 \? [\w$]+_operand_1 : [\w$]+_operand_2/);
   assert.equal(generated.split("\n").length, 12);
+  await runGenerator(guarded, "xcelium", "generate-xcelium-nba");
+  const xcelium = await fs.readFile(path.join(dir, "xcelium", "top.sv"), "utf8");
+  assert.equal(xcelium.split("\n").length, 12);
+  assert.equal(xcelium.match(/import "DPI-C" context function void wave_workbench_write\(/g).length, 1);
+  assert.doesNotMatch(xcelium, /wave_workbench_probe::/);
+  assert.match(xcelium, /\{ wave_workbench_nba_tag_\w+, q \} <= \{ (\w+)_ordinal, \1 \}/);
   const bad = captured.map((site, index) => index === 1 ? { ...site, sampleOperands: ["a"] } : site);
   await assert.rejects(runGenerator(bad, "invalid"), (error) =>
     /Operand capture requires a supported expression/.test(error.stderr.toString()));
@@ -1315,6 +1567,28 @@ test("VCS override recording preserves outer packed coordinates", { skip: !neste
   ]);
 });
 
+test("driver-change coverage applies to monitored bits in declaration order", () => {
+  const q = { instance: "top", signal: "q", driverChangeMask: "101" };
+  assert.ok(isObservationCoverage({ start: "0", signals: [q] }));
+  assert.ok(isObservationCoverage({ start: "0", signals: [{ ...q, width: 3 }] }));
+  for (const width of [0, 1, 3.5, 4097, "3"])
+    assert.ok(!isObservationCoverage({ start: "0", signals: [{ ...q, width }] }));
+  assert.ok(!isObservationCoverage({ start: "0", signals: [q, { ...q, driverChangeMask: "111" }] }));
+  for (const driverChangeMask of ["", "1x0", 101, "0".repeat(4097)]) {
+    assert.ok(!isObservationCoverage({ start: "0", signals: [{ ...q, driverChangeMask }] }));
+  }
+  const value = { instance: "top", signal: "q", value: "xxx", kind: "signal-value-changed" };
+  const sample = { ...value, kind: "contention-sampled", continuousDriverBits: [{ offset: 0 }, { offset: 2 }] };
+  assert.ok(matchesDriverChangeMask(value, "000"));
+  assert.ok(!matchesDriverChangeMask(value, "00"));
+  assert.ok(matchesDriverChangeMask(sample, "101"));
+  assert.ok(!matchesDriverChangeMask(sample, "110"));
+  assert.ok(!matchesDriverChangeMask(sample, "011"));
+  const scalar = { kind: "contention-sampled", value: "x", continuousDrivers: [{}, {}] };
+  assert.ok(matchesDriverChangeMask(scalar, "1"));
+  assert.ok(!matchesDriverChangeMask(scalar, "0"));
+});
+
 test("VPI replay retains ordered value changes without fabricating assignment evidence", async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "wave-vpi-replay-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
@@ -1329,7 +1603,11 @@ test("VPI replay retains ordered value changes without fabricating assignment ev
   const input = { ...events[0], ordinal: 0, signal: "d" };
   await fs.writeFile(raw, [
     { type: "vpi-capture", timePrecision: -11, observationCoverage: {
-      start: "0", signals: ["q", "d", "stable"].map(signal => ({ instance: "top.dut", signal })),
+      start: "0", signals: [
+        { instance: "top.dut", signal: "q", driverChangeMask: "1" },
+        { instance: "top.dut", signal: "d", driverChangeMask: "0" },
+        { instance: "top.dut", signal: "stable" },
+      ],
     } },
     input,
     ...events,
@@ -1349,6 +1627,9 @@ test("VPI replay retains ordered value changes without fabricating assignment ev
   assert.deepEqual(replay.coverage.gaps, ["coverageUndeclared"]);
   assert.equal(replay.cursor, undefined);
   assert.deepEqual(replay.events, events.map(event => ({ ...event, source: undefined })));
+  assert.equal(replay.observationCoverage.driverChangeMask, "1");
+  assert.equal(upstream.observationCoverage.driverChangeMask, "0");
+  assert.match(executionReport(replay), /Driver change callbacks, leftmost bit first · `1`/);
   assert.deepEqual(upstream.events, [{ ...input, source: undefined }]);
   assert.deepEqual(stable.observationCoverage, { status: "complete", start: "0", checkedThrough: "4", gaps: [] });
   assert.deepEqual(stable.events, []);
@@ -1356,6 +1637,32 @@ test("VPI replay retains ordered value changes without fabricating assignment ev
   assert.match(executionReport(stable), /No value-change callbacks in the requested window/);
   const short = path.join(directory, "truncated.jsonl");
   const recorded = await fs.readFile(sealed, "utf8");
+  // Reuse the verified prefix for a different set of targets. Missing
+  // ordinals in a projection must not be confused with a hole in the file.
+  const query = (signals, end, limit) => readExecutionEvidenceBatch(
+    sealed, waveform, "10ps", signals.map(signal => ({ instance: "top.dut", signal })), "0", end, limit,
+  );
+  const [earlier] = await query(["stable"], "1");
+  assert.deepEqual(earlier.observationCoverage, { status: "complete", start: "0", checkedThrough: "2", gaps: [] });
+  const [limited] = await query(["q"], "3", 1);
+  assert.deepEqual(limited.observationCoverage.gaps, ["responseTruncated"]);
+  limited.events[0].value = "x";
+  const repeated = await query(["q", "q"], "3");
+  for (const projection of repeated) {
+    assert.deepEqual(projection.events, replay.events);
+    assert.deepEqual(projection.observationCoverage, replay.observationCoverage);
+  }
+  const [after] = await query(["d"], "5");
+  assert.deepEqual(after.observationCoverage.gaps, ["recordingEndsBeforeCursor"]);
+  await fs.writeFile(sealed, recorded.replace('"ordinal":0', '"ordinal":7'));
+  await assert.rejects(query(["q"], "3"), /out of order/);
+  await fs.writeFile(sealed, recorded.split("\n").filter(line => !line.includes('"ordinal":0')).join("\n"));
+  const [missing] = await query(["q"], "3");
+  assert.deepEqual(missing.observationCoverage.gaps, ["missingEventOrdinals"]);
+  const mismatch = path.join(directory, "wrong-width.jsonl");
+  await fs.writeFile(mismatch, recorded.replace('"driverChangeMask":"1"', '"driverChangeMask":"10"'));
+  await assert.rejects(readExecutionEvidence(mismatch, waveform, "10ps", "top.dut", "q", "3", "3"),
+    /Driver callback does not match the registered signal bits/);
   await fs.writeFile(short, recorded.split("\n").slice(0, -2).join("\n") + "\n");
   const incomplete = await readExecutionEvidence(short, waveform, "10ps", "top.dut", "stable", "3", "3");
   assert.deepEqual(incomplete.observationCoverage.gaps, ["recordingEndsBeforeCursor"]);
@@ -1400,6 +1707,32 @@ test("VPI replay retains ordered value changes without fabricating assignment ev
   assert.equal(different.status, "valueChangesDiffer");
   assert.deepEqual(different.recordedChangeValues, values);
   assert.equal(different.callbackLinks, undefined);
+});
+
+test("seal-vpi checks ordered FSDB through the packaged independent reader", {
+  skip: !process.env.WAVE_TEST_VCS_ORDERED_FSDB,
+}, async (t) => {
+  const fixture = path.resolve(process.env.WAVE_TEST_VCS_ORDERED_FSDB);
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "wave-fsdb-reference-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const waveform = path.join(fixture, "original/trace.fsdb");
+  const sealed = path.join(directory, "checked.jsonl");
+  const env = { ...process.env };
+  delete env.WAVE_WORKBENCH_BACKEND_PATH;
+  delete env.WAVE_WORKBENCH_INDEPENDENT_BACKEND;
+  const seal = (reference) => execFileSync(process.execPath, [
+    path.resolve(__dirname, "../scripts/verilator-execution.mjs"), "seal-vpi",
+    waveform, path.join(fixture, "original/raw.jsonl"), sealed,
+    "--reference-wave", path.join(fixture, reference, "trace.fsdb"),
+  ], { env, stdio: "pipe" });
+  assert.throws(() => seal("unsequenced"), /requires ordered waveform history/);
+  await assert.rejects(fs.access(sealed), { code: "ENOENT" });
+  seal("reference");
+  const replay = await readExecutionEvidence(
+    sealed, waveform, "1ns", "late_continuous_callback_tb", "q", "0", "5",
+  );
+  assert.equal(replay.waveformMatch, "verified");
+  assert.deepEqual(replay.events.map(({ tick, ordinal, value }) => [tick, ordinal, value]), [["5", 1, "1"]]);
 });
 
 test("VCS DPI replay verifies its probe map and pairs exact blocking writes", {
@@ -2003,6 +2336,17 @@ test("captured operands resolve earlier whole writes through covered execution h
   assert.equal(resolve([evaluation, { ...commit, timing: "end-of-slot" }]), undefined);
   assert.equal(resolve(events, links.slice(1)), undefined);
   assert.equal(recordedOperandHistory({ ...recording, truncated: true }, links), undefined);
+  const oneBit = recordedOperandHistory(recording, links, undefined, [0, 0]);
+  assert.equal(oneBit("3", 6, "1", 0)[0].writer.commitOrdinal, 3);
+  assert.equal(oneBit("3", 6, "1", 1), undefined);
+  assert.equal(recordedOperandHistory(recording, links)("3", 6, "1", 0), undefined);
+  const ascending = recordedOperandHistory({
+    ...recording, events: [{ ...evaluation, value: "10" }, { ...commit, value: "10" }],
+  }, links, undefined, [-2, -1]);
+  assert.equal(ascending("3", 6, "10", -2)[0].value, "1");
+  assert.equal(ascending("3", 6, "10", -1)[0].value, "0");
+  assert.equal(ascending("3", 6, "1", -2), undefined);
+  assert.equal(recordedOperandHistory(recording, links, undefined, [-2, -1])("3", 6, "10", -2), undefined);
   const upper = { ...commit, targetRange: [4, 5], targetPackedRange: [4, 7], value: "10" };
   const lower = { ...commit, tick: "3", ordinal: 6, evaluationOrdinal: 5,
     targetRange: [6, 7], targetPackedRange: [4, 7], value: "10" };
@@ -2341,6 +2685,41 @@ test("a recorded evaluation excludes later same-tick trigger callbacks", () => {
   assert.deepEqual(graph(undefined), [1, 2]);
   assert.deepEqual(graph([earlier]), [1, 2]);
   assert.deepEqual(graph([{ ...earlier, value: "0" }, later]), [1, 2]);
+});
+
+test("a recorded evaluation excludes later guard changes even without guard probes", () => {
+  const trace = {
+    root: 0,
+    assignments: [{
+      kind: "nonblocking", targets: [0],
+      inputs: [{ signal: 1, kind: "control" }],
+    }],
+  };
+  const rise = { tick: "5", value: "1" };
+  const fall = { tick: "7", value: "0" };
+  function guards(history, callbacks) {
+    const evidence = {
+      tick: "7", historyStart: "0",
+      observations: [
+        { signal: 0, width: 1, initial: { tick: "0", value: "0" }, history: [{ tick: "7", value: "1" }] },
+        { signal: 1, width: 1, initial: { tick: "0", value: history.length > 1 ? "0" : "1" }, history },
+      ],
+      recordedValueCallbacks: (signal, tick) => signal === 1 && tick === "7" ? callbacks : undefined,
+    };
+    const [root] = buildTemporalTrace(trace, evidence).nodes;
+    const writers = new Map([[temporalTransitionKey(root), {
+      assignment: 0, commitOrdinal: 6, evaluation: { tick: "7", ordinal: 4, value: "1" },
+    }]]);
+    const result = buildTemporalTrace(trace, evidence, writers);
+    return result.edges.map(({ source }) => result.nodes[source]);
+  }
+  const later = [{ ordinal: 5, value: "0" }];
+  assert.deepEqual(guards([rise, fall], later).map(({ tick, value }) => [tick, value]), [["5", "1"]]);
+  const [stable] = guards([fall], later);
+  assert.equal(stable.value, "1");
+  assert.equal(stable.beforeTick, true);
+  for (const callbacks of [undefined, [], [{ ordinal: 5, value: "1" }], [{ ordinal: 3, value: "0" }]])
+    assert.deepEqual(guards([rise, fall], callbacks).map(node => node.value), ["0", "1"]);
 });
 
 test("packed reads use the selector and data at a recorded evaluation", () => {

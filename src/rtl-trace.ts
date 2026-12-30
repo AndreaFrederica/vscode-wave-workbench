@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import type * as vscode from "vscode";
+import { basename } from "node:path";
 import { createHash } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
+import type { LoopIndexCandidate } from "./rtl-trace-loops";
+import type { LoopReduction, StaticDriverInputs } from "./rtl-trace-driver-inputs";
 import type { readTraceObservations } from "./rtl-trace-observations";
 import type {
   buildTemporalTrace,
@@ -13,10 +17,15 @@ import type {
   traceAssignmentCandidates,
   traceCursorWriters,
 } from "./rtl-trace-candidates";
-import type { AssignmentValue, DesignPortLink, IndexedPartSelect } from "./shared/protocol";
+import type { AssignmentValue, DesignPortLink, IndexedPartSelect, ParameterValue, VcsVariableEvidence } from "./shared/protocol";
 import { traceInteger } from "./rtl-trace-values";
+import { delayedDriveLabel, formatFemtoseconds } from "./wave-time";
 import { feedbackInGraph, temporalFeedback } from "./rtl-trace-feedback";
+import { summarizeTemporalGaps, timeZeroGapNotes, type TimeGraphGap } from "./rtl-trace-gaps";
 import {
+  memoryWordLabel,
+  memoryWordLocation,
+  memorySourceLabel,
   runtimeInputLabel,
   type RuntimeInputEvidence,
 } from "./rtl-runtime-inputs";
@@ -24,6 +33,7 @@ import {
   createMermaidFlowchart,
   mermaidLabel,
   mermaidMarkdown,
+  mermaidMarkdownParts,
   mermaidOutput,
 } from "./trace-mermaid";
 export type { AssignmentValue } from "./shared/protocol";
@@ -37,6 +47,7 @@ export interface TraceOptions {
   maxSignals?: number;
   maxAssignments?: number;
   includeCompilation?: boolean;
+  knownCompilation?: string;
   interfaceMember?: string;
   interfaceBacking?: string;
   genericInterfaces?: {
@@ -66,6 +77,7 @@ export interface GenerateLabel {
 export interface VideTrace {
   schemaVersion: 1;
   revision: string;
+  compilationKey?: string;
   scope: "file" | "elaborated" | "module";
   root: number;
   bitSelection?: {
@@ -77,6 +89,7 @@ export interface VideTrace {
     id: number;
     name: string;
     declaration: Location | null;
+    portRedeclarations?: Location[];
     hierarchicalModules?: { name: string; declaration: Location }[];
     hasMoreHierarchicalModules?: true;
     instance?: string;
@@ -85,13 +98,18 @@ export interface VideTrace {
     packedRange?: [number, number];
     packedDimensions?: [number, number][];
     packedDimensionCount?: number;
+    packedElementRange?: [number, number];
+    namedPackedArray?: true;
+    vcsVariable?: VcsVariableEvidence;
     packedStruct?: Location;
     lexicalScope?: string[];
+    proceduralLoopVariable?: true;
     selectedElement?: number;
+    declarationOnly?: true;
     modportAlias?: true;
-    parameterValue?: { bits: string; signed: boolean };
+    parameterValue?: ParameterValue;
     instanceParameter?: true;
-    instanceParameterValue?: { bits: string; signed: boolean };
+    instanceParameterValue?: ParameterValue;
     enumValue?: { bits: string; signed: boolean };
     enumValueUnavailable?: true;
     packageParameterValue?: { bits: string; signed: boolean };
@@ -100,6 +118,7 @@ export interface VideTrace {
   assignments: {
     kind:
       | "continuous"
+      | "primitive"
       | "blocking"
       | "nonblocking"
       | "initialization"
@@ -110,9 +129,18 @@ export interface VideTrace {
       | "deassign"
       | "subroutineCall"
       | "taskInput";
+    primitive?: {
+      kind: string;
+      name?: string;
+      output: number;
+      bidirectional: boolean;
+      delayed: boolean;
+      switchDelayFs?: [string, string];
+    };
     instance?: string;
     location: Location;
     process?: Location;
+    precedingRuntimeGuard?: Location;
     macroOperator?: {
       name: string;
       source: Location;
@@ -136,6 +164,7 @@ export interface VideTrace {
       interfacePath?: string;
       interfaceIndex?: AssignmentValue;
       interfaceRange?: [number, number];
+      interfaceRangeRequired?: boolean;
       interfaceComponent?: [number, number];
     }[];
     inputs: {
@@ -143,6 +172,7 @@ export interface VideTrace {
       kind: "data" | "control" | "trigger";
       edge: "rising" | "falling" | "either" | "change" | null;
       triggerQualifier?: GuardExpression | null;
+      loopIndex?: { start: number; endExclusive: number } | { start: number; endParameter: number };
       location: Location;
       hierarchical?: boolean;
       byteColumn?: number;
@@ -152,6 +182,7 @@ export interface VideTrace {
       interfacePath?: string;
       interfaceIndex?: AssignmentValue;
       interfaceRange?: [number, number];
+      interfaceRangeRequired?: boolean;
       interfaceComponent?: [number, number];
       readBits?: number[];
     }[];
@@ -178,7 +209,11 @@ export interface VideTrace {
       alternatives: GenerateLabel[];
       loopScope?: boolean;
       loopVariable?: string;
+      loopTest?: { initial: number; condition: AssignmentValue };
       loneIfCondition?: AssignmentValue;
+      selectedIfCondition?: AssignmentValue;
+      /** Signal IDs inside a generate condition index these declarations. */
+      conditionParameters?: { name: string; declaration: Location; packedDimensions?: [number, number][] }[];
       caseWithoutDefault?: {
         selector: AssignmentValue;
         labels: AssignmentValue[];
@@ -197,6 +232,7 @@ export interface VideTrace {
     continuousDelayTuple?: [values: AssignmentValue[], unitFs: string];
     delayedNonblockingValue?: [value: AssignmentValue, delayFs: string];
     linearWriteOrder?: number;
+    initialOffsetFs?: string;
     initializationAtStart?: true;
     unresolvedControlOnly?: true;
     value?: AssignmentValue;
@@ -217,6 +253,7 @@ export interface VideTrace {
       reads: { signal: number; bits: number[] }[];
     }[];
     port?: {
+      direction?: "input" | "output" | "inout";
       fromField?: string;
       toField?: string;
       fromBit?: number;
@@ -235,7 +272,12 @@ export interface VideTrace {
     signal: number;
     reason: string;
     bits?: number[];
-    continuation?: { signal: string; bits?: number[] } | null;
+    continuation?: {
+      signal: string;
+      bits?: number[];
+      paths?: Record<number, string>;
+      declarationOnly?: true;
+    } | null;
     location?: Location;
     byteColumn?: number;
     interfaceArrayAccess?: { formal: Location; memberPath: string };
@@ -272,6 +314,8 @@ export interface VideTrace {
     defaultTimescale?: string;
     defines: string[];
     complete: boolean;
+    inputIssueCount?: number;
+    inputIssues?: string[];
   };
 }
 
@@ -324,6 +368,41 @@ export interface VideTraceProject
 
 export class UnresolvedTraceSignal extends Error {}
 
+// Node, VS Code and VIDE can spell the same drive as C:, c%3A or c:.
+// Compare decoded path segments, preserving case in the rest of the path
+// and keeping the original URIs for LSP requests and source links.
+export function traceUriKey(uri: string) {
+  if (!uri.startsWith("file://") || /[?#]/.test(uri)) return uri;
+  try {
+    const path = uri.slice(7).split("/").map(decodeURIComponent);
+    if (!path[0] && /^[a-z]:$/i.test(path[1])) {
+      path[1] = path[1].toLowerCase();
+    }
+    return "file://" + path.map(encodeURIComponent).join("/");
+  } catch {
+    return uri;
+  }
+}
+
+export function sameTraceSource(left: string, right: string) {
+  return left === right || traceUriKey(left) === traceUriKey(right);
+}
+
+/** Match a zero-based position against declarations of one VIDE definition. */
+export function matchesSignalDeclaration(
+  signal: VideTrace["signals"][number],
+  uri: string,
+  line: number,
+  character?: number,
+) {
+  const matches = (location: Location) =>
+    location.range.start.line === line &&
+    (character === undefined || location.range.start.character === character) &&
+    sameTraceSource(location.uri, uri);
+  return !!signal.declaration &&
+    (matches(signal.declaration) || !!signal.portRedeclarations?.some(matches));
+}
+
 export async function queryTrace(
   api: VideAnalysisApi | undefined,
   direction: TraceDirection,
@@ -338,7 +417,9 @@ export async function queryTrace(
   ) {
     throw Error("The active VIDE extension needs RTL trace schema 1.");
   }
-  const deadline = Date.now() + 5_000;
+  // Project loading can finish before the first semantic index is ready.
+  // Match the modified VIDE extension's initial indexing budget in headless MCP.
+  const deadline = Date.now() + 120_000;
   let trace: VideTrace | null;
   for (;;) {
     if (token?.isCancellationRequested)
@@ -374,6 +455,20 @@ export function declaredSignalName(signal: string) {
   return signal.replace(/\s*\[\s*-?\d+\s*:\s*-?\d+\s*\]$/, "");
 }
 
+export function traceSignalName({ name, selectedElement }: Pick<VideTrace["signals"][number], "name" | "selectedElement">) {
+  return selectedElement === undefined ? name : `${name}[${selectedElement}]`;
+}
+
+// Ordering and navigation can use either callback. Transition attribution
+// must use valueChangeOrdinal alone because an initial sample has no prior value.
+export function traceCallbackOrdinal(point: { valueChangeOrdinal?: number; initialCallbackOrdinal?: number }) {
+  return point.valueChangeOrdinal ?? point.initialCallbackOrdinal;
+}
+
+export function traceAssignmentLabel({ kind, primitive }: Pick<VideTrace["assignments"][number], "kind" | "primitive">) {
+  return primitive ? [primitive.kind, primitive.name].filter(Boolean).join(" ") : kind;
+}
+
 export function traceSignalScope(
   signal: Pick<VideTrace["signals"][number], "instance" | "lexicalScope">,
   fallback = "",
@@ -388,6 +483,27 @@ export function traceSignalScope(
       name === nested[index] || name.replace(/\[-?\d+\]$/, "") === nested[index]))
       return [...components, ...nested.slice(count)].join(".");
   return [...components, ...nested].join(".");
+}
+
+export function traceSignalPath(signal: VideTrace["signals"][number]) {
+  return [traceSignalScope(signal), traceSignalName(signal)].filter(Boolean).join(".");
+}
+
+// KDB can report the enclosing module as the instance of a variable inside
+// a procedural block. Require both the exact object path (including generate
+// indices) and matching named RTL scopes before using that block as owner.
+export function isTraceBlockLocal(
+  signal: Pick<VideTrace["signals"][number], "name" | "lexicalScope">,
+  scope: string,
+  record: { instance: string; fullname: string },
+) {
+  const names = signal.lexicalScope;
+  if (!names?.length || !scope.startsWith(record.instance + ".") ||
+      record.fullname !== scope + "." + signal.name) return false;
+  const suffix = scope.slice(record.instance.length + 1).split(".");
+  if (suffix.length > names.length) return false;
+  return suffix.every((name, index) =>
+    name.replace(/\[-?\d+\]$/, "") === names[names.length - suffix.length + index]);
 }
 
 export function declarationColumns(line: string, signal: string) {
@@ -405,6 +521,8 @@ export function declarationColumns(line: string, signal: string) {
     )
     .map((match) => match.index);
 }
+
+export type TraceSourceLink = (location: Location) => string;
 
 function sourceLocation(location: Location) {
   return location.uri + "#L" + (location.range.start.line + 1);
@@ -484,6 +602,10 @@ function portExpression(
   switch (value.op) {
     case "signal":
       return signal(value.args);
+    case "unsignedLookup": {
+      const [id, first, values] = value.args;
+      return `lookup[${first}..${first + values.length - 1}](${signal(id)})`;
+    }
     case "literal": {
       const [bits, signed] = value.args;
       return bits.length + (signed ? "'sb" : "'b") + bits;
@@ -535,12 +657,19 @@ function portExpression(
         value.args.map((part) => portExpression(part, names)).join(", ") +
         "}"
       );
+    case "boundRepeat":
     case "repeat": {
       const [count, part] = value.args;
-      return "{" + count + portExpression(part, names) + "}";
+      const times = typeof count === "number" ? count : portExpression(count, names);
+      return "{" + times + portExpression(part, names) + "}";
     }
-    case "unary":
-      return "~" + portExpression(value.args[1], names);
+    case "unary": {
+      const [op, input] = value.args;
+      const text = portExpression(input, names);
+      if (op === "clog2") return "$clog2(" + text + ")";
+      const sign = { bitNot: "~", negate: "-", not: "!", reduceOr: "|", reduceAnd: "&", reduceXor: "^" };
+      return sign[op] + text;
+    }
     case "binary": {
       const [op, left, right] = value.args;
       const sign = {
@@ -592,9 +721,11 @@ export function staticTraceCoverage(trace: VideTrace) {
       path?: string;
       canRetrace: boolean;
       waveformSignal?: string;
+      declarationOnly?: true;
       waveformUnavailable?: true;
       unavailableBits?: number[];
       continuationSignals?: string[];
+      continuationBits?: Record<string, number>;
       locations?: Location[];
     }
   >();
@@ -607,14 +738,16 @@ export function staticTraceCoverage(trace: VideTrace) {
   } of trace.frontier) {
     const node = signals.get(signal);
     const scope = node?.instance && traceSignalScope(node);
-    const path = continuation?.signal ?? (scope && scope + "." + node.name);
+    const path = continuation?.signal ?? (scope && scope + "." + traceSignalName(node));
     const canRetrace =
-      !!path && continuation !== null && isStaticBudgetStop(reason);
+      !!path && !node?.proceduralLoopVariable && continuation !== null && isStaticBudgetStop(reason);
     const allowedBits = continuation ? continuation.bits : bits;
-    const continuationSignals =
-      canRetrace && allowedBits?.length
-        ? allowedBits.map((bit) => declaredSignalName(path) + "[" + bit + "]")
-        : undefined;
+    const continuationSignals = canRetrace && allowedBits?.length
+      ? allowedBits.map((bit) => continuation?.paths?.[bit] ?? declaredSignalName(path) + "[" + bit + "]")
+      : continuation?.declarationOnly ? [continuation.signal] : undefined;
+    const continuationBits = continuation?.paths
+      ? Object.fromEntries(Object.entries(continuation.paths).map(([bit, name]) => [name, Number(bit)]))
+      : undefined;
     const key = JSON.stringify([signal, reason, path, continuation === null]);
     const previous = stops.get(key);
     if (previous) {
@@ -626,8 +759,11 @@ export function staticTraceCoverage(trace: VideTrace) {
               ...continuationSignals,
             ]),
           ];
+          if (continuationBits)
+            previous.continuationBits = { ...previous.continuationBits, ...continuationBits };
         } else {
           delete previous.continuationSignals;
+          delete previous.continuationBits;
         }
       }
       if (previous.unavailableBits) {
@@ -649,12 +785,14 @@ export function staticTraceCoverage(trace: VideTrace) {
       reason,
       path,
       canRetrace,
-      ...(continuation ? { waveformSignal: continuation.signal } : {}),
+      ...(continuation?.declarationOnly ? { declarationOnly: true as const } :
+        continuation ? { waveformSignal: continuation.signal } : {}),
       ...(continuation === null ? { waveformUnavailable: true } : {}),
       ...(continuation === null && bits?.length
         ? { unavailableBits: bits }
         : {}),
       ...(continuationSignals ? { continuationSignals } : {}),
+      ...(continuationBits ? { continuationBits } : {}),
       ...(location ? { locations: [location] } : {}),
     });
   }
@@ -685,6 +823,8 @@ export function staticTraceCoverage(trace: VideTrace) {
 type TraceDiagramAssignment = Pick<
   VideTrace["assignments"][number],
   | "kind"
+  | "primitive"
+  | "initialOffsetFs"
   | "instance"
   | "location"
   | "targets"
@@ -876,8 +1016,7 @@ export function traceMermaidPages(
   });
   const cyclic = new Set(feedback.map(({ assignment }) => assignment));
   for (const signal of trace.signals) {
-    const scope = traceSignalScope(signal);
-    const name = (scope ? scope + "." : "") + signal.name;
+    const name = traceSignalPath(signal);
     const selection = signal.id === trace.root ? trace.bitSelection : undefined;
     graph.node(
       "s" + signal.id,
@@ -890,7 +1029,7 @@ export function traceMermaidPages(
             : signal.packageParameterValueUnavailable
               ? " · " + temporalGapLabels.packageParameterValueUnavailable
               : signal.instanceParameterValue
-                ? " · elaborated parameter " +
+                ? (signal.instanceParameterValue.source === "vcs-vpi" ? " · VCS VPI " : " · elaborated parameter ") +
                   signal.instanceParameterValue.bits
                 : signal.instanceParameter && !signal.parameterValue
                   ? " · " + temporalGapLabels.instanceParameterValueUnavailable
@@ -915,9 +1054,10 @@ export function traceMermaidPages(
           ? "Modport alias"
           : port?.expression
             ? "Port expression"
-            : assignment.kind) +
+            : traceAssignmentLabel(assignment)) +
       " L" +
       (assignment.location.range.start.line + 1) +
+      (assignment.initialOffsetFs ? " · initial +" + formatFemtoseconds(assignment.initialOffsetFs) : "") +
       (assignment.hierarchicalTargets?.length && assignment.instance
         ? " · " + assignment.instance
         : "");
@@ -961,9 +1101,18 @@ export function temporalMermaidOutput(
   return mermaidOutput("temporalMermaid", temporalMermaidPages(...args));
 }
 
+export const cursorWriterExplanation = {
+  incomplete: "Driver coverage at the cursor is incomplete.",
+  writersExcluded: "The observed conditions rule out the candidate writes at the cursor tick.",
+  sameValueWritePossible: "A candidate could write the same value at the cursor tick.",
+  inconclusive: "The samples leave the writer conditions at the cursor tick unresolved.",
+};
+
 export function temporalEdgeLabel(edge: TemporalEdgeEvidence) {
   return (
     (edge.role ?? edge.kind) +
+    (edge.portTransfer ? " · matching " + edge.portTransfer + " port transition" : "") +
+    (edge.driveDelay ? " · " + delayedDriveLabel(edge.driveDelay) : "") +
     (edge.continuousCause
       ? " · callback " +
         edge.continuousCause.sourceOrdinal +
@@ -1107,37 +1256,37 @@ function addTemporalExternalEvidence(
   }
 }
 
+export function loopIndexLabel(index: LoopIndexCandidate) {
+  return `Possible ${index.selection} iteration ${index.index} · ` +
+    `${index.start} ≤ index < ${index.endExclusive}`;
+}
+
 export function temporalMermaidPages(
   trace: ReturnType<typeof buildTemporalTrace>,
-  evidence: Pick<
-    TraceObservations,
-    "observations" | "runtimeInputs" | "runtimeInputSource"
-  >,
+  evidence: TemporalNames & Pick<TraceObservations, "runtimeInputs" | "runtimeInputSource">,
   commits?: ReadonlyMap<number, number>,
   signals?: VideTrace["signals"],
   waveformSignals?: ContinuationTrace["waveformSignals"],
 ) {
   const graph = createMermaidFlowchart();
-  const names = temporalNames(evidence, signals, waveformSignals);
+  const names = temporalNames(evidence, signals, waveformSignals, trace.wordSignals);
   const recordedFields = new Set(
     trace.recordedFieldSignals?.map(({ id }) => id),
   );
   for (const [index, node] of trace.nodes.entries()) {
     const writer = node.recordedWriter;
     const commit = writer?.commitOrdinal ?? commits?.get(index);
-    const name = temporalSignalName(
-      names.get(node.signal) ?? "Signal " + node.signal,
-      node.bit,
-    );
+    const name = names.point(node);
     const label =
       name +
       " @ " +
       node.tick +
       (node.orderAtTick === undefined ? "" : " · change " + node.orderAtTick) +
       " = " +
-      (node.value ?? "unavailable") +
+      (node.loopIndex ? loopIndexLabel(node.loopIndex) : node.value ?? "unavailable") +
       (node.initialSample ? " · initial waveform sample" : "") +
-      (node.enumConstant
+      (node.unorderedMembers ? " · settled value, member order unknown" : "") +
+      (node.loopIndex ? "" : node.enumConstant
         ? " · RTL enum constant"
         : node.packageParameter
           ? " · RTL package parameter"
@@ -1169,6 +1318,9 @@ export function temporalMermaidPages(
       (node.valueChangeOrdinal === undefined
         ? ""
         : " · value-change callback " + node.valueChangeOrdinal) +
+      (node.initialCallbackOrdinal === undefined
+        ? ""
+        : " · initial sample callback " + node.initialCallbackOrdinal) +
       (node.restoredFromCallbacks ? " · restored from VPI" : "") +
       (node.restoredFromCommits ? " · reconstructed from simulator commits" : "") +
       (node.compatibleModportComponent
@@ -1274,11 +1426,9 @@ export function temporalMermaidPages(
     graph.edge(source, target, label, cycle);
   }
   for (const [index, gap] of trace.gaps.entries()) {
-    const name = temporalSignalName(
-      names.get(gap.signal) ?? "Signal " + gap.signal,
-      gap.bit,
-    );
-    const label = name + " @ " + gap.tick + " · " + temporalGapLabel(gap);
+    const name = names.point(gap);
+    const label = name + " @ " + gap.tick + " · " + temporalGapLabel(gap) +
+      staticDriverLabel(gap, id => "A" + (id + 1));
     const id = "gap" + index;
     graph.node(id, label);
     if (gap.use)
@@ -1293,9 +1443,17 @@ export function temporalMermaidPages(
         ? "live launch"
         : "run manifest";
     graph.node(id, runtimeInputLabel(input) + " · " + source);
-    for (const [point, node] of trace.nodes.entries())
-      if (node.signal === input.signal)
+    const words = new Map(input.memory?.words.map(word => [word.signal, word]));
+    for (const [point, node] of trace.nodes.entries()) {
+      const word = words.get(node.signal);
+      if (input.memory && word) {
+        if (word.line && node.tick === "0" &&
+            node.memorySources?.some(source => isDeepStrictEqual(source.location, input.location)))
+          graph.edge(id, "t" + point, memoryWordLabel(input.memory, word), true);
+      } else if (node.signal === input.signal) {
         graph.edge(id, "t" + point, "associated call site", true);
+      }
+    }
   }
   return graph.pages();
 }
@@ -1315,6 +1473,7 @@ export const temporalGapLabels: Record<TemporalGap["reason"], string> = {
   unprovenPackedIndexOrder: "Packed index changed at the evaluation tick without a proven sample order",
   unprovenTrigger: "Trigger edge unavailable",
   unprovenInitialOrder: "Startup sample available, evaluation order unknown",
+  unprovenMemberOrder: "Settled value available, order between changing members unknown",
   unrecordedTaskInput: "Task input requires a recorded invocation",
   nodeBudget: "Time graph node budget reached",
   edgeBudget: "Time graph edge budget reached",
@@ -1325,6 +1484,7 @@ export const temporalGapLabels: Record<TemporalGap["reason"], string> = {
 const traceBindingIssueLabels: Record<TraceBindingIssue, string> = {
   missingDeclaration: "RTL declaration unavailable",
   waveformMissing: "No matching dumped signal",
+  liveSignalUnavailable: "No live samples for this input",
   waveformUnsupported: "Dumped signal type unsupported",
   waveformAmbiguous: "Multiple matching dumped signals",
   designObjectMissing: "Signal absent from the elaborated design lookup",
@@ -1332,10 +1492,47 @@ const traceBindingIssueLabels: Record<TraceBindingIssue, string> = {
   declarationMismatch: "Design and RTL declaration do not match",
 };
 
-export function temporalGapLabel({ reason, bindingIssue }: TemporalGap) {
+export function temporalGapLabel({ reason, bindingIssue, runtimeArgument }: TemporalGap) {
+  if (runtimeArgument)
+    return `Run argument +${runtimeArgument.format} · ${basename(runtimeArgument.path)} · filename not sampled`;
   return bindingIssue
     ? traceBindingIssueLabels[bindingIssue]
     : temporalGapLabels[reason];
+}
+
+function reductionLabel({ operator, start, endExclusive, counter }: LoopReduction) {
+  const operation = { bitOr: "OR", bitAnd: "AND", bitXor: "XOR" }[operator];
+  return `${operation} · ${start} ≤ ${counter} < ${endExclusive}`;
+}
+
+export function driverInputLabel({ name, bit, coordinates, kind, priorValue, endValue }: StaticDriverInputs["inputs"][number]) {
+  const label = (kind ? kind + " " : "") + `${name}[${(coordinates ?? [bit]).join("][")}]`;
+  if (endValue === undefined) return label;
+  const prior = priorValue !== undefined && priorValue !== endValue ? `${priorValue} → ` : "";
+  return `${label} = ${prior}${endValue}`;
+}
+
+export function staticDriverDetails(gap: TemporalGap, index: number) {
+  const reduction = gap.loopReductions?.find(item => item.driverIndex === index);
+  if (reduction) return { ...reduction, label: reductionLabel(reduction) };
+  const site = gap.driverInputs?.find(item => item.driverIndex === index);
+  if (site) return { ...site, label: undefined };
+}
+
+export function staticDriverLabel(gap: TemporalGap, reference: (assignment: number) => string) {
+  if (!gap.staticDrivers) return "";
+  const { assignments, total, partial } = gap.staticDrivers;
+  const rest = total - assignments.length;
+  const drivers = assignments.map((id, index) => {
+    const details = staticDriverDetails(gap, index);
+    if (!details) return reference(id);
+    return reference(id) + (details.label ? ` · ${details.label}` : "") +
+      ` · Candidate inputs (values at end of tick ${gap.tick}) ` +
+      details.inputs.map(driverInputLabel).join(", ") +
+      (details.omitted ? ` (+${details.omitted} bits)` : "");
+  });
+  return " · Static RTL drivers " + drivers.join(", ") +
+    (rest ? ` (+${rest} more)` : "") + (partial ? " · Partial static scope" : "");
 }
 
 export function guardEntryLabels(
@@ -1419,22 +1616,55 @@ function recordedGuardReport(
     : [];
 }
 
-function temporalNames(
-  evidence: Pick<TraceObservations, "observations">,
+type TemporalNames = Pick<TraceObservations, "observations"> & {
+  waveformBindings?: Record<string, string>;
+  packedSignalIds?: number[];
+  temporalTrace?: Pick<TemporalGraph, "wordSignals">;
+};
+
+export function temporalNames(
+  evidence: TemporalNames,
   signals?: VideTrace["signals"],
   waveformSignals?: Record<number, string>,
+  words = evidence.temporalTrace?.wordSignals,
 ) {
   const names = new Map(
-    signals?.map(({ id, name, instance }) => [
-      id,
-      instance ? instance + "." + name : name,
+    signals?.map(signal => [
+      signal.id,
+      [signal.instance, traceSignalName(signal)].filter(Boolean).join("."),
     ]),
   );
-  for (const { signal, waveformSignal } of evidence.observations)
-    names.set(signal, waveformSignal);
+  for (const { signal, waveformSignal, projected } of evidence.observations)
+    names.set(signal, projected ? evidence.waveformBindings?.[signal + ":"] ?? waveformSignal : waveformSignal);
   for (const [signal, waveformSignal] of Object.entries(waveformSignals ?? {}))
     names.set(Number(signal), waveformSignal);
-  return names;
+  // A Verilator FST array scope is a recording detail, not an HDL instance.
+  // Keep the physical path in waveformBindings for adding rows to the viewer.
+  function nameWord(id: number, instance: string, word: string) {
+    const recorded = names.get(id);
+    const base = word.split("[", 1)[0];
+    const scope = `${instance}.${base}.`;
+    if (recorded?.startsWith(scope + word))
+      names.set(id, `${instance}.${recorded.slice(scope.length)}`);
+  }
+  for (const signal of signals ?? [])
+    if (signal.instance && signal.selectedElement !== undefined)
+      nameWord(signal.id, signal.instance, traceSignalName(signal));
+  for (const word of words ?? []) nameWord(word.id, word.instance, word.name);
+  const packed = new Set(evidence.packedSignalIds);
+  return {
+    get: (signal: number) => names.get(signal),
+    point({ signal, bit }: { signal: number; bit?: number }) {
+      const name = names.get(signal) ?? "Signal " + signal;
+      // A flattened offset can denote a different local bit in each FSDB row
+      // or a named member. Use the same verified selection on both sides of a join.
+      if (packed.has(signal)) {
+        const binding = evidence.waveformBindings?.[signal + ":" + (bit ?? "")];
+        if (binding && (bit !== undefined || binding.startsWith(name + "["))) return binding;
+      }
+      return temporalSignalName(name, bit);
+    },
+  };
 }
 
 export function temporalSignalName(name: string, bit?: number) {
@@ -1492,9 +1722,10 @@ export function temporalTraceReferences(
     assignmentIds.add(assignment);
     for (const id of alsoAssignments ?? []) assignmentIds.add(id);
   }
-  for (const { signal, use } of graph?.gaps ?? []) {
+  for (const { signal, use, staticDrivers } of graph?.gaps ?? []) {
     signalIds.add(signal);
     if (use) assignmentIds.add(use.assignment);
+    for (const id of staticDrivers?.assignments ?? []) assignmentIds.add(id);
   }
   for (const id of graph?.frontier ?? []) signalIds.add(id);
   for (const { signal } of graph?.missingEvidence ?? []) signalIds.add(signal);
@@ -1530,6 +1761,36 @@ export class TraceContextChanged extends Error {}
 export const automaticTraceContinuationLimit = 64;
 export const traceContinuationTimeout = 100_000;
 
+export interface TraceWalkProgress {
+  limit: number;
+  update(queried: number, remaining: number): "memoryBudget" | undefined;
+}
+
+// Overlapping cones repeat immutable records. Rotate the keys so a large
+// prefix of unrelated signals cannot prevent sharing later in the walk.
+export function createTraceRecordPool(generationSize = 8 * 1024 * 1024) {
+  let previous = new Map<string, unknown>();
+  let current = new Map<string, unknown>();
+  let space = generationSize;
+  return function share<T>(value: T): T {
+    const key = JSON.stringify(value);
+    if (key === undefined || key.length > generationSize) return value;
+    const existing = current.get(key) ?? previous.get(key);
+    // JSON omits undefined fields. Never substitute a record on key alone.
+    if (existing !== undefined && !isDeepStrictEqual(existing, value)) return value;
+    if (current.has(key)) return existing as T;
+    if (key.length > space) {
+      previous = current;
+      current = new Map();
+      space = generationSize;
+    }
+    const record = existing === undefined ? value : existing as T;
+    space -= key.length;
+    current.set(key, record);
+    return record;
+  };
+}
+
 export function temporalContinuationHistoryStart(
   request: TemporalContinuation,
   defaultStart?: string,
@@ -1546,8 +1807,9 @@ export function temporalContinuationHistoryStart(
 }
 
 export async function followTemporalFrontier<
-  T extends {
+  T extends Partial<ReturnType<typeof temporalTraceReferences>> & {
     context: { temporalTrace?: TemporalGraph };
+    buildVerification?: unknown;
   },
 >(
   root: TemporalContinuation,
@@ -1561,11 +1823,13 @@ export async function followTemporalFrontier<
     previous = [],
     defaultHistoryStart,
     selected,
+    progress,
   }: {
     assertCurrent?: () => Promise<void>;
     previous?: readonly TemporalContinuationSegment<T>[];
     defaultHistoryStart?: string;
     selected?: readonly TemporalContinuation[];
+    progress?: TraceWalkProgress;
   } = {},
 ) {
   const key = (request: TemporalContinuation) =>
@@ -1576,13 +1840,19 @@ export async function followTemporalFrontier<
       request.liveSessionId,
       temporalContinuationHistoryStart(request, defaultHistoryStart),
     ]);
-  const segmentByKey = new Map([[key(root), 0]]);
-  const pending = new Map<
-    string,
-    { request: TemporalContinuation; staticBudget: boolean }
-  >();
-  const discoveredLinks: { segment: number; gap: number; id: string }[] = [];
+  type Destination = { request: TemporalContinuation; staticBudget: boolean; index?: number };
+  const destinations = new Map<string, Destination>([
+    [key(root), { request: root, staticBudget: false, index: 0 }],
+  ]);
+  const pending = new Map<string, Destination>();
+  // Hundreds of gaps may link to one query. Keep one destination instead
+  // of a separate serialized path and tick for each referring gap.
+  const discoveredLinks: { segment: number; gap: number; destination: Destination }[] = [];
   const segments = [...previous];
+  const shareGap = progress && createTraceRecordPool();
+  const shareEdge = progress && createTraceRecordPool();
+  const shareDetail = progress && createTraceRecordPool(2 * 1024 * 1024);
+  const shareSource = progress && createTraceRecordPool(4 * 1024 * 1024);
   let truncated = false;
   let contextChanged = false;
   let preferred: string | undefined;
@@ -1605,12 +1875,15 @@ export async function followTemporalFrontier<
     for (const [gap, { continuation, reason }] of requests) {
       if (!continuation) continue;
       const id = key(continuation);
-      if (!segmentByKey.has(id) && !pending.has(id)) {
+      let destination = destinations.get(id);
+      if (!destination) {
         const staticBudget = reason === "staticBudget";
-        pending.set(id, { request: continuation, staticBudget });
+        destination = { request: continuation, staticBudget };
+        destinations.set(id, destination);
+        pending.set(id, destination);
         if (staticBudget) firstStaticChild ??= id;
       }
-      discoveredLinks.push({ segment, gap, id });
+      discoveredLinks.push({ segment, gap, destination });
     }
     return firstStaticChild;
   }
@@ -1622,12 +1895,12 @@ export async function followTemporalFrontier<
     const promoteChild = pending.get(id)?.staticBudget && preferred !== id;
     pending.delete(id);
     // Old checkpoints may contain both spellings of the same query.
-    const existing = segmentByKey.get(id);
-    if (
-      existing === undefined ||
-      (existing > 0 && "error" in segments[existing - 1])
-    )
-      segmentByKey.set(id, index);
+    const existing = destinations.get(id);
+    if (!existing) {
+      destinations.set(id, { request: segment.request, staticBudget: false, index });
+    } else if (existing.index === undefined || (existing.index > 0 && "error" in segments[existing.index - 1])) {
+      existing.index = index;
+    }
     preferred = undefined;
     if ("trace" in segment) {
       const child = enqueue(index, segment.trace.context.temporalTrace);
@@ -1643,11 +1916,14 @@ export async function followTemporalFrontier<
   if (selectedKeys?.some((id) => !pending.has(id)))
     throw Error("A selected continuation is no longer pending.");
   const signal = AbortSignal.any([operation, deadline]);
+  let budgetStop: string | undefined;
   while (
     segments.length - previous.length < limit &&
     pending.size &&
     !signal.aborted
   ) {
+    budgetStop = progress?.update(segments.length, pending.size);
+    if (budgetStop) break;
     const [oldest, entry] = pending.entries().next().value!;
     const id = selectedKeys
       ? selectedKeys[segments.length - previous.length]
@@ -1659,9 +1935,33 @@ export async function followTemporalFrontier<
     try {
       await assertCurrent?.();
       signal.throwIfAborted();
-      const trace = await query(request, signal);
+      let trace = await query(request, signal);
       await assertCurrent?.();
       signal.throwIfAborted();
+      const graph = trace.context.temporalTrace;
+      if (shareGap && shareEdge && shareDetail && shareSource && graph) {
+        // Repeated cones often have identical local numbering. Reuse
+        // immutable records while preserving every segment-local index.
+        const temporalTrace = {
+          ...graph,
+          gaps: graph.gaps.map(shareGap),
+          edges: graph.edges?.map(shareEdge),
+          nodes: graph.nodes?.map(shareDetail),
+          feedbackEdges: graph.feedbackEdges?.map(shareDetail),
+          missingEvidence: graph.missingEvidence?.map(shareDetail),
+        };
+        trace = {
+          ...trace,
+          context: { ...trace.context, temporalTrace },
+        };
+        if (trace.signals) trace.signals = trace.signals.map(shareSource);
+        if (trace.assignmentSources) {
+          trace.assignmentSources = Object.fromEntries(
+            Object.entries(trace.assignmentSources).map(([id, source]) => [id, shareSource(source)]),
+          );
+        }
+        if (trace.buildVerification) trace.buildVerification = shareSource(trace.buildVerification);
+      }
       const segment = { request, trace };
       recordSegment(segment, segments.push(segment));
     } catch (error) {
@@ -1678,14 +1978,14 @@ export async function followTemporalFrontier<
     }
   }
   const remaining: TemporalContinuation[] = [];
-  for (const [id, { request }] of pending) {
-    remaining.push(request);
-    segmentByKey.set(id, segments.length + remaining.length);
+  for (const destination of pending.values()) {
+    remaining.push(destination.request);
+    destination.index = segments.length + remaining.length;
   }
-  const links = discoveredLinks.map(({ segment, gap, id }) => ({
+  const links = discoveredLinks.map(({ segment, gap, destination }) => ({
     segment,
     gap,
-    nextSegment: segmentByKey.get(id)!,
+    nextSegment: destination.index!,
   }));
   const stopReasons = [
     ...(operation.aborted
@@ -1693,7 +1993,7 @@ export async function followTemporalFrontier<
       : contextChanged
         ? ["contextChanged"]
         : remaining.length
-          ? [deadline.aborted ? "timeBudget" : "requestBudget"]
+          ? [budgetStop ?? (deadline.aborted ? "timeBudget" : "requestBudget")]
           : []),
     ...(truncated ? ["gapBudget"] : []),
     ...(segments.some((segment) => "error" in segment) ? ["queryFailed"] : []),
@@ -1715,26 +2015,19 @@ export type ContinuationWalk = Awaited<
   ReturnType<typeof followTemporalFrontier<ContinuationTrace>>
 >;
 
-export function temporalWaveformSignals(
-  evidence: Pick<TraceObservations, "observations">,
-) {
+export function temporalWaveformSignals(evidence: TemporalNames) {
   return Object.fromEntries(
-    evidence.observations.flatMap(({ signal, waveformSignal }) =>
-      waveformSignal ? [[signal, waveformSignal]] : [],
-    ),
+    evidence.observations.flatMap(({ signal, waveformSignal, projected }) => {
+      const name = projected ? evidence.waveformBindings?.[signal + ":"] ?? waveformSignal : waveformSignal;
+      return name ? [[signal, name]] : [];
+    }),
   );
 }
-
-type TemporalGapCounts = {
-  joined: number;
-  pending: number;
-  unmatched: number;
-  unresolved: number;
-};
 
 export function mergeTemporalContinuationGraph(
   initial: ContinuationTrace,
   walk: ContinuationWalk,
+  observe?: (entry: object, signal?: VideTrace["signals"][number]) => void,
 ) {
   type Point = TemporalGraph["nodes"][number];
   type Edge = TemporalGraph["edges"][number];
@@ -1753,24 +2046,10 @@ export function mergeTemporalContinuationGraph(
     sources: { segment: number; node: number }[];
     recordedWordEvidence?: WordEvidence[];
   }[] = [];
-  const edges: (Edge & { segment: number; edge: number })[] = [];
-  const gaps: {
-    segment: number;
-    gap: number;
-    signal: string;
-    evidence: TemporalGap;
-    target?: number;
-    anchor?: number;
-    nextSegment?: number;
-    source?: number;
-    status: keyof TemporalGapCounts;
-  }[] = [];
-  const emptyCounts = { joined: 0, pending: 0, unmatched: 0, unresolved: 0 };
-  const gapSummary = {
-    ...emptyCounts,
-    byReason: {} as Partial<Record<TemporalGap["reason"], TemporalGapCounts>>,
-    byBindingIssue: {} as Partial<Record<TraceBindingIssue, number>>,
-  };
+  type EdgeSource = Pick<Edge, "assignment" | "alsoAssignments"> & { segment: number; edge: number };
+  type CombinedEdge = Edge & EdgeSource & { additionalSources?: EdgeSource[] };
+  const edges: CombinedEdge[] = [];
+  const gaps: TimeGraphGap[] = [];
   const traces = [
     initial,
     ...walk.segments.map((segment) =>
@@ -1778,25 +2057,62 @@ export function mergeTemporalContinuationGraph(
     ),
   ];
   const sharedEvents = new Map<string, number>();
+  const sharedEdges = new Map<string, CombinedEdge[]>();
+  const sharedGaps = new Map<string, TimeGraphGap[]>();
+  function sameSite(a: number, left: number, b: number, right: number) {
+    const site = traces[a]?.assignmentSources?.[left];
+    return !!site?.location && isDeepStrictEqual(site, traces[b]?.assignmentSources?.[right]);
+  }
+  function sameRelation(previous: CombinedEdge, segment: number, edge: Edge) {
+    if (previous.segment === segment) return false;
+    const others = previous.alsoAssignments ?? [];
+    if (!sameSite(previous.segment, previous.assignment, segment, edge.assignment) ||
+        others.length !== (edge.alsoAssignments?.length ?? 0) ||
+        !others.every((id, index) => sameSite(previous.segment, id, segment, edge.alsoAssignments![index]))) return false;
+    // Node and assignment IDs are segment-local. Compare all remaining
+    // evidence, including timing, callback order and commit attribution.
+    const evidence = ({ source, target, assignment, alsoAssignments, ...proof }: Edge) => proof;
+    const original = traces[previous.segment]!.context.temporalTrace!.edges[previous.edge];
+    return original === edge || isDeepStrictEqual(evidence(original), evidence(edge));
+  }
+  function gapProof({ signal, use, staticDrivers, ...details }: TemporalGap) {
+    return { ...details, kind: use?.kind, edge: use?.edge, evidence: use?.evidence };
+  }
+  function sameGap(previous: TimeGraphGap, segment: number, evidence: TemporalGap) {
+    const left = previous.evidence.staticDrivers;
+    const right = evidence.staticDrivers;
+    if (left || right) {
+      if (!left || !right || left.total !== right.total || left.partial !== right.partial ||
+          left.assignments.length !== right.assignments.length ||
+          !left.assignments.every((id, i) => sameSite(previous.segment, id, segment, right.assignments[i])))
+        return false;
+    }
+    return previous.evidence === evidence || isDeepStrictEqual(gapProof(previous.evidence), gapProof(evidence));
+  }
   const reasons = new Set(walk.stopReasons);
+  function signalOrigins(trace: ContinuationTrace) {
+    const declarations = new Map<number, VideTrace["signals"][number] | undefined>(
+      trace.signals.map(signal => [signal.id, signal]),
+    );
+    for (const { id, array, index } of trace.context.temporalTrace?.wordSignals ?? []) {
+      const origin = declarations.get(array);
+      const selectedElement = Number(index);
+      declarations.set(id, observe && origin && Number.isSafeInteger(selectedElement)
+        ? { ...origin, selectedElement }
+        : origin);
+    }
+    for (const { id, signal } of trace.context.temporalTrace?.recordedFieldSignals ?? [])
+      declarations.set(id, declarations.get(signal));
+    return declarations;
+  }
   const mappings = traces.map((trace, segment) => {
     if (!trace?.context.temporalTrace) return [];
-    const names = temporalNames(trace.context, trace.signals);
-    const declarations = new Map(
-      trace.signals.map(({ id, declaration }) => [id, declaration]),
-    );
-    for (const { id, array } of trace.context.temporalTrace.wordSignals ?? [])
-      declarations.set(id, declarations.get(array));
-    for (const { id, signal } of trace.context.temporalTrace
-      .recordedFieldSignals ?? [])
-      declarations.set(id, declarations.get(signal));
+    const names = temporalNames(trace.context, trace.signals, trace.waveformSignals);
+    const declarations = signalOrigins(trace);
     const provider = trace.context.provider;
     return trace.context.temporalTrace.nodes.map((point, node) => {
       const waveformSignal = trace.waveformSignals?.[point.signal];
-      const name = temporalSignalName(
-        waveformSignal ?? names.get(point.signal) ?? "Signal " + point.signal,
-        point.bit,
-      );
+      const name = names.point(point);
       // Samples taken for different evaluations can share a tick without representing the same observation.
       const key =
         !point.sampleOnly &&
@@ -1813,8 +2129,9 @@ export function mergeTemporalContinuationGraph(
               point.tick,
               point.orderAtTick,
               point.initialSample,
+              point.unorderedMembers,
               point.value,
-              point.valueChangeOrdinal,
+              traceCallbackOrdinal(point),
               point.recordedWriter?.commitOrdinal,
               point.recordedWriter?.evaluation?.ordinal,
             ])
@@ -1823,7 +2140,8 @@ export function mergeTemporalContinuationGraph(
         trace.context.waveformBindings?.[
           point.signal + ":" + (point.bit ?? "")
         ];
-      const declaration = declarations.get(point.signal);
+      const origin = declarations.get(point.signal);
+      const declaration = origin?.declaration;
       let id = key === undefined ? undefined : sharedEvents.get(key);
       if (id === undefined) {
         id = nodes.length;
@@ -1839,8 +2157,15 @@ export function mergeTemporalContinuationGraph(
         if (key !== undefined) sharedEvents.set(key, id);
       }
       const event = nodes[id];
+      observe?.(event, origin);
       if (!event.waveformSignal && binding) event.waveformSignal = binding;
       if (!event.declaration && declaration) event.declaration = declaration;
+      if (point.memorySources && event.point !== point) {
+        const merged = [...(event.point.memorySources ?? [])];
+        for (const load of point.memorySources)
+          if (!merged.some(previous => isDeepStrictEqual(previous, load))) merged.push(load);
+        event.point = { ...event.point, memorySources: merged };
+      }
       if (point.recordedTaskTransfer && !event.point.recordedTaskTransfer)
         event.point = {
           ...event.point,
@@ -1883,20 +2208,33 @@ export function mergeTemporalContinuationGraph(
       reasons.add("missingTimeGraph");
       continue;
     }
-    const names = temporalNames(context, trace.signals);
+    const names = temporalNames(context, trace.signals, trace.waveformSignals);
     const mapped = mappings[segment];
-    graph.edges.forEach((edge, index) =>
-      edges.push({
-        ...edge,
-        source: mapped[edge.source],
-        target: mapped[edge.target],
-        segment,
-        edge: index,
-      }),
-    );
+    graph.edges.forEach((edge, index) => {
+      const source = mapped[edge.source];
+      const target = mapped[edge.target];
+      const relation = { ...edge, source, target, segment, edge: index };
+      // A continuation can rediscover an entire upstream cone. Only shared
+      // transition endpoints can repeat. Retain the contributing segments.
+      if (nodes[source].sources.length > 1 && nodes[target].sources.length > 1) {
+        const key = source + ":" + target;
+        const matches = sharedEdges.get(key);
+        const previous = matches?.find(item => sameRelation(item, segment, edge));
+        if (previous) {
+          (previous.additionalSources ??= []).push({
+            segment, edge: index, assignment: edge.assignment, alsoAssignments: edge.alsoAssignments,
+          });
+          return;
+        }
+        if (matches) matches.push(relation);
+        else sharedEdges.set(key, [relation]);
+      }
+      edges.push(relation);
+    });
     let remainingBudget = Boolean(graph.gapsTruncated);
     let remainingStaticBudget = Boolean(graph.gapsTruncated);
     let remainingObservations = Boolean(graph.gapsTruncated);
+    const gapOrigins = observe && signalOrigins(trace);
     for (const [gap, evidence] of graph.gaps.entries()) {
       const nextSegment = links.get(segment + ":" + gap);
       let source: number | undefined;
@@ -1945,10 +2283,9 @@ export function mergeTemporalContinuationGraph(
               const original = nodes[anchor];
               if (
                 original.signal !== continued.signal ||
-                (original.point.valueChangeOrdinal !== undefined &&
-                  continued.point.valueChangeOrdinal !== undefined &&
-                  original.point.valueChangeOrdinal !==
-                    continued.point.valueChangeOrdinal) ||
+                (traceCallbackOrdinal(original.point) !== undefined &&
+                  traceCallbackOrdinal(continued.point) !== undefined &&
+                  traceCallbackOrdinal(original.point) !== traceCallbackOrdinal(continued.point)) ||
                 (original.point.recordedWriter &&
                   continued.point.recordedWriter &&
                   original.point.recordedWriter.commitOrdinal !==
@@ -2000,14 +2337,7 @@ export function mergeTemporalContinuationGraph(
         evidence.reason !== "edgeBudget" &&
         evidence.reason !== "staticBudget" &&
         evidence.reason !== "selectedContinuation";
-      gapSummary[status]++;
-      (gapSummary.byReason[evidence.reason] ??= { ...emptyCounts })[status]++;
-      if (evidence.bindingIssue) {
-        const issue = evidence.bindingIssue;
-        gapSummary.byBindingIssue[issue] =
-          (gapSummary.byBindingIssue[issue] ?? 0) + 1;
-      }
-      gaps.push({
+      const item: TimeGraphGap = {
         segment,
         gap,
         evidence,
@@ -2015,14 +2345,33 @@ export function mergeTemporalContinuationGraph(
         source,
         anchor,
         status,
-        signal: temporalSignalName(
-          trace.waveformSignals?.[evidence.signal] ??
-            names.get(evidence.signal) ??
-            "Signal " + evidence.signal,
-          evidence.bit,
-        ),
+        signal: names.point(evidence),
         target: evidence.use && mapped[evidence.use.target],
-      });
+      };
+      // Only fold identical diagnostics for the same observed use. Pending
+      // and joined records carry independent continuation identities.
+      if (status === "unresolved" && !evidence.continuation && anchor === undefined &&
+          evidence.use && item.target !== undefined && nodes[item.target].sources.length > 1) {
+        const key = `${item.target}:${evidence.reason}:${evidence.tick}:${item.signal}`;
+        const matches = sharedGaps.get(key);
+        const assignment = evidence.use.assignment;
+        const previous = matches?.find(candidate =>
+          candidate.evidence.use && candidate.segment !== segment &&
+          sameSite(candidate.segment, candidate.evidence.use.assignment, segment, assignment) &&
+          sameGap(candidate, segment, evidence));
+        if (previous) {
+          observe?.(previous, gapOrigins?.get(evidence.signal));
+          (previous.additionalSources ??= []).push({
+            segment, gap, assignment,
+            ...(evidence.staticDrivers && { staticDriverAssignments: evidence.staticDrivers.assignments }),
+          });
+          continue;
+        }
+        if (matches) matches.push(item);
+        else sharedGaps.set(key, [item]);
+      }
+      if (status !== "joined") observe?.(item, gapOrigins?.get(evidence.signal));
+      gaps.push(item);
     }
     for (const reason of graph.coverage.reasons) {
       if (reason === "traversalBudget" && !remainingBudget) continue;
@@ -2032,6 +2381,7 @@ export function mergeTemporalContinuationGraph(
       reasons.add(reason);
     }
   }
+  const gapSummary = summarizeTemporalGaps(gaps, nodes);
   const partial = reasons.size !== 0 || gaps.length !== gapSummary.joined;
   return {
     schemaVersion: 1 as const,
@@ -2066,7 +2416,7 @@ export function mergeTemporalContinuationGraph(
   };
 }
 
-function assignmentReference(segment: number, assignment: number) {
+export function assignmentReference(segment: number, assignment: number) {
   return "S" + segment + "/A" + (assignment + 1);
 }
 
@@ -2124,6 +2474,12 @@ export function wordWriteLabel(writer: RecordedWordWriter) {
 export function combinedTemporalMermaid(
   combined: ReturnType<typeof mergeTemporalContinuationGraph>,
 ) {
+  return Array.from(combinedTemporalMermaidPages(combined));
+}
+
+export function* combinedTemporalMermaidPages(
+  combined: ReturnType<typeof mergeTemporalContinuationGraph>,
+) {
   const graph = createMermaidFlowchart({ root: "stroke-width:3px" });
   const roots = new Set(combined.roots);
   combined.nodes.forEach(
@@ -2135,11 +2491,11 @@ export function combinedTemporalMermaid(
           " @ " +
           point.tick +
           " = " +
-          (point.value ?? "unavailable") +
+          (point.loopIndex ? loopIndexLabel(point.loopIndex) : point.value ?? "unavailable") +
           (point.orderAtTick === undefined
             ? ""
             : " · change " + point.orderAtTick) +
-          (point.enumConstant
+          (point.loopIndex ? "" : point.enumConstant
             ? " · RTL enum constant"
             : point.packageParameter
               ? " · RTL package parameter"
@@ -2161,6 +2517,7 @@ export function combinedTemporalMermaid(
                       : "") +
           (point.sameValueWrite ? " · recorded same-value write" : "") +
           (point.initialSample ? " · initial waveform sample" : "") +
+          (point.unorderedMembers ? " · settled value, member order unknown" : "") +
           (point.recordedWriter
             ? " · commit " + point.recordedWriter.commitOrdinal
             : "") +
@@ -2181,6 +2538,11 @@ export function combinedTemporalMermaid(
             assignmentReference(sources[0].segment, assignment),
         );
         graph.edge(initializer, "t" + id, "candidate", true);
+      }
+      for (const [index, source] of (point.memorySources ?? []).entries()) {
+        const image = "image" + id + "_" + index;
+        graph.node(image, memorySourceLabel(source));
+        graph.edge(image, "t" + id, "image comparison", true);
       }
       for (const evidence of recordedWordEvidence ?? []) {
         const prefix =
@@ -2279,7 +2641,11 @@ export function combinedTemporalMermaid(
         feedback,
       );
   }
+  yield* graph.takeCompletedPages();
+  // Large timing walks can have millions of observation gaps. Bound the
+  // producer's working set even when most gaps are joined continuations.
   for (const [id, gap] of combined.gaps.entries()) {
+    if (id && id % 256 === 0) yield* graph.takeCompletedPages();
     const target = gap.target === undefined ? undefined : "t" + gap.target;
     const anchor = gap.anchor === undefined ? undefined : "t" + gap.anchor;
     const use = gap.evidence.use;
@@ -2321,6 +2687,7 @@ export function combinedTemporalMermaid(
         gap.evidence.tick +
         " · " +
         temporalGapLabel(gap.evidence) +
+        staticDriverLabel(gap.evidence, id => assignmentReference(gap.segment, id)) +
         (gap.status === "unmatched"
           ? " · transition unavailable"
           : gap.status === "pending"
@@ -2329,8 +2696,9 @@ export function combinedTemporalMermaid(
     );
     if (target) graph.edge(node, target, useLabel, true);
     if (anchor) graph.edge(node, anchor, "static frontier", true);
+    graph.releaseNode(node);
   }
-  return graph.pages();
+  yield* graph.pages();
 }
 
 function continuationLabel(request: TemporalContinuation) {
@@ -2446,14 +2814,17 @@ export function recordedTaskReport<
     : [];
 }
 
-export function continuationReport(
+export function* continuationReportParts(
   walk: ContinuationWalk,
   overview: readonly string[],
   combined?: ReturnType<typeof mergeTemporalContinuationGraph>,
   initial?: ContinuationTrace,
-  combinedPages?: readonly string[],
+  combinedPages?: Iterable<string>,
+  link?: TraceSourceLink,
 ) {
   const code = (text: string) => "`" + text.replace(/[`\r\n]/g, " ") + "`";
+  const site = link ?? ((location: Location) =>
+    code(location.uri) + " L" + (location.range.start.line + 1));
   const section = (number: number) =>
     number === 0
       ? initial
@@ -2472,6 +2843,11 @@ export function continuationReport(
       : []),
     "",
   ];
+  const takeLines = () => {
+    const text = lines.join("\n") + "\n";
+    lines.length = 0;
+    return text;
+  };
   if (combined && (combined.nodes.length || combined.gaps.length)) {
     lines.push(
       "### Combined time graph",
@@ -2508,6 +2884,8 @@ export function continuationReport(
         : []),
       "",
     );
+    const notes = timeZeroGapNotes(combined.gapSummary);
+    if (notes.length) lines.push(...notes, "");
     const bindingIssues = Object.entries(combined.gapSummary.byBindingIssue);
     if (bindingIssues.length)
       lines.push(
@@ -2523,9 +2901,14 @@ export function continuationReport(
         ),
         "",
       );
+    yield takeLines();
+    yield* mermaidMarkdownParts(combinedPages ?? combinedTemporalMermaidPages(combined));
+    yield "\n";
+    for (const line of temporalFeedbackReport(combined.feedbackEdges, "####")) {
+      lines.push(line);
+      if (lines.length >= 256) yield takeLines();
+    }
     lines.push(
-      mermaidMarkdown(combinedPages ?? combinedTemporalMermaid(combined)),
-      ...temporalFeedbackReport(combined.feedbackEdges, "####"),
       "",
       "#### RTL assignment source index",
       "",
@@ -2535,7 +2918,7 @@ export function continuationReport(
     for (const [segment, sources] of combined.assignmentSources.entries()) {
       for (const [assignment, { kind, instance, location }] of Object.entries(
         sources ?? {},
-      ))
+      )) {
         lines.push(
           "- " +
             code(assignmentReference(segment, Number(assignment))) +
@@ -2543,66 +2926,66 @@ export function continuationReport(
             kind +
             (instance ? " · " + code(instance) : "") +
             " · " +
-            code(location.uri) +
-            " L" +
-            (location.range.start.line + 1) +
+            site(location) +
             ":" +
             (location.range.start.character + 1),
         );
+        if (lines.length >= 256) yield takeLines();
+      }
     }
     lines.push("");
-    lines.push(
-      ...recordedGuardReport(
-        combined.nodes.map(({ point }) => point),
-        (index) => combined.nodes[index].signal,
-        "####",
-      ),
-    );
-    const wordEvidence = combined.nodes.flatMap((event, index) =>
-      (event.recordedWordEvidence ?? []).map((evidence) => ({
-        event,
-        index,
-        evidence,
-      })),
-    );
-    if (wordEvidence.length)
-      lines.push("#### Recorded packed word evidence", "");
-    for (const { event, index, evidence } of wordEvidence) {
-      lines.push(
-        "- " +
-          code("t" + index) +
-          " · " +
-          code(event.signal) +
-          " @ " +
-          event.point.tick +
-          " · S" +
-          evidence.segment,
-      );
-      for (const writer of evidence.writers ?? [])
-        lines.push(
-          "  - " +
-            code(assignmentReference(evidence.segment, writer.assignment)) +
-            " · " +
-            inlineCode(wordWriteLabel(writer)),
-        );
-      if (evidence.unresolved?.length)
-        lines.push(
-          "  - Writer unresolved " +
-            evidence.unresolved
-              .map((range) => code(selectionText(range)))
-              .join(", "),
-        );
-      for (const callback of evidence.callbacks ?? [])
-        lines.push(
-          "  - Callback " + callback.ordinal + " · " + code(callback.value),
-        );
+    for (const line of recordedGuardReport(
+      combined.nodes.map(({ point }) => point),
+      (index) => combined.nodes[index].signal,
+      "####",
+    )) {
+      lines.push(line);
+      if (lines.length >= 256) yield takeLines();
     }
-    if (wordEvidence.length) lines.push("");
+    let hasWordEvidence = false;
+    for (const [index, event] of combined.nodes.entries()) {
+      for (const evidence of event.recordedWordEvidence ?? []) {
+        if (!hasWordEvidence) lines.push("#### Recorded packed word evidence", "");
+        hasWordEvidence = true;
+        lines.push(
+          "- " +
+            code("t" + index) +
+            " · " +
+            code(event.signal) +
+            " @ " +
+            event.point.tick +
+            " · S" +
+            evidence.segment,
+        );
+        for (const writer of evidence.writers ?? [])
+          lines.push(
+            "  - " +
+              code(assignmentReference(evidence.segment, writer.assignment)) +
+              " · " +
+              inlineCode(wordWriteLabel(writer)),
+          );
+        if (evidence.unresolved?.length)
+          lines.push(
+            "  - Writer unresolved " +
+              evidence.unresolved
+                .map((range) => code(selectionText(range)))
+                .join(", "),
+          );
+        for (const callback of evidence.callbacks ?? [])
+          lines.push(
+            "  - Callback " + callback.ordinal + " · " + code(callback.value),
+          );
+        if (lines.length >= 256) yield takeLines();
+      }
+    }
+    if (hasWordEvidence) lines.push("");
   }
-  lines.push(mermaidMarkdown(overview), "");
+  if (lines.length) yield takeLines();
+  yield* mermaidMarkdownParts(overview);
+  yield "\n\n";
   if (walk.links.length) {
     lines.push("### Links from time graph gaps", "");
-    for (const { segment, gap, nextSegment } of walk.links)
+    for (const { segment, gap, nextSegment } of walk.links) {
       lines.push(
         "- " +
           section(segment) +
@@ -2611,6 +2994,9 @@ export function continuationReport(
           " → " +
           section(nextSegment),
       );
+      if (lines.length >= 256) yield takeLines();
+    }
+    if (lines.length) yield takeLines();
   }
   const addTrace = ({
     context,
@@ -2666,9 +3052,7 @@ export function continuationReport(
           " · " +
           kind +
           " · " +
-          code(location.uri) +
-          " L" +
-          (location.range.start.line + 1) +
+          site(location) +
           ":" +
           (location.range.start.character + 1),
       );
@@ -2676,6 +3060,7 @@ export function continuationReport(
   if (initial) {
     lines.push("", "### Root query", "");
     addTrace(initial);
+    yield takeLines();
   }
   for (const [index, segment] of walk.segments.entries()) {
     lines.push(
@@ -2687,15 +3072,21 @@ export function continuationReport(
     if ("error" in segment)
       lines.push("", "Query failed · " + code(segment.error));
     else addTrace(segment.trace);
+    yield takeLines();
   }
-  for (const [index, request] of walk.remaining.entries())
-    lines.push(
-      "",
-      "### Pending " + (walk.segments.length + index + 1),
-      "",
-      code(continuationLabel(request)),
-    );
-  return lines.join("\n") + "\n";
+  for (const [index, request] of walk.remaining.entries()) {
+    const number = walk.segments.length + index + 1;
+    yield `\n### Pending ${number}\n\n${code(continuationLabel(request))}\n`;
+  }
+}
+
+export function continuationReport(...args: Parameters<typeof continuationReportParts>) {
+  return Array.from(continuationReportParts(...args)).join("");
+}
+
+export function continuationLink(report: string, heading: "Trace continuations" | "Static trace continuations") {
+  const anchor = heading.toLowerCase().replaceAll(" ", "-");
+  return report.replace("\n\n", "\n\n[" + heading + "](#" + anchor + ")\n\n");
 }
 
 export function appendContinuationReport(report: string, appendix?: string) {
@@ -2705,11 +3096,7 @@ export function appendContinuationReport(report: string, appendix?: string) {
     .startsWith("## Static trace continuations")
     ? "Static trace continuations"
     : "Trace continuations";
-  const anchor = heading.toLowerCase().replaceAll(" ", "-");
-  return (
-    report.replace("\n\n", "\n\n[" + heading + "](#" + anchor + ")\n\n") +
-    appendix
-  );
+  return continuationLink(report, heading) + appendix;
 }
 
 export function observationReport(
@@ -2731,6 +3118,7 @@ export function observationReport(
     };
   },
   trace?: VideTrace,
+  link?: TraceSourceLink,
 ) {
   const lines = [
     "",
@@ -2761,7 +3149,7 @@ export function observationReport(
   }
   if (evidence.automaticSearchLimited)
     lines.push(
-      "The automatic search reached its budget while looking for an earlier change of the selected bit.",
+      "The automatic history search reached its limit. Earlier transitions may be missing.",
       "",
     );
   if (evidence.sourceMatch) {
@@ -2808,7 +3196,7 @@ export function observationReport(
         "- `" +
           clean(runtimeInputLabel(input)) +
           "` · " +
-          clean(sourceLocation(input.location)),
+          (link?.(input.location) ?? clean(sourceLocation(input.location))),
       );
       if (input.file)
         lines.push(
@@ -2817,6 +3205,27 @@ export function observationReport(
             "`" +
             (input.file.sha256 ? " · SHA-256 `" + input.file.sha256 + "`" : ""),
         );
+      if (input.filenameSource)
+        lines.push(
+          "  - Filename from `$value$plusargs` · " +
+          (link?.(input.filenameSource.location) ??
+            clean(sourceLocation(input.filenameSource.location))),
+        );
+      if (input.memory) {
+        for (const word of input.memory.words) {
+          const location = input.file?.identity === "matched" && memoryWordLocation(input.file.path, word);
+          lines.push(
+            "  - " + clean(memoryWordLabel(input.memory, word)) +
+            (location && link ? " · " + link(location) : "") +
+            (word.bits ? " · file `" + word.bits + "`" : "") +
+            (word.observedBits ? " · tick 0 `" + word.observedBits + "`" : ""),
+          );
+          if (word.callbacks?.length)
+            lines.push("    - Tick 0 callbacks · " + word.callbacks
+              .map(({ ordinal, value }) => `#${ordinal} \`${value}\``).join(" → "));
+        }
+        if (input.memory.limited) lines.push("  - Additional image words omitted.");
+      }
     }
     lines.push("");
   }
@@ -2852,22 +3261,30 @@ export function observationReport(
     ))
       lines.push("", "```mermaid", page, "```");
     lines.push(...temporalFeedbackReport(temporal.feedbackEdges));
+    const names = temporalNames(evidence, trace?.signals);
+    const loops = temporal.nodes.filter(point => point.loopIndex);
+    if (loops.length) {
+      lines.push("", "## Loop index candidates", "",
+        "The selected memory word or lane constrains these iterations. Execution still requires a recorded write.", "");
+      for (const { signal, loopIndex, tick } of loops) {
+        if (!loopIndex) continue;
+        lines.push(
+          "- " + inlineCode(names.get(signal) ?? "Signal " + signal) +
+          " · Tick " + tick + " · " + loopIndexLabel(loopIndex) +
+          (loopIndex.writeBits ? " · RHS " + inlineCode(loopIndex.writeBits) : ""),
+        );
+      }
+    }
     if (temporal.frontier.length)
       lines.push(
         "",
         "Trace budget reached for " + temporal.frontier.length + " signals.",
       );
-    const names = temporalNames(evidence, trace?.signals);
     const sameValueWrites = temporal.nodes.flatMap((point) =>
       point.sameValueWrite && point.recordedWriter
         ? [
             "- " +
-              inlineCode(
-                temporalSignalName(
-                  names.get(point.signal) ?? "Signal " + point.signal,
-                  point.bit,
-                ),
-              ) +
+              inlineCode(names.point(point)) +
               " · Tick " +
               point.tick +
               " · Commit " +
@@ -2881,12 +3298,7 @@ export function observationReport(
       point.compatibleModportComponent
         ? [
             "- " +
-              inlineCode(
-                temporalSignalName(
-                  names.get(point.signal) ?? "Signal " + point.signal,
-                  point.bit,
-                ),
-              ) +
+              inlineCode(names.point(point)) +
               " · Tick " +
               point.tick +
               " · Callback " +
@@ -3007,6 +3419,20 @@ export function observationReport(
         "",
         ...new Set(waitCauses),
       );
+    if (temporal.wordReads?.length) {
+      lines.push("", "## Array read candidates", "");
+      for (const read of temporal.wordReads) {
+        const target = temporal.nodes[read.target];
+        const destination = names.point(target);
+        const array = names.get(read.signal) ?? "Signal " + read.signal;
+        const comparison = read.match === true ? "matches the full output word"
+          : read.match === false ? "excluded by the full output word" : "full word comparison unavailable";
+        lines.push(
+          `- Tick ${read.tick} · ${inlineCode(array + "[" + read.index + "]")} → ${inlineCode(destination)} · ` +
+          comparison + (read.timing ? " · same-tick address order unknown" : ""),
+        );
+      }
+    }
     const wordsWritten = temporal.nodes.filter(
       ({ recordedWordWriters }) => recordedWordWriters,
     );
@@ -3046,9 +3472,7 @@ export function observationReport(
               (writer.assignment + 1) +
               (source
                 ? " · " +
-                  inlineCode(source.uri) +
-                  " L" +
-                  (source.range.start.line + 1)
+                  (link?.(source) ?? inlineCode(source.uri) + " L" + (source.range.start.line + 1))
                 : ""),
           );
           for (const [name, value] of Object.entries(
@@ -3096,10 +3520,7 @@ export function observationReport(
   if (temporal?.gaps.length) {
     lines.push("", "## Unavailable transition evidence", "");
     const names = temporalNames(evidence, trace?.signals);
-    const name = (signal: number, bit?: number) =>
-      mermaidLabel(
-        temporalSignalName(names.get(signal) ?? "RTL signal " + signal, bit),
-      );
+    const name = (signal: number, bit?: number) => mermaidLabel(names.point({ signal, bit }));
     for (const gap of temporal.gaps) {
       const { signal, bit, tick, use, continuation } = gap;
       const target = use && temporal.nodes[use.target];
@@ -3120,11 +3541,15 @@ export function observationReport(
               target.tick
             : "") +
           (assignment
-            ? " · " + mermaidLabel(sourceLocation(assignment.location))
+            ? " · " + (link?.(assignment.location) ?? mermaidLabel(sourceLocation(assignment.location)))
             : "") +
           (gap.declaration
-            ? " · Declared at " + mermaidLabel(sourceLocation(gap.declaration))
+            ? " · Declared at " + (link?.(gap.declaration) ?? mermaidLabel(sourceLocation(gap.declaration)))
             : "") +
+          staticDriverLabel(gap, id => {
+            const site = trace?.assignments[id]?.location;
+            return site ? link?.(site) ?? mermaidLabel(sourceLocation(site)) : "A" + (id + 1);
+          }) +
           (continuation
             ? " · Continue from `" +
               continuation.signal.replace(/[\x60\r\n]/g, " ") +
@@ -3147,13 +3572,7 @@ export function observationReport(
   const result = evidence.assignmentCandidates;
   if (evidence.cursorWriters) {
     const { tick, value, candidateStatus, candidates } = evidence.cursorWriters;
-    const status = {
-      incomplete: "Driver coverage is incomplete.",
-      writersExcluded: "The available observations exclude the listed writes.",
-      sameValueWritePossible: "A candidate could write the same value.",
-      inconclusive:
-        "The available samples leave the writer conditions unresolved.",
-    }[candidateStatus];
+    const status = cursorWriterExplanation[candidateStatus];
     lines.push(
       "",
       "## Unchanged cursor sample",
@@ -3163,7 +3582,7 @@ export function observationReport(
       "",
       ...candidates.map(
         (candidate) =>
-          "- " + sourceLocation(candidate.location) + " · " + candidate.status,
+          "- " + (link ?? sourceLocation)(candidate.location) + " · " + candidate.status,
       ),
     );
   }
@@ -3177,6 +3596,8 @@ export function observationReport(
       "Tick " + result.change.tick + " · Value " + result.change.value,
       "",
     );
+    if (result.change.unorderedMembers)
+      lines.push(temporalGapLabels.unprovenMemberOrder, "");
     if (result.changesAtTick)
       lines.push(
         "The waveform records " +
@@ -3199,23 +3620,29 @@ export function observationReport(
         candidate.targetElement?.status === "differentElement";
       const label =
         candidate.status === "consistentWithObservations"
-          ? "Trigger and guards consistent with the observations"
+          ? candidate.initialSchedule
+            ? "Initial schedule and value consistent with the observations"
+            : "Trigger and guards consistent with the observations"
           : candidate.status === "contradictedByObservations"
             ? candidate.initializationOutsideStart
               ? "The declaration initializes only at simulation start"
-              : indexExcluded
-                ? "The target index excludes this write"
-                : "Trigger or guard contradicted by the observations"
+              : candidate.initialSchedule?.match === false
+                ? "The initial block schedules this write at another tick"
+                : indexExcluded
+                  ? "The target index excludes this write"
+                  : "Trigger or guard contradicted by the observations"
             : "Possible assignment";
       lines.push(
         "- " +
           label +
           " · " +
-          sourceLocation(candidate.location) +
+          (link ?? sourceLocation)(candidate.location) +
           (commits.length
             ? " · Recorded writer at commit " + commits.join(", ")
             : ""),
       );
+      if (candidate.initialSchedule)
+        lines.push("  - Scheduled tick " + candidate.initialSchedule.tick);
       if (index)
         lines.push(
           "  - Target index " +
@@ -3293,11 +3720,12 @@ export function observationReport(
       for (const guard of candidate.guards) {
         lines.push(
           "  - Guard " +
-            sourceLocation(guard.location) +
+            (link ?? sourceLocation)(guard.location) +
             " · " +
             (guard.expected ? "then" : "else") +
             " · " +
-            (guard.value ?? "unknown"),
+            (guard.value ?? "unknown") +
+            (guard.iteration ? " · " + loopIndexLabel(guard.iteration) : ""),
         );
       }
     }
@@ -3311,15 +3739,17 @@ export function traceReport(
   signal?: string,
   feedback = traceFeedback(trace),
   coverage = staticTraceCoverage(trace),
+  link?: TraceSourceLink,
 ) {
   const names = new Map(
-    trace.signals.map(({ id, name, instance }) => [
-      id,
-      instance ? instance + "." + name : name,
+    trace.signals.map(signal => [
+      signal.id,
+      [signal.instance, traceSignalName(signal)].filter(Boolean).join("."),
     ]),
   );
   const safe = (value: string) =>
     value.replace(/[\\\x60*_[\]<>|#]/g, "\\$&").replace(/[\r\n]/g, " ");
+  const site = link ?? ((location: Location) => safe(sourceLocation(location)));
   const root = safe(signal ?? names.get(trace.root) ?? "Signal");
   const parameters = new Map(
     trace.signals.flatMap(({ id, parameterValue, instanceParameterValue }) => {
@@ -3362,8 +3792,14 @@ export function traceReport(
       " · Revision " +
       trace.revision,
     "",
+    ...(trace.signals.some(item => item.id === trace.root && item.declarationOnly)
+      ? ["The root is an RTL declaration without a recorded waveform value.", ""] : []),
     mermaidMarkdown(traceMermaidPages(trace, feedback)),
     "",
+    ...trace.signals.flatMap(({ id, vcsVariable }) => {
+      if (!vcsVariable?.outerRange || !vcsVariable.kdbRange) return [];
+      return [`- ${safe(names.get(id)!)} · VCS VPI \`[${vcsVariable.outerRange.join(":")}]\` · KDB \`[${vcsVariable.kdbRange.join(":")}]\``, ""];
+    }),
     "## Assignments",
     "",
   ];
@@ -3381,6 +3817,12 @@ export function traceReport(
           ? "VIDE project manifest " + safe(project.videManifest)
           : "Simulation build manifest " + safe(project.buildManifest),
       "Simulator directory " + safe(project.workingDirectory),
+      ...(compilation?.inputIssues?.length
+        ? [
+            `Compilation input issues (${compilation.inputIssueCount ?? compilation.inputIssues.length})`,
+            ...compilation.inputIssues.map(issue => "- " + safe(issue)),
+          ]
+        : []),
       ...(compilation?.topModules.length
         ? ["- Top modules " + compilation.topModules.map(safe).join(", ")]
         : []),
@@ -3469,16 +3911,29 @@ export function traceReport(
       "- **" +
         targets +
         "** · " +
-        (port?.modportAlias ? "modport alias" : assignment.kind) +
+        (port?.modportAlias ? "modport alias" : safe(traceAssignmentLabel(assignment))) +
         " · " +
-        safe(sourceLocation(assignment.location)),
+        site(assignment.location),
     );
     if (assignment.process)
-      lines.push("  - Process " + safe(sourceLocation(assignment.process)));
+      lines.push("  - Process " + site(assignment.process));
+    if (assignment.primitive) {
+      const { bidirectional, delayed, output, switchDelayFs } = assignment.primitive;
+      const role = bidirectional ? "Bidirectional terminal" : "Output terminal";
+      const times = assignment.continuousDelayFs?.map(formatFemtoseconds);
+      const delay = switchDelayFs
+        ? ` · turn on ${formatFemtoseconds(switchDelayFs[0])} · turn off ${formatFemtoseconds(switchDelayFs[1])}`
+        : times ? ` · rise ${times[0]} · fall ${times[1]} · turn off ${times[2]}`
+        : delayed ? " · declared delay" : "";
+      lines.push(`  - ${role} ${output + 1}${delay}. ` +
+        "The connection is static. Use recorded driver samples to check conduction and strength.");
+    }
+    if (assignment.initialOffsetFs)
+      lines.push("  - Initial block schedule +" + formatFemtoseconds(assignment.initialOffsetFs) + " from simulation start");
     if (assignment.macroOperator)
       lines.push(
         "  - Operator defined in " + safe(assignment.macroOperator.name) + " at " +
-          safe(sourceLocation(assignment.macroOperator.source)),
+          site(assignment.macroOperator.source),
       );
     if (assignment.instance)
       lines.push("  - Assignment instance " + safe(assignment.instance));
@@ -3535,8 +3990,11 @@ export function traceReport(
               ? " · RTL package parameter " + packageParameter.bits
               : parameter
                 ? " · elaborated parameter " +
-                  (traceInteger(parameter.bits, parameter.signed)?.toString() ??
-                    parameter.bits)
+                  (traceInteger(parameter.bits, parameter.signed)?.toString() ?? parameter.bits) +
+                  (parameter.source === "vcs-vpi" ? " (VCS VPI)" : "") +
+                  (parameter.kdbValue
+                    ? ` · KDB reported ${parameter.kdbValue.signed ? "signed" : "unsigned"} ${parameter.kdbValue.bits}`
+                    : "")
                 : instanceParameters.has(input.signal)
                   ? " · " + temporalGapLabels.instanceParameterValueUnavailable
                   : "";
@@ -3547,7 +4005,7 @@ export function traceReport(
           kind +
           elaborated +
           " · " +
-          safe(sourceLocation(input.location)),
+          site(input.location),
       );
     }
     if (assignment.writtenBits && assignment.writtenBits.length > 1) {
@@ -3574,7 +4032,7 @@ export function traceReport(
         "  - Branch " +
           (guard.takenWhenTrue ? "then" : "else") +
           " · " +
-          safe(sourceLocation(guard.location)),
+          site(guard.location),
       );
     }
     if (assignment.hasUnresolvedOperands)
@@ -3596,7 +4054,7 @@ export function traceReport(
           " · " +
           side +
           " · " +
-          safe(sourceLocation(relation.location)),
+          site(relation.location),
       );
     }
   }
@@ -3657,11 +4115,11 @@ export function traceReport(
         (item.reason === "unresolvedPort" ||
         item.reason === "unresolvedDesignSignal"
           ? (item.locations ?? [])
-              .map((location) => " · " + safe(sourceLocation(location)))
+              .map((location) => " · " + site(location))
               .join("")
           : "") +
         (item.continuationSignals?.length
-          ? " Continue from " +
+          ? (item.declarationOnly ? " Continue from the RTL declaration " : " Continue from ") +
             item.continuationSignals
               .map(
                 (signal) =>
@@ -3696,7 +4154,7 @@ export function traceReport(
     if (!location) continue;
     const label = siteLabels[reason];
     if (label)
-      traceSites.add("- " + label + " · " + safe(sourceLocation(location)));
+      traceSites.add("- " + label + " · " + site(location));
   }
   lines.push(...traceSites);
   for (const diagnostic of trace.diagnostics) {

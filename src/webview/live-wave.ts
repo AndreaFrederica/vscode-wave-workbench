@@ -197,7 +197,11 @@ function refreshRows() {
     row.className = "row";
     const name = document.createElement("span");
     name.className = "name";
-    name.textContent = signal;
+    // Elide long instance prefixes while preserving HDL index order.
+    const path = document.createElement("bdi");
+    path.dir = "ltr";
+    path.textContent = signal;
+    name.append(path);
     name.title = signal;
     const value = document.createElement("output");
     value.className = "value";

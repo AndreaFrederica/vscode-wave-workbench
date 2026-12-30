@@ -10,7 +10,7 @@ import {
   createWaveDocuments,
   type WaveDocumentActions,
 } from "./wave-documents";
-import type { WaveState } from "./shared/protocol";
+import { signalTraceModes, xTraceModes, type SignalTraceMode, type WaveState } from "./shared/protocol";
 import { backendPlan, type WaveBackend } from "./backend-selection";
 import { mapPrefix } from "./kdb";
 import { configureWaveEditorBackend } from "./wave-editor-backend";
@@ -36,6 +36,7 @@ interface EditorActions
     > {
   trackTask: TrackTask;
   liveCaptureFor?(filename: string): LiveCapture | undefined;
+  getLive(): LiveCapture["session"] | undefined;
   viewers: Set<Viewer>;
   projectChanges: vscode.EventEmitter<
     vscode.CustomDocumentContentChangeEvent<WaveDocument>
@@ -75,7 +76,7 @@ interface EditorActions
   showSignalTrace(
     viewer: Viewer,
     signal: string,
-    mode: "drivers" | "loads" | "context" | "recordedContext" | "execution",
+    mode: SignalTraceMode,
     tick?: string,
     executionFile?: string,
     changeOrder?: number,
@@ -363,7 +364,7 @@ function createWaveEditor(
           updateSidebarTags(viewer, document.view);
           if (msg.baseline) {
             if (!document.dirty) document.savedView = document.view;
-          } else if (!liveCapture || !msg.transient) {
+          } else if (!msg.transient) {
             document.dirty = true;
             projectChanges.fire({ document });
           }
@@ -458,12 +459,22 @@ function createWaveEditor(
         } else if (
           msg.type === "rtlTrace" &&
           typeof msg.signal === "string" &&
-          (msg.mode === "drivers" ||
-            msg.mode === "loads" ||
-            msg.mode === "context" ||
-            msg.mode === "recordedContext" ||
-            msg.mode === "execution")
+          (signalTraceModes.includes(msg.mode) || xTraceModes.includes(msg.mode))
         ) {
+          if ((msg.mode === "liveReport" || msg.mode === "liveXCauses") &&
+              liveCapture && liveCapture.session !== actions.getLive())
+            throw Error("Open the reference waveform for the current live trace session.");
+          if (xTraceModes.includes(msg.mode)) {
+            setCurrent(viewer);
+            if (msg.mode === "contentionRange")
+              await vscode.commands.executeCommand("waveWorkbench.traceContentionByTimeRange", undefined, msg.signal);
+            else if (msg.mode === "liveXCauses")
+              await vscode.commands.executeCommand("waveWorkbench.traceLiveXCauses", msg.signal);
+            else if (typeof msg.tick === "string")
+              await vscode.commands.executeCommand("waveWorkbench.traceXCausesAtCursor", undefined, undefined,
+                undefined, { signal: msg.signal, tick: msg.tick });
+            return;
+          }
           await showSignalTrace(
             viewer,
             msg.signal,

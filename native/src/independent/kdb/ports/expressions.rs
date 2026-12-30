@@ -84,6 +84,7 @@ enum Value {
     IndexedPartSelect(usize, Box<Value>, IndexedPart),
     Concat(Vec<Value>),
     Repeat(u64, Box<Value>),
+    Cast(u64, bool, bool, Box<Value>),
     Unary(&'static str, Box<Value>),
     Binary(&'static str, Box<Value>, Box<Value>),
     Conditional(Box<Value>, Box<Value>, Box<Value>),
@@ -212,6 +213,18 @@ impl Reader<'_> {
         }
 
         let opcode = self.view.uint(key, 4)? & 0xffff80ff;
+        if opcode == 0x4f0023 {
+            let operands = values::operands(self.view, key, 2)?;
+            let Some((width, signed, two_state)) = self.session
+                .port_enum_cast(self.caller, self.view, self.unit, operands[1])
+                .filter(|(width, _, _)| (1..=MAX_PORT_WIDTH).contains(width))
+            else {
+                return Ok(None);
+            };
+            return Ok(self.value(operands[0], depth + 1)?.map(|(value, _)| {
+                (Value::Cast(width, signed, two_state, Box::new(value)), width)
+            }));
+        }
         if matches!(opcode, 0x290023 | 0x2a0023) {
             return self.concat(key, opcode == 0x2a0023, depth);
         }
@@ -242,6 +255,16 @@ impl Reader<'_> {
             0x0e0023 => "add",
             0x0f0023 => "subtract",
             0x100023 => "multiply",
+            0x130023 => "equal",
+            0x140023 => "notEqual",
+            0x150023 => "caseEqual",
+            0x160023 => "caseNotEqual",
+            0x170023 => "and",
+            0x180023 => "or",
+            0x1a0023 => "less",
+            0x1b0023 => "lessEqual",
+            0x1c0023 => "greater",
+            0x1d0023 => "greaterEqual",
             0x1e0023 => "bitAnd",
             0x1f0023 => "bitOr",
             0x200023 => "bitXor",
@@ -256,10 +279,10 @@ impl Reader<'_> {
         let Some((right, right_width)) = self.value(operands[0], depth + 1)? else {
             return Ok(None);
         };
-        let width = if matches!(operator, "shiftLeft" | "shiftRight") {
-            left_width
-        } else {
-            left_width.max(right_width)
+        let width = match opcode {
+            0x130023..=0x1d0023 => 1,
+            0x210023 | 0x220023 => left_width,
+            _ => left_width.max(right_width),
         };
         Ok(Some((
             Value::Binary(operator, Box::new(left), Box::new(right)),

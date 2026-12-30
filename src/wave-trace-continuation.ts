@@ -142,7 +142,7 @@ export function temporalQuery(
       );
       abort.throwIfAborted();
       if (!live)
-        next = await focusWaveTrace(viewer, next, point.signal, "drivers");
+        next = await focusWaveTrace(viewer, next, point.signal, "drivers", "temporal");
       const continued = live
         ? await traceLiveContext(
             viewer,
@@ -218,7 +218,7 @@ export async function restoreTraceBatch(
     viewer,
     snapshot.direction,
     fullname,
-    continuationOptions,
+    saved.kind === "static" ? { ...continuationOptions, allowUndumped: true } : continuationOptions,
     token,
   );
   result = await focusWaveTrace(viewer, result, fullname, snapshot.direction);
@@ -228,7 +228,7 @@ export async function restoreTraceBatch(
       : undefined;
   result = {
     ...result,
-    trace: await bindStaticFrontier(viewer, result, bindings?.bindings),
+    trace: await bindStaticFrontier(viewer, result, bindings),
   };
   const comparable = ({ revision: _revision, ...trace }: VideTrace) =>
     JSON.parse(JSON.stringify(trace));

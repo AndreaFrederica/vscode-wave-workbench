@@ -626,7 +626,7 @@ impl Text {
                 "MULTI_CONCATENATE" => operands.len() == 2,
                 "SLICE" => operands == [1],
                 "MITECONDNOINSTR" => operands == [4],
-                "M_EQU" | "M_NEQU" | "EQU" | "M_LT" | "M_GT" | "M_LE" | "M_GE" | "SM_GT"
+                "M_EQU" | "M_NEQU" | "EQU" | "NEQU" | "M_LT" | "M_GT" | "M_LE" | "M_GE" | "SM_GT"
                 | "SHIFT_L" | "SHIFT_R" | "ASHIFT_R" | "SASHIFT_R" | "ADD" | "SUBTRACT"
                 | "MULTIPLY" | "SMULTIPLY" | "DIVIDE" | "RET" | "AND" | "OR" | "LOGAND"
                 | "LOGOR" | "XOR" | "XNOR" | "NOT" | "XOR_REDUCE" | "PAD" | "FOURTOTWOSTATE" => {
@@ -852,8 +852,8 @@ fn compare(op: &str, a: Vec<u8>, b: Vec<u8>) -> u8 {
     let fill_b = if signed { b[0] } else { b'0' };
     let a = fit(a, width, fill_a);
     let b = fit(b, width, fill_b);
-    if op == "EQU" {
-        return bool_bit(a == b);
+    if matches!(op, "EQU" | "NEQU") {
+        return bool_bit((a == b) == (op == "EQU"));
     }
     let unknown = unknown(&a) || unknown(&b);
     if matches!(op, "M_EQU" | "M_NEQU") {

@@ -149,15 +149,60 @@ static void emit(npiHandle h, LocationCB cb, void* user, const int* range = null
        bits.empty() ? nullptr : &parameter);
     if(scope && scope!=h)release_api(scope);
 }
+static bool fixed_index_value(npiHandle bound, int& index, unsigned depth) {
+    if (!get_value || depth > 8) return false;
+    const int type = get_int(npiType, bound);
+    if (type == npiParameter) {
+        bool is_signed = false;
+        const auto bits = integral_parameter_bits(bound, is_signed);
+        if (bits.empty() || bits.size() > 32 || bits.find_first_not_of("01") != std::string::npos)
+            return false;
+        auto value = std::strtoll(bits.c_str(), nullptr, 2);
+        if (is_signed && bits.front() == '1') value -= 1LL << bits.size();
+        if (value > std::numeric_limits<int>::max()) return false;
+        index = static_cast<int>(value);
+        return true;
+    }
+    if (get_int(npiSize, bound) != 32) return false;
+    if (type == npiConstant && get_int(npiConstType, bound) == npiIntConst) {
+        npiValue value = {};
+        value.format = npiIntVal;
+        if (get_value(bound, value, false) != 1) return false;
+        index = value.value.integer;
+        return true;
+    }
+    if (type != npiOperation || get_int(npiSigned, bound) != 1) return false;
+    // The aggregate NPI value can reflect a default parameter even when its
+    // operands refer to an overridden interface instance. Evaluate only the
+    // supported, same-size signed offsets from the elaborated operands.
+    const int op = get_int(npiOpType, bound);
+    if (op != npiAddOp && op != npiSubOp) return false;
+    auto operands = iterate_api(npiOperand, bound);
+    if (!operands) return false;
+    int values[2] = {};
+    unsigned count = 0;
+    while (auto operand = scan_api(operands)) {
+        const bool known = count < 2 && get_int(npiSize, operand) == 32 &&
+            get_int(npiSigned, operand) == 1 && fixed_index_value(operand, values[count], depth + 1);
+        release_api(operand);
+        if (!known) {
+            release_api(operands);
+            return false;
+        }
+        ++count;
+    }
+    if (count != 2) return false;
+    const long long offset = values[1];
+    const auto value = values[0] + (op == npiAddOp ? offset : -offset);
+    if (value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max()) return false;
+    index = static_cast<int>(value);
+    return true;
+}
+
 static bool fixed_index(npiHandle expression, int relation, int& index) {
     auto bound = handle_api(relation, expression);
     if (!bound) return false;
-    npiValue value = {};
-    value.format = npiIntVal;
-    const bool known = get_value && get_int(npiType, bound) == npiConstant &&
-        get_int(npiConstType, bound) == npiIntConst && get_int(npiSize, bound) == 32 &&
-        get_value(bound, value, false) == 1;
-    if (known) index = value.value.integer;
+    const bool known = fixed_index_value(bound, index, 0);
     release_api(bound);
     return known;
 }
@@ -175,16 +220,38 @@ static bool named_bit_index(const std::string& name, const std::string& prefix, 
     return true;
 }
 
-static npiHandle fixed_selection(npiHandle expression, int (&range)[2]) {
+static bool packed_port_range(npiHandle signal, int width, int& left, int& right);
+
+static bool indexed_modport_range(npiHandle expression, npiHandle parent, int (&range)[2]) {
+    int base, width, left, right;
+    const int direction = get_int(npiIndexedPartSelectType, expression);
+    const int size = get_int(npiSize, parent);
+    if ((direction != npiPosIndexed && direction != npiNegIndexed) ||
+        !fixed_index(expression, npiBaseExpr, base) ||
+        !fixed_index(expression, npiWidthExpr, width) ||
+        width < 1 || width != get_int(npiSize, expression) || size <= 1 ||
+        !packed_port_range(parent, size, left, right)) return false;
+    const long long low = direction == npiPosIndexed ? base : base - (width - 1LL);
+    const long long high = low + width - 1;
+    if (low < std::min(left, right) || high > std::max(left, right)) return false;
+    range[0] = static_cast<int>(left < right ? low : high);
+    range[1] = static_cast<int>(left < right ? high : low);
+    return true;
+}
+
+static npiHandle fixed_selection(npiHandle expression, int (&range)[2], bool modport = false) {
     const int kind = get_int(npiType, expression);
     if (kind != npiPartSelect && kind != npiNetBit && kind != npiRegBit &&
-        kind != npiBitSelect) return nullptr;
+        kind != npiBitSelect && !(modport && kind == npiIndexedPartSelect)) return nullptr;
     auto parent = handle_api(npiParent, expression);
     if (!parent) return nullptr;
     bool known = false;
-    if (kind == npiPartSelect) {
+    if (kind == npiIndexedPartSelect) {
+        known = indexed_modport_range(expression, parent, range);
+    } else if (kind == npiPartSelect) {
         known = fixed_index(expression, npiLeftRange, range[0]) &&
-            fixed_index(expression, npiRightRange, range[1]);
+            fixed_index(expression, npiRightRange, range[1]) &&
+            std::abs(static_cast<long long>(range[0]) - range[1]) + 1 == get_int(npiSize, expression);
     } else {
         const auto prefix = property(npiFullName, parent) + "[";
         known = kind == npiBitSelect
@@ -254,7 +321,7 @@ static bool append_modport_parts(npiHandle expression, unsigned depth,
             continue;
         }
         ModportPart part = {};
-        part.member = fixed_selection(operand, part.range);
+        part.member = fixed_selection(operand, part.range, true);
         part.selected = part.member != nullptr;
         part.width = operand_width;
         if (part.selected) release_api(operand);
@@ -339,7 +406,8 @@ static PortEndpoint port_storage(npiHandle object) {
     auto scope = handle_api(npiScope, object);
     std::string instance;
     if (scope) {
-        if (get_int(npiType, scope) == npiModule) instance = property(npiFullName, scope);
+        const int kind = get_int(npiType, scope);
+        if (kind == npiModule || generated_type(kind)) instance = property(npiFullName, scope);
         release_api(scope);
     }
     if (signal.empty() || instance.empty() || fullname != instance + "." + signal) return {};
@@ -1873,7 +1941,7 @@ int wave_kdb_interface_member(const char* fullname, LocationCB cb, void* user) {
             release_parts(parts);
             member = nullptr;
         } else {
-            if (expression) selected = fixed_selection(expression, range);
+            if (expression) selected = fixed_selection(expression, range, true);
             member = selected ? selected : expression;
         }
     }
@@ -1911,7 +1979,7 @@ int wave_kdb_interface_users(const char* fullname, LocationCB cb, void* user) {
                             }
                         release_parts(parts);
                     } else {
-                        selected = fixed_selection(expression, range);
+                        selected = fixed_selection(expression, range, true);
                         uses_member = property(npiFullName, selected ? selected : expression) == fullname;
                     }
                     if (uses_member) {
@@ -2031,10 +2099,11 @@ int wave_kdb_ports(const char* instance, PortDeclarationCB declaration, PortLink
     auto scope = by_name(instance, nullptr);
     if (!scope) { error_text = "KDB module not found"; return 0; }
     int remaining = 4096;
-    if (get_int(npiType, scope) == npiModule) {
+    const int kind = get_int(npiType, scope);
+    if (kind == npiModule)
         emit_port_links(scope, declaration, link, gap, expression, user, remaining);
+    if (kind == npiModule || generated_type(kind))
         emit_child_port_links(scope, declaration, link, gap, expression, user, remaining);
-    }
     release_api(scope);
     fflush(stdout);
     return remaining > 0 ? 1 : 2;

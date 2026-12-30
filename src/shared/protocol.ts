@@ -9,6 +9,14 @@ import type { WaveTick } from "./wave-tick";
 
 export const WAVE_ROW_HEIGHT = { min: 24, max: 320 } as const;
 
+export const signalTraceModes = [
+  "drivers", "loads", "context", "recordedContext", "execution",
+  "report", "recordedReport", "liveReport", "exportReport", "exportReachable", "vcsWatches",
+] as const;
+export type SignalTraceMode = (typeof signalTraceModes)[number];
+export const xTraceModes = ["xCauses", "liveXCauses", "contentionRange"] as const;
+export type XTraceMode = (typeof xTraceModes)[number];
+
 export type Radix = "bin" | "oct" | "hex" | "unsigned" | "signed";
 export type BusLabelMode = "auto" | "full";
 export interface Operand {
@@ -51,6 +59,8 @@ export interface Signal {
   notation?: string;
   bitOffset?: number;
   sourceWidth?: number;
+  /** Least-significant bit of a traced HDL field in a flattened waveform record. */
+  traceSliceOffset?: number;
   packedRange?: [number, number];
   parentBus?: string;
   definition?: Definition;
@@ -77,9 +87,12 @@ export interface Marker {
 export interface Block {
   events: [string, string][];
   truncated: boolean;
+  /** Parameter stored only in the initial FST snapshot, separate from changes. */
+  initial?: string;
   eventSequence?: (number | null)[];
 }
 export type QueryResult = Record<string, Block>;
+export const FST_SV_ARRAY = 22;
 export interface Metadata {
   signals: Signal[];
   total: number;
@@ -89,6 +102,7 @@ export interface Metadata {
   backend: string;
   warnings?: string[];
   supportsOrderedHistory?: boolean;
+  supportsFstAnalysis?: boolean;
   supportsEventSequence?: boolean;
   axis?: "time" | "frequency" | "sweep";
   sweep?: { origin: number; step: number; name: string; unit?: string | null };
@@ -106,6 +120,24 @@ export interface HdlLocation {
   instance?: { file: string; line: number } | null;
 }
 
+export interface ParameterValue {
+  bits: string;
+  signed: boolean;
+  source?: "vcs-vpi";
+  kdbValue?: { bits: string; signed: boolean };
+}
+
+export function isParameterKind(kind: string) {
+  return kind === "npiParameter" || kind === "npiPackedArrayParameter";
+}
+
+export interface VcsVariableEvidence {
+  width: number;
+  outerRange?: [number, number];
+  kdbRange?: [number, number];
+  kind: "reg" | "net" | "enum";
+}
+
 export interface Location {
   fullname: string;
   kind: string;
@@ -115,7 +147,9 @@ export interface Location {
   definitionFile: string;
   definitionLine: number;
   instance: string;
-  parameterValue?: { bits: string; signed: boolean };
+  parameterValue?: ParameterValue;
+  vcsVariable?: VcsVariableEvidence;
+  vcsScopeWitness?: string;
   packedRange?: [number, number];
   packedSigned?: boolean;
   packedDimensions?: [number, number][];
@@ -162,6 +196,7 @@ export type AssignmentValue =
   | { op: "unsignedBit" | "fillBit"; args: boolean }
   | { op: "fillUnknown"; args: "x" | "z" }
   | { op: "literal"; args: [string, boolean] }
+  | { op: "unsignedLookup"; args: [selector: number, first: number, values: number[]] }
   | { op: "select"; args: [number, number, number] }
   | { op: "packedCoordinateSelect"; args: [number, number[]] }
   | { op: "packedIndexedSelect"; args: [number, AssignmentValue[], [number, number][]?] }
@@ -190,6 +225,7 @@ export type AssignmentValue =
       ];
     }
   | { op: "repeat"; args: [number, AssignmentValue] }
+  | { op: "boundRepeat"; args: [AssignmentValue, AssignmentValue] }
   | { op: "cast"; args: [number | null, boolean, boolean, AssignmentValue] }
   | { op: "unary"; args: [ValueUnary, AssignmentValue] }
   | { op: "binary"; args: [ValueBinary, AssignmentValue, AssignmentValue] }
@@ -201,6 +237,7 @@ export type AssignmentValue =
 type ValueUnary =
   | "bitNot"
   | "negate"
+  | "clog2"
   | "not"
   | "reduceAnd"
   | "reduceOr"
@@ -356,6 +393,11 @@ export interface WaveCacheProjectUsage {
   decoded: number;
   samples: number;
   disk: number;
+}
+export interface FstColumn {
+  id: string;
+  offset: number;
+  width: number;
 }
 export interface BackendProtocol {
   fsdbTransactions: {
@@ -519,8 +561,31 @@ export interface BackendProtocol {
     result: SearchResult;
   };
   scopeSignals: {
-    args: { query: string; offset: number; limit: number; includeVhdlMembers?: boolean };
-    result: SearchResult;
+    args: { query: string; offset: number; limit: number; includeVhdlMembers?: boolean; declarations?: boolean };
+    result: SearchResult & { declarations?: [varType: number, direction: number, rawName?: string | null][] };
+  };
+  fstScopes: {
+    args: { offset: number; limit: number };
+    result: { total: number; scopes: { path: string; kind: number; component: string }[] };
+  };
+  fstAnalyze: {
+    args: {
+      analysis: { columns: FstColumn[]; start: string; end: string } & (
+        | { kind: "clock"; clock: FstColumn; edge: "rising" | "falling" | "both"; limit: number }
+        | { kind: "activity" }
+        | { kind: "timelines" }
+        | { kind: "edges"; clock: FstColumn }
+      );
+    };
+    result:
+      | { kind: "clock"; total: number; ticks: string[]; columns: (string | null)[][] }
+      /** Each tick uses 16 hexadecimal digits. Each value occupies exactly the requested number of bits. */
+      | { kind: "timelines"; columns: { ticks: string; bits: string }[]; truncatedAt: string | null }
+      | { kind: "edges"; ticks: string; truncatedAt: string | null }
+      | { kind: "activity"; columns: {
+          first: string | null; last: string | null; x: string; z: string;
+          initial: string; final: string; toggles: number; truncated: boolean;
+        }[] };
   };
   matchNames: {
     args: { names: string[]; query: string };

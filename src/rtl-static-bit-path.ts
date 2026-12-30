@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { dependencyPaths, type TracePathMode } from "./rtl-trace-path";
-import {
-  traceSignalScope,
-  type AssignmentValue,
-  type TraceDirection,
-} from "./rtl-trace";
+import { sourcePosition } from "./trace-markdown";
+import { type AssignmentValue, type TraceDirection } from "./rtl-trace";
 import { directPortValue, packedDependencies } from "./rtl-trace-bits";
-import type { StaticPathGraph } from "./rtl-static-path";
+import { constantOperand } from "./rtl-trace-loops";
+import { evaluateTraceValue } from "./rtl-trace-values";
+import {
+  matchesStaticPath,
+  staticSignalPath,
+  type StaticPathGraph,
+} from "./rtl-static-path";
 import { createMermaidFlowchart, mermaidMarkdown } from "./trace-mermaid";
 
 type Bit = { signal: number; bit: number };
@@ -65,7 +68,9 @@ function directPortBits(
   const targetStep = target[0] < target[1] ? -1 : 1;
   const signed =
     conversion?.signExtend ??
-    (port.fromRange || port.fromBit !== undefined ? false : sourceSignal?.signed);
+    (port.fromRange || port.fromBit !== undefined
+      ? false
+      : sourceSignal?.signed);
   const dependencies: NonNullable<Assignment["bitDependencies"]> = [];
   let incomplete = false;
   for (let offset = 0; offset < targetWidth; offset++) {
@@ -111,12 +116,20 @@ function expressionBits(
       .map(({ signal, readBits }) => [signal, readBits && new Set(readBits)]),
   );
   const expression = { ...assignment, value };
+  const resolve = assignment.inputs.some((input) =>
+    constantOperand(signals.get(input.signal)),
+  )
+    ? (selector: AssignmentValue) =>
+        evaluateTraceValue(selector, undefined, (id) =>
+          constantOperand(signals.get(id)),
+        )
+    : undefined;
   const dependencies: NonNullable<Assignment["bitDependencies"]> = [];
   let incomplete = false;
   for (let offset = 0; offset < width; offset++) {
     const targetBit = range[1] + offset * step;
     if (written && !written.has(targetBit)) continue;
-    const reads = readsAt(expression, offset, undefined, width);
+    const reads = readsAt(expression, offset, resolve, width);
     if (!reads) {
       incomplete = true;
       continue;
@@ -155,10 +168,7 @@ export function staticBitPaths(
     (id) => signals.get(id)?.signed,
   );
   const names = new Map(
-    graph.signals.map((signal) => {
-      const scope = traceSignalScope(signal);
-      return [signal.id, scope ? scope + "." + signal.name : signal.name];
-    }),
+    graph.signals.map((signal) => [signal.id, staticSignalPath(signal)]),
   );
   const states: Bit[] = [];
   const indices = new Map<string, number>();
@@ -192,7 +202,10 @@ export function staticBitPaths(
       throw Error(
         "Select each static path endpoint by its full declaration path and integer bit index.",
       );
-    const matching = [...names].filter(([, name]) => name === selector.signal);
+    const path = selector.signal;
+    const matching = [...names].filter(([id, name]) =>
+      matchesStaticPath(signals.get(id)!, name, path),
+    );
     if (matching.length !== 1)
       throw Error("The static bit selector must match one signal declaration.");
     const signal = matching[0][0];
@@ -351,7 +364,11 @@ export function staticBitMermaid(result: Result) {
   return graph.pages();
 }
 
-export function staticBitReport(result: Result, pages: readonly string[]) {
+export function staticBitReport(
+  result: Result,
+  pages: Iterable<string>,
+  workspace?: string,
+) {
   const code = (value: string) => "`" + value.replace(/[`\r\n]/g, " ") + "`";
   const label = ({ signal, bit }: Bit) =>
     code(result.names.get(signal) + "[" + bit + "]");
@@ -382,7 +399,6 @@ export function staticBitReport(result: Result, pages: readonly string[]) {
     ...result.edges.map(
       ({ input, output, assignment, fromPort, fromExpression }) => {
         const { location, port } = assignments.get(assignment)!;
-        const { uri, range } = location;
         const conversion = port?.conversion;
         return (
           "- " +
@@ -402,11 +418,7 @@ export function staticBitReport(result: Result, pages: readonly string[]) {
               (conversion.twoState ? " · two-state destination" : "")
             : "") +
           " · " +
-          code(uri) +
-          " L" +
-          (range.start.line + 1) +
-          ":" +
-          (range.start.character + 1)
+          sourcePosition(location, workspace)
         );
       },
     ),

@@ -227,6 +227,28 @@ The other bits have no assignment after specializing the generate loop.
 The regression for an absent scope also exercises a true or unavailable
 condition, which retains `unresolvedGenerateBranch`.
 
+To check the fixed-delay `initial` writes through both hold intervals, copy
+`generate_without_else_tb.sv` to an empty directory and set `repo` to the
+Workbench checkout and `WAVE_WORKBENCH_VIDE_PATH` to the matching VIDE binary.
+Use Verilator with timing support, a C++20 compiler, Python and `vcd2fst`.
+
+```sh
+printf '%s\n' generate_without_else_tb.sv > sources.f
+verilator --json-only --timing --top-module generate_without_else_tb -f sources.f
+cp obj_dir/Vgenerate_without_else_tb.tree*.json .
+verilator --binary --timing --trace-vcd -CFLAGS -std=c++20 -LDFLAGS -pthread \
+  --top-module generate_without_else_tb -f sources.f
+./obj_dir/Vgenerate_without_else_tb
+vcd2fst generate_without_else.vcd generate_without_else.fst
+export WAVE_TEST_GENERATE_WITHOUT_ELSE="$PWD"
+cd "$repo"
+npm run build
+node --test --test-name-pattern='same initial writes' test/mcp-headless.test.js
+```
+
+`wave_trace_signal` on `generate_without_else_tb.data` at ticks 7 and 11
+must identify changes at ticks 5 and 10, on lines 17 and 18 respectively.
+
 ### Generate case without default
 
 Run these commands from `test/fixtures/trace` with VCS and Verilator on PATH.
@@ -256,12 +278,40 @@ export WAVE_TEST_GENERATE_WITHOUT_DEFAULT="$fixture"
 ~~~
 
 Use the modified VIDE server and run `npm test` from the repository root.
+
 Bits 0 and 2 trace to `edge_data` at 5 ps via lanes −1 and 1. Bit 1 traces
 to `center_data` at 6 ps via lane 0. Load from either input reaches its
 corresponding bits. Lane 2 matches none of the case labels. Bit 3 has no
 writer or upstream edge. VCS dumps this bit as Z and Verilator dumps it as 0.
 An absent scope retains `unresolvedGenerateBranch` when a label matches,
 the expression cannot be evaluated, or the operands have different widths.
+
+### Parameter overrides, shared generated nets and packed FSDB fields
+
+`vcs_generate_params_tb.sv` instantiates the same request tree with four
+and three inputs. At tick 3 only the four-input tree responds to bit 3.
+At tick 5 both trees respond to bit 2, through different leaf branches.
+All generated writers address the same `tree.nodes` declaration in each
+instance. At tick 2 the five-bit `state` is `11000`. The FSDB field
+`state.mode[2]` selects bit 3 of the packed receiver and the `Run` literal
+uses the width from `tree_types`.
+
+Run from the repository root with VCS, the Verdi SDK and the modified VIDE
+server on the test path.
+
+~~~sh
+export WAVE_TEST_VCS_GENERATE_PARAMS=$(mktemp -d)
+cp test/fixtures/trace/vcs_generate_params_tb.sv "$WAVE_TEST_VCS_GENERATE_PARAMS/"
+(
+  cd "$WAVE_TEST_VCS_GENERATE_PARAMS"
+  pli="$VERDI_HOME/share/PLI/VCS/LINUX64"
+  echo vcs_generate_params_tb.sv >sources.f
+  vcs -full64 -sverilog -kdb -nogenid_db -debug_access+all \
+    -top vcs_generate_params_tb -P "$pli/novas.tab" "$pli/pli.a" -f sources.f
+  ./simv +fsdb+sequential +fsdb+delta
+)
+npm test
+~~~
 
 ## Hierarchical reads
 
@@ -317,6 +367,47 @@ manifest and attach `simv.daidir` to the waveform. To check alias names as
 waveform roots, dump FSDB with VCS and query `alias_tb.x.receiver.rx_data` or
 `alias_tb.x.sender.tx_data` at tick 3. Both resolve to `alias_tb.x.datum` and
 show the value `1`.
+
+## VCS-MX with a SystemVerilog testbench and VHDL DUT
+
+Use a Linux build with the Verdi SDK enabled, VCS-MX, and the matching Verdi
+installation. Run from the repository root. Keep the source files beside each
+simulation so its KDB resolves the correct version of the VHDL assignment.
+
+```sh
+export WAVE_TEST_VCS_MX_TRACE="$(mktemp -d)"
+fixture="$PWD/test/fixtures/trace/mixed-language"
+mkdir -p "$WAVE_TEST_VCS_MX_TRACE/.vscode"
+printf '%s\n' '{"waveWorkbench.fsdbBackend":"verdi"}' \
+  > "$WAVE_TEST_VCS_MX_TRACE/.vscode/settings.json"
+for run in ref alt; do
+  d="$WAVE_TEST_VCS_MX_TRACE/$run"
+  mkdir -p "$d/worklib"
+  cp "$fixture/mix_tb.sv" "$d/"
+  if [ "$run" = alt ]; then
+    sed "s/b when sel = '1' else a/a when sel = '1' else b/" \
+      "$fixture/mix_leaf.vhd" > "$d/mix_leaf.vhd"
+  else
+    cp "$fixture/mix_leaf.vhd" "$d/"
+  fi
+  (
+    set -e
+    cd "$d"
+    printf 'WORK > DEFAULT\nDEFAULT : ./worklib\n' > synopsys_sim.setup
+    vhdlan -full64 -kdb mix_leaf.vhd -l vhdlan.log
+    vlogan -full64 -sverilog -kdb mix_tb.sv -l vlogan.log
+    vcs -full64 -kdb -debug_access+all -timescale=1ns/1ps mix_tb -o simv -l elab.log
+    ./simv > sim.log 2>&1
+  ) || exit 1
+done
+env -u DISPLAY node --test --test-name-pattern='VCS-MX exposes' test/mcp-headless.test.js
+```
+
+`mix_tb.u_leaf.Q` first differs at 3 ns. At 3.5 ns the reference side reports
+the assignment on line 17 at tick 3000 and the load on line 21. The test checks
+the archived links and Mermaid source, both schematics, markers, and the Tcl
+result. Dotted edges show Verdi Behavior Trace groups. Per-edge execution
+order is unavailable, so the graph reports partial coverage.
 
 ## VCS Driver and Load matrix
 
@@ -379,6 +470,18 @@ with the same VPI command and run the optional check with
 `WAVE_TEST_VCS_VIRTUAL_INTERFACE_SAME_TICK="$PWD"`. The execution log keeps
 the `left → right → left` write-handle sequence and the corresponding
 `right → left` read-handle sequence at tick 0 through event ordinals.
+
+Use `virtual_if_expr_tb.sv` with the same VPI library to exercise
+expression operands, selected bits, concatenated writes and short-circuit
+conditions. Compile `virtual_if_expr_tb` as the top module. Use
+`+wave_statement_scope=virtual_if_expr_tb` and watch `result`, `left.data`,
+`right.data`, `left.mask` and `right.mask` under that top in this order.
+At 3 ns the RHS reads three physical members. At 7 ns the assignment
+writes two members of `right`. Rebinding changes the 9 ns read to
+`right.data`. At 11 ns a short circuit skips a read. At 12 ns the probe
+must report an incomplete access set and evaluate the condition only once.
+Set `WAVE_TEST_VCS_VIRTUAL_INTERFACE_EXPR` to the capture directory with
+`trace.vcd`, `execution-v2.jsonl` and `simv.daidir` for the headless MCP test.
 
 For C code that calls `vpi_put_value` directly, link
 `native/vcs_vpi_write_export.c` with the VPI recorder. A watched target then
@@ -464,6 +567,11 @@ with the rebuilt VIDE server. Load from `u_leaf.stimulus` reaches
 `u_other.stimulus` stays in that instance. The time graph for `observed`
 links to the change of `u_leaf.middle` at 2 ns.
 
+To verify the relative sibling path, copy the same fixture to a separate
+directory and replace `mid_tb.u_leaf.middle` with `u_leaf.middle` in
+`mid_observer.sv`. Keep the line numbers and the sibling `u_other`. Run
+the same build and set `WAVE_TEST_VCS_XMR_SHORT` to this directory.
+
 To check the same reference from an included macro, make a second build
 directory and add `+incdir+.` and `+define+WAVE_TEST_XMR_MACRO` to the filelist.
 Set `WAVE_TEST_VCS_XMR_INTERMEDIATE_MACRO` to the second directory.
@@ -525,6 +633,144 @@ Set `WAVE_TEST_VCS_EQUAL_DRIVERS` to that directory and run
 At tick 2 the VCD records `x` and `1` in order. Both continuous assignments
 remain candidates for the final value, with their own source locations.
 
+## Live X sources and driver history
+
+Run this from the Wave Workbench root on Linux with VCS, Verdi, GCC, the native
+backend and the modified VIDE server. Set `VCS_HOME`, `VERDI_HOME` and
+`WAVE_WORKBENCH_VIDE_PATH` to the two installations and the VIDE executable.
+
+```sh
+npm run build
+WAVE_TEST_VCS_LIVE_X=1 node --test test/live-x-trace.test.js
+```
+
+The test builds the VPI probe and each VCS project in a temporary directory.
+It captures a reference FSDB, verifies a second run against that waveform,
+seals the callbacks, then runs the same executable under live control. Each
+probe compares live, replay and offline causes, driver changes and gaps.
+`-nogenid_db` skips the optional DVE C identifier scan on T-2022.06-SP2.
+`-kdb` supplies elaboration data for every project.
+
+The same test also checks the following VCS build and stimulus inputs.
+
+- `x_watch_limit_tb.sv` registers 4096 watches, then toggles lanes 0, 63,
+  64, 255 and 4095 in order. Lane 64 must supply a condition sample and lane 4095
+  must pause on its callback. Verify the final values through MCP after
+  clearing both masks, and check that adding a 4097th watch fails cleanly.
+- `x_watch_members_tb.sv` delivers `ready` through a packed `packet` with a
+  nested array of lanes. Compare the static `vcsWatch` plan in MCP and Tcl,
+  reserve the clock, check a two-watch budget and restart VCS using the plan.
+  `seal-vpi --reference-wave` must match each FSDB member by its full suffix,
+  width and event history. Run with `+change_payload` to change only the
+  payload of lane zero and require the reference check to reject the run.
+- `x_enum_pipeline_tb.sv` instantiates a bypass and a one-stage pipeline.
+  Check the different ascending ranges of `ready`, the active `lanes[0]`
+  branch, and both instances of the packed enum `ops` in the live samples
+  and the FSDB. The recorded VPI entries belong to this build and waveform.
+- `x_memory_image_tb.sv` fills memory with `0x13` before loading `boot.hex`
+  at address 32. The fourth image word sets `mem[35][9]`. A synchronous
+  read at tick 1 sees `0x293`, and the write at tick 5 changes one byte.
+  Only the reference FSDB includes `mem[36]`. The live trace must retain
+  the missing sample when `idata[2]` reads that word at tick 3.
+  [Build and inspect the example](../../../RTL_TRACE_QUICKSTART.md#从存储器读数追到初始化文件)
+
+`x_logic_gates_tb` checks four-state logic, multiple outputs, control pins and
+disjoint writes to an ascending bus. At tick 13 the three gates on lines 20–22
+share one pair of input and output callbacks. The causal diagram lists all
+three locations. At tick 7 only line 20 changes a lane. `x_mixed_drive_tb`
+connects the change on `enable_b` at line 10 to the named gate `g_b` at line 6.
+Use the matching VIDE build to obtain per-pin expressions and literal delays.
+
+`x_delayed_outputs_tb` exercises a delayed assignment, `and`, `not` and
+`bufif1`. At tick 21 the falling `combined` and `delayed` outputs and the
+turn-off of `gated` all follow the change on `enable` at tick 17. At that
+time `data` still holds the 1 recorded at tick 11. Its fall at tick 18
+explains the rising `inverted` output at tick 20. Check `driveDelay` in
+the contributors, timing edges and paths. The pulse from 5 to 6 produces
+no new `combined` transition. A query at tick 9 should identify the tick 4
+callback while leaving the initial writer unresolved.
+
+`x_long_delay_tb` covers two stages of 120 ns and 75 ns, including paths
+through module ports. The falling edge at 548 traces to `enable` at 353.
+`data` falls at 355 while the pending output is already low. The dense gate
+holds `busy` high after 231 toggles. The input at 241 that raises `masked`
+at 416 is `permit`. Compare the callback on `busy` across all three modes.
+For Verilator, compile this same fixture with `--binary --timing --trace`
+and inspect `trace.vcd` or convert it with `vcd2fst`.
+
+`x_deep_contention_tb` runs until tick 5020 with 5,000 unrelated changes
+between two episodes. At tick 7 the previous and next slot ends are 6 and 8.
+The cause starts at 3 and driver changes follow at 5 and 6. At 5014 a new
+episode begins. Check the recorded cause both at the edge and at 5018.
+With `historyStart` set to 5000 the earlier force history is unknown.
+
+`x_dense_contention_tb` toggles the target itself 5,000 times. At 5018
+the last transition to X is at 5014 and the two driver changes are at
+5016 and 5017. Scanning through 5020 adds the change at 5019. `forced_q`
+follows the same waveform under a force at tick 1. Check the override
+history before attributing contention in the focused window.
+
+`x_packed_counter_tb` uses descending and ascending packed counters. At
+tick 195, follow `incr[0]` and `next_asc[7]` back across the automatic
+window. Each feedback addition reads an entire byte. Check both the bit
+path and the full declaration in `waveformBindings` and verify that the
+continuations carrying `00001110` connect to the entire byte.
+
+`x_held_driver_tb.q` enters X at tick 3. The breakpoint on `first == 0`
+pauses at tick 6. A page size of one must still return both driver changes
+at ticks 5 and 6. A second run with `+wave_record_drivers` checks the
+missing-history diagnostic. `+wave_record_driver_changes` enables continuous
+driver sampling. The `driverChangeMask` in each watched signal's coverage
+uses the declaration's left-to-right value order. A zero marks a bit without
+continuous monitoring. A force on another bit can leave a conflict intact.
+
+`x_held_driver_tb` links the handoffs at ticks 5 and 6 to `second` and `first`.
+`x_held_data_tb` separates the tri-state enable at tick 5, the data change at
+tick 6, and the release at tick 8. The masked data change at tick 9 leaves
+the drive unchanged. `x_held_vector_driver_tb` compares the whole ascending
+bus with bit 2 and one-onset pages. A sibling callback and its corresponding
+driver sample have a single monitor ordinal. `x_contention_order_tb` enters X
+twice within tick 3. Changes 1 and 3 trace to `b` on line 10 and `a` on line 12.
+
+`x_sibling_force_tb` exercises force before the first conflict, repeated
+force, release and resumed sampling. `x_vector_force_tb` distinguishes the
+fifth vector change from the first change on bit 2 at tick 5.
+
+`x_multi_force_tb` forces an already contended net to X at tick 7. Releasing
+the net at tick 8 restores the same drives. The monitor sample links to the
+release statement even though the resolved value and both drives stayed
+the same.
+
+In `x_release_conflict_tb` the force comes first. Inspect `q[3]` and `scalar`
+at tick 7. Both went to X at tick 3. The input `d1[3]` fell at tick 4 on
+line 18. At tick 5 each release exposed conflicting drives. The two signals'
+callbacks interleave. A range starting at tick 5 must still identify the
+preceding force and input write. The second release at tick 7 has no new
+input change. At tick 11 the whole bus resolves to X after a word-wide
+force. At tick 17 the release on bit 4 follows three input transitions,
+so the result omits a unique input attribution.
+
+`x_vector_switch_xz_tb` connects ascending and descending vectors through
+delayed bidirectional switches. Both Driver and Load on `ascending[1]` must
+visit `ascending_low` on line 13. Its control `high_en` changes from 0 to X
+at tick 100 on line 19. The declared 2.25 ns delay rounds to 23 ticks at
+100 ps precision. VPI observes X at tick 123. Check `switchInputs` for
+the matching write, and `unresolved` for the startup X with missing drive
+evidence. Compare `wave_trace_contention_range` on `[1,180]` in the live
+session, with a replay log and in the reference FSDB. A one-bit part
+selection preserves the parent declaration's callback sequence.
+
+Query the whole `ascending` bus at tick 140 after the simulation has
+advanced through tick 160. With continuous VPI monitoring, `wave_trace_signal`
+reports `cursorValue` `x1x` and `heldSample` with `fromTick` `133` and
+`nextSnapshotTick` `160` in `timing.summary`. The two X onsets remain at
+ticks 123 and 133. A query at tick 231 is outside the retained run and
+must fail.
+
+The other fixtures cover a known final value after transient contention, different
+entry times on separate lanes, multidimensional part selects and late input
+changes. See the [MCP and Tcl examples](../../../COMMANDS.md#x-来源和持续争用).
+
 ## Trace X force and release recording
 
 Copy `x_cause_evidence_tb.sv` to a scratch directory and set `repo` to the Wave Workbench checkout. Use the same VCS run for the FSDB and the execution log.
@@ -552,6 +798,17 @@ to this directory to run both MCP regressions.
 
 ## Trace X delayed continuous drivers
 
+The live regression watches `q`, `a` and `b` in both delayed continuous
+fixtures. The pulse on `b` at ticks 4–5 in `x_delay_tb` is filtered. The
+only contention starts at tick 10 and traces to the fall at tick 8, line 12.
+In `x_vector_contention_tb` at tick 8, bit 1 traces to the rise at tick 6
+and bit 2 to the fall at tick 3. Both use a delay of 2 ns. In
+`x_held_primitive_driver_tb` the gate contributes 1 at tick 6 and Z at tick
+11 while `q` stays X. The two `driverInputs` point to `gate_enable` at ticks
+5 and 9, with rise and turn-off delays of 1 and 2 ns respectively. These
+links describe consistency with the observations. Use the execution log to
+check the actual statement commits.
+
 Build the same VPI library with `x_delay_tb.sv` as the top `x_delay_tb`.
 Use the following arguments in the VCS run that produces `trace.fsdb`.
 
@@ -573,6 +830,16 @@ For the packed-vector case use `x_vector_contention_tb.sv` and watch
 per-bit driver evidence for the vector changes. Set
 `WAVE_TEST_VCS_X_VECTOR_CONTENTION` to the waveform project directory and
 use the test name pattern `vector contention bits`.
+
+For `x_contention_order_tb.sv`, keep the same `+fsdb+sequential +fsdb+delta`
+and `+wave_record_drivers` flags. Use `+wave_statement_scope=x_contention_order_tb`
+and watch `q`, `a` and `b` under that top. The two input watches contribute
+to the callback sequence numbers checked by the test. Use a fresh execution
+log path on each run. After sealing, set `WAVE_TEST_VCS_X_ORDERED_CONTENTION`
+to the directory containing `run.waveproj`, `trace.fsdb` and `sealed.jsonl`.
+Compare `wave_trace_signal` at tick `3` with `changeOrder` set to `1`, `2`
+and `3`. The first and third transitions have opposite recorded drives at
+lines 5 and 6. The second and the settled value are both known.
 
 For two child output ports driving the same scalar net, use
 `x_port_drive_tb.sv` and watch `x_port_drive_tb.q` with the same driver option.
@@ -864,6 +1131,34 @@ the two RHS bits `b[5]` and `b[2]`. At tick 3 the VCD records this bit
 changing to 1 and then back to 0. The detailed time report retains the two
 candidate components of the assignment.
 
+### Parameterized modport selections
+
+In a scratch directory, point `repo` to the Workbench checkout. Use the
+modified VIDE binary with `interfaceRangeRequired` support. The fixture
+checks the two payloads in the simulator before finishing.
+
+~~~sh
+pli="$VERDI_HOME/share/PLI/VCS/LINUX64"
+cp "$repo/test/fixtures/trace/modport_parameter_tb.sv" .
+printf '%s\n' modport_parameter_tb.sv > sources.f
+vcs -full64 -sverilog -kdb -debug_access+all -timescale=1ns/1ns \
+  -top param_tb -P "$pli/novas.tab" "$pli/pli.a" modport_parameter_tb.sv -o simv
+./simv
+export WAVE_TEST_MODPORT_PARAMETER="$PWD"
+export WAVE_WORKBENCH_VIDE_PATH="$repo/../vide/target/release/vide"
+cd "$repo"
+for independent in 1 0; do
+  WAVE_TEST_INDEPENDENT=$independent node --test \
+    --test-name-pattern='parameter overrides resolve|parameterized modport traces' \
+    test/kdb.test.js test/mcp-headless.test.js
+done
+~~~
+
+Use a build with both readers for this loop. In `param.vcd` and `param.fsdb`,
+`param_tb.q[1]` at tick 3 traces through `high.data[6]` to `b[1]`.
+`q_up[1]` and `q_pair[1]` use `high.ascending[5]` and `high.split[5]`.
+The other instance maps `p[0]` to `low.data[1]`.
+
 ### VCS value-change recording
 
 From a scratch directory, set `repo` to the Wave Workbench checkout and
@@ -917,6 +1212,28 @@ With complete input coverage, callback 0 changes the RHS to the
 observed output value and the RHS holds until callback 1. The graph edge
 includes `continuousCause: { sourceOrdinal: 0, targetOrdinal: 1 }`.
 The Mermaid graph and detailed report show the same callback pair.
+`wave_trace_signal` reports `orderedContinuousCause`. Callback 2 occurs
+after the selected output, so the earlier value of `b[1]` is retained.
+
+For the ordered FSDB reference check, add `+define+TRACE_FSDB` and the
+Verdi PLI flags above to the VCS build. Keep `simv` in `original/`.
+From the fixture directory with empty output directories, run
+
+~~~sh
+mkdir -p reference unsequenced
+(cd original && ./simv +fsdb+sequential +fsdb+delta +wave_execution_events=raw.jsonl \
+  +wave_watch=late_continuous_callback_tb.a +wave_watch=late_continuous_callback_tb.b \
+  +wave_watch=late_continuous_callback_tb.q)
+(cd reference && ../original/simv +fsdb+sequential +fsdb+delta)
+(cd unsequenced && ../original/simv)
+WAVE_TEST_VCS_ORDERED_FSDB="$PWD" node --test --test-name-pattern='seal-vpi checks ordered FSDB' \
+  "$repo/test/rtl-execution.test.js"
+~~~
+
+This test uses `bin/wave-backend-independent` from the packaged build.
+`seal-vpi --reference-wave` compares complete ordered digital histories
+and rejects the unsequenced reference. Compare matching FSDB dumps when
+VCD and FSDB have different end ticks.
 
 ~~~sh
 WAVE_WORKBENCH_VIDE_PATH=/path/to/vide \
@@ -1140,6 +1457,11 @@ evaluations. Callback 43 changes it to `1011` and links to commit 44 of
 execution recording restores both changes from the FSDB slot-end value.
 Use `wave_live_trace` with the matching sealed FSDB recording after
 pausing on the second writer's simulator-commit breakpoint.
+
+Set `WAVE_TEST_VCS_MODPORT_MIXED` to this instrumented directory with
+both sealed recordings. Run `node --test --test-name-pattern='modport signal reports' test/mcp-headless.test.js`
+with `WAVE_WORKBENCH_VIDE_PATH` set. At the paused tick, use
+`wave_trace_signal` with `changeOrder` 1 or 2 to inspect the two callbacks.
 
 At tick 3 all four bus changes have physical commit evidence. Each time
 graph node carries both the callback and commit ordinal. To reproduce an
@@ -1676,6 +1998,13 @@ waveform and KDB. Declare both writers starting at tick 1. Watch
 Set `WAVE_TEST_VCS_OVERLAP_WRITE` to the directory with the sealed log and
 its `reference.vcd` for the replay check.
 
+For the projected `wave_trace_signal` check, set `WAVE_TEST_VCS_OVERLAP_REPORT`
+to the parent of `original/simv.daidir`, `workspace/` and `probe/`.
+Keep `reference.vcd`, `reference.vcd.wave-build.json` and `covered.jsonl`
+in `probe/`. On `q[1]`, callbacks 7 and 9 select commits 8 and 10.
+Both queries report the settled cursor at commit 10. Commit 12 writes
+another bit.
+
 At tick 2, the current probes record distinct commits for `q[2:1]`,
 `q[1:0]`, and `q[3]`. Query `q[1]` with `changeOrder: 1` and
 `changeOrder: 2` to trace the two changes to `a[0]` and `b[1]`.
@@ -1689,6 +2018,59 @@ write of `4'b1000`. To include the index and control values, append `index` and
 `phase` to the watch list in both recordings. Older captures can report
 some overlapping commits as unobserved. Compare the settled values with
 the original VCD and use the instrumented VCD for replay.
+
+### Nested packed concatenation writes
+
+Create `workspace/`, `original/`, `vcs/` and `xcelium/` under a scratch
+directory. Copy `packed_concat_tb.sv` into `original/` and list it in
+`original/sources.f`. In `original/`, build `simv.daidir` with VCS
+`-full64 -sverilog -debug_access+all -kdb -top packed_concat_tb -f sources.f`.
+Run `./simv` and also generate the Verilator design in that directory.
+
+~~~sh
+verilator --json-only -Wno-fatal --top-module packed_concat_tb \
+  --json-only-output design.tree.json --json-only-meta-output design.tree.meta.json \
+  -f sources.f
+~~~
+
+Use the matching VIDE fork. Open the original VCD with `wave_open`
+and attach the KDB with `wave_design_attach`. Call `wave_execution_map`
+with `instance: "packed_concat_tb"`, `taggedNba: true`, `captureOperands: true`
+and `signal` set to `q`, `p`, then `r`. Save the array of three responses
+as `vcs/maps.json`. Repeat with `design.tree.json` and the absolute path
+to `sources.f` as `filelist`, saving `xcelium/maps.json`. Both paths should
+produce identical sets of 7, 4 and 4 sites. Keep the original HDL path
+in the maps and manifests.
+
+Follow the [VCS probe build](#vcs-nba-commit-probes) in `vcs/` and the
+[Xcelium probe build](#tagged-nba-commits-in-xcelium) in `xcelium/`.
+Generate probes from the complete array in each directory. Declare
+the process IDs of all three signal writers in `coverage.json`, with
+`start: "1"`. Watch `q`, `p`, `r`, `d` in order. Run the unmodified HDL
+with the same four VPI watches under each simulator in a separate directory.
+Check that each `signal-value-changed` sequence matches its own reference.
+Seal the instrumented `live.vcd` and `raw.jsonl` as `verified.jsonl` using
+`--reference-wave` with that simulator's original VCD. Place
+`live.vcd.wave-build.json` beside each capture as in the same-range example.
+Use the SHA-256 of the VCS `simv` for live replay.
+
+From the Workbench checkout run the optional MCP test with both readers
+available. Set `fixture` to the absolute scratch path.
+
+~~~sh
+WAVE_TEST_PACKED_CONCAT="$fixture" node --test \
+  --test-name-pattern='VCS and Xcelium preserve nested' test/mcp-headless.test.js
+~~~
+
+At 4 ns the high and low parts of `q` come from `d[4:3]` and `d[1:0]`.
+VCS reports one bus change with two writers. Xcelium reports two ordered
+changes. At 5 ns both parts are written again with identical values. At
+7 ns check ascending `p[0:1]` and `q=0xz0`. For live VCS, copy the built
+VCD and manifest before relaunching the harness. Watch the same four
+signals and pause successively on `q=0100`, `q=1110` and `p=00`.
+Run `wave_trace_signal` in `mode: "live"` with `detail: "full"`,
+`historyStart: "0"` and each selected tick, with and without `executionLog`.
+Compare changes, callback IDs, selected commits, source lines and operands.
 
 ### Same-range NBA writes in VCS and Xcelium
 
@@ -1754,8 +2136,122 @@ with the modified VIDE server.
 ~~~sh
 WAVE_WORKBENCH_VIDE_PATH=/path/to/vide \
 WAVE_TEST_NBA_SAME_RANGE=/path/to/fixture \
-node --test --test-name-pattern='same-range NBA' test/mcp-headless.test.js
+node --test --test-name-pattern='same-range NBA|signal reports distinguish' test/mcp-headless.test.js
 ~~~
+
+### VCS site tags for coalesced writes
+
+Use the `original/` build of `same_range_tb.sv` from the previous section.
+Create sibling directories `workspace/` and `vcs-schedule/`. Open
+`original/live.vcd` with `original/simv.daidir` and request `wave_execution_map`
+with `instance: "same_range_tb"`, `signal: "q"`, `captureOperands: true` and
+`captureNbaSchedule: true`. Save an array containing the full response in
+`vcs-schedule/maps.json`. In `vcs-schedule/`, run the following commands.
+
+~~~sh
+node "$repo/scripts/verilator-execution.mjs" generate-vcs-nba maps.json generated
+cc -std=c11 -shared -fPIC -I"$VCS_HOME/include" -I"$PWD/generated" \
+  -DWAVE_WORKBENCH_VCS_PROBES "$repo/native/vpi_execution.c" -o wave_nba.so
+vcs -full64 -sverilog -kdb -debug_access+all +vpi -timescale=1ns/1ns \
+  -top same_range_tb -load "$PWD/wave_nba.so:wave_workbench_register_vpi" \
+  "$PWD/wave_nba.so" generated/wave_workbench_probe.sv generated/same_range_tb.sv -o simv
+./simv +wave_execution_events=raw.jsonl +wave_watch=same_range_tb.q \
+  +wave_watch=same_range_tb.a +wave_watch=same_range_tb.b \
+  +wave_watch=same_range_tb.c +wave_watch=same_range_tb.done
+cp live.vcd reference.vcd
+node --input-type=commonjs <<'JS'
+const fs = require("node:fs");
+const { createHash } = require("node:crypto");
+const sha256 = path => createHash("sha256").update(fs.readFileSync(path)).digest("hex");
+const source = fs.realpathSync("../original/same_range_tb.sv");
+const { sites } = require("./generated/execution-probes.json");
+const writers = [...new Set(sites.map(site => site.processId))];
+fs.writeFileSync("coverage.json", JSON.stringify([{ instance: "same_range_tb", signal: "q", start: "1", writers }]));
+fs.writeFileSync("reference.vcd.wave-build.json", JSON.stringify({
+  format: "wave-workbench-build", schemaVersion: 1, files_complete: true,
+  waveformSha256: sha256("reference.vcd"), harnessSha256: sha256("simv"),
+  files: [{ path: source, sha256: sha256(source) }], roots: [source],
+  defines: [], include_dirs: [], top_modules: ["same_range_tb"],
+  runtime: { workingDirectory: process.cwd(), plusargs: [] },
+}));
+JS
+node "$repo/scripts/verilator-execution.mjs" seal-vpi reference.vcd raw.jsonl verified.jsonl \
+  generated/execution-probes.json coverage.json --reference-wave ../original/live.vcd
+WAVE_TEST_VCS_NBA_SCHEDULE="$PWD/.." node --test --test-name-pattern="VCS site tag" "$repo/test/mcp-headless.test.js"
+~~~
+
+Use `wave_trace_signal` on `same_range_tb.q` at ticks 2 and 4 with
+`detail: "full"`, `historyStart: "0"` and `executionLog` pointing to `verified.jsonl`.
+Compare `timing.summary.writes.outcomes` and `writeMermaidPages` with live
+queries paused at `q=1101` and `done=1`. The six `nba-tag-observed` records
+point to distinct evaluations. VCS T-2022.06-SP2 already reads `10` at the
+first site callback of each tick. Both ticks retain two unobserved outcomes
+and one verified commit. The site callbacks describe the order in which VPI
+observed the extra tags. Intermediate bus values require separate evidence.
+
+### Tagged NBA commits in Xcelium
+
+Use `original/`, `workspace/` and the unmodified `xcelium/live.vcd` from
+the preceding example. The elaborated JSON and `sources.f` are sufficient
+for the modified VIDE. In one MCP session, open that VCD, attach
+`original/same_range.tree.json` with `wave_design_attach` and call
+`wave_execution_map` with these arguments. Resolve the filelist relative
+to the MCP workspace.
+
+~~~json
+{
+  "instance": "same_range_tb", "signal": "q", "taggedNba": true,
+  "captureOperands": true, "filelist": "../original/sources.f"
+}
+~~~
+
+Save the result as a one-element JSON array in `xc-json/maps.json`.
+Expect one blocking initialization and six nonblocking assignments.
+Run these commands in a fresh `xc-json/` directory. The coverage declaration
+applies to this fixture's single writer from tick 1.
+
+~~~sh
+node "$repo/scripts/verilator-execution.mjs" generate-xcelium-nba maps.json generated
+node --input-type=commonjs <<'JS'
+const fs = require("node:fs");
+const { sites } = require("./generated/execution-probes.json");
+const writers = [...new Set(sites.map(site => site.processId))];
+if (sites.length !== 7 || writers.length !== 1) throw Error("Check the same_range_tb map");
+fs.writeFileSync("coverage.json", JSON.stringify([
+  { instance: "same_range_tb", signal: "q", start: "1", writers }
+]));
+JS
+cc -std=c11 -shared -fPIC -I"$xcelium_include" -Igenerated \
+  -DWAVE_WORKBENCH_VCS_PROBES "$repo/native/vpi_execution.c" -o wave_nba.so
+xrun -64bit -sv -access +rwc -timescale 1ns/1ns -top same_range_tb \
+  -loadvpi "$PWD/wave_nba.so:wave_workbench_register_vpi" -sv_lib "$PWD/wave_nba.so" \
+  generated/same_range_tb.sv +wave_execution_events=raw.jsonl \
+  +wave_watch=same_range_tb.q +wave_watch=same_range_tb.a \
+  +wave_watch=same_range_tb.b +wave_watch=same_range_tb.c
+node "$repo/scripts/verilator-execution.mjs" seal-vpi live.vcd raw.jsonl verified.jsonl \
+  generated/execution-probes.json coverage.json --reference-wave ../xcelium/live.vcd
+node --input-type=commonjs <<'JS'
+const fs = require("node:fs");
+const { createHash } = require("node:crypto");
+const sha256 = path => createHash("sha256").update(fs.readFileSync(path)).digest("hex");
+const source = fs.realpathSync("../original/same_range_tb.sv");
+fs.writeFileSync("live.vcd.wave-build.json", JSON.stringify({
+  format: "wave-workbench-build", schemaVersion: 1,
+  waveformSha256: sha256("live.vcd"), harnessSha256: sha256("generated/execution-probes.json"),
+  files: [{ path: source, sha256: sha256(source) }], roots: [source],
+  defines: [], include_dirs: [], top_modules: ["same_range_tb"],
+}));
+JS
+WAVE_WORKBENCH_VIDE_PATH=/path/to/vide WAVE_TEST_XCELIUM_NBA="$PWD" \
+  node --test --test-name-pattern='Xcelium NBA tags' "$repo/test/mcp-headless.test.js"
+~~~
+
+On Xcelium 23.09-s013 the module-local DPI imports identify the writing
+instance. The assignment updates its target before the tag callback.
+At 4 ns `q[2]` changes twice. With this recorder the second change maps to
+callback 24, commit 25 and line 22. The test checks 13 bus and bit selections
+against the original source. Recheck callback order and compare the original
+waveform for other scheduler versions.
 
 ### VCS packed dependency with an unresolved guard
 
@@ -1972,6 +2468,173 @@ plus a generate scope and both open and concatenated connections. Add
 `+define+WAVE_TEST_FSDB` and the Verdi VCS PLI when generating `ports.fsdb` for
 the independent waveform and KDB integration check.
 
+## Static trace through an undumped bus
+
+Build both Wave Workbench readers and the modified VIDE first. Set `VCS_HOME`,
+`VERDI_HOME` and `WAVE_WORKBENCH_VIDE_PATH`. From the extension root, record
+VCD and FSDB runs against the same KDB for each design. The multidimensional
+port case requests `+all` so VCS records each packed row in FSDB.
+
+```bash
+set -e
+repo=$PWD
+cases=$(mktemp -d)
+pli=$VERDI_HOME/share/PLI/VCS/LINUX64
+vpi=$cases/wave_vpi.so
+cc -std=c11 -shared -fPIC -I"$VCS_HOME/include" native/vpi_execution.c -o "$vpi"
+for top in port_types_tb undumped_packed_tb packed_queries_tb packed_ports_tb packed_lanes_tb named_elements_tb packed_counters_tb typed_structs_tb matrix_fields_tb loop_reductions_tb generated_tree_tb generated_loops_tb generate_locals_tb enum_lookup_tb
+do (
+  mkdir "$cases/$top"
+  cd "$cases/$top"
+  src=vcs_${top}.sv
+  cp "$repo/test/fixtures/trace/$src" .
+  printf '%s\n' "$src" >sources.f
+  extra=()
+  if [[ $top == generate_locals_tb || $top == enum_lookup_tb || $top == packed_lanes_tb || $top == generated_loops_tb || $top == packed_queries_tb || $top == named_elements_tb || $top == packed_counters_tb || $top == generated_tree_tb || $top == matrix_fields_tb || $top == loop_reductions_tb ]]; then
+    extra=(+vpi -load "$vpi:wave_workbench_register_vpi" "$vpi")
+  fi
+  node "$repo/scripts/record-vcs-build.mjs" --executable simv \
+    --source "$src" -- "$VCS_HOME/bin/vcs" \
+    -full64 -sverilog -debug_access+all -kdb -nogenid_db \
+    -top "$top" +define+WITH_FSDB "${extra[@]}" -P "$pli/novas.tab" "$pli/pli.a" -f sources.f
+  node "$repo/scripts/record-trace-run.mjs" --vcs-kdb simv.daidir \
+    --waveform live.vcd -- ./simv
+  node "$repo/scripts/record-trace-run.mjs" --vcs-kdb simv.daidir \
+    --waveform live.fsdb -- ./simv +dumpFSDB
+)
+done
+export WAVE_TEST_VCS_UNDUMPED_PACKED=$cases/undumped_packed_tb
+export WAVE_TEST_VCS_PORT_TYPES=$cases/port_types_tb
+export WAVE_TEST_VCS_PACKED_QUERIES=$cases/packed_queries_tb
+export WAVE_TEST_VCS_PACKED_PORTS=$cases/packed_ports_tb
+export WAVE_TEST_VCS_PACKED_LANES=$cases/packed_lanes_tb
+export WAVE_TEST_VCS_NAMED_ELEMENTS=$cases/named_elements_tb
+export WAVE_TEST_VCS_PACKED_COUNTERS=$cases/packed_counters_tb
+export WAVE_TEST_VCS_TYPED_STRUCTS=$cases/typed_structs_tb
+export WAVE_TEST_VCS_GENERATED_TREE=$cases/generated_tree_tb
+export WAVE_TEST_VCS_MATRIX_FIELDS=$cases/matrix_fields_tb
+export WAVE_TEST_VCS_LOOP_REDUCTIONS=$cases/loop_reductions_tb
+export WAVE_TEST_VCS_GENERATED_LOOPS=$cases/generated_loops_tb
+export WAVE_TEST_VCS_GENERATE_LOCALS=$cases/generate_locals_tb
+export WAVE_TEST_VCS_ENUM_LOOKUP=$cases/enum_lookup_tb
+for independent in 0 1
+do
+  WAVE_TEST_INDEPENDENT=$independent node --test \
+    --test-name-pattern='undumped ascending bus|non-ANSI ports|packed dimension queries|multidimensional packed ports|packed struct lanes|type parameter arrays|packed counter feedback|typed arbiter feedback|packed matrix fields|bitwise loop reductions|generated mux tree|generated procedural loops|generated block locals|enum lookup functions' \
+    test/mcp-headless.test.js
+done
+```
+
+The two driver walks must select different halves of `q[4:7]`. Check that
+`q[4]` reaches `result` on the load walk and carries `declarationOnly` in
+the static MCP and Tcl reports. `port_types_tb` exercises non-ANSI port
+redeclarations, signed and ascending enum casts, slices, comparisons and
+logical expressions. The last two changes introduce `X/Z` on both inputs.
+`packed_queries_tb` overrides a width of eight with four and checks the HDL
+indices selected by array queries. Its nested `LEVELS` parameter and
+`$clog2(W)` replication count must both resolve to two. At tick 6 the
+repeated value is `0000xzxz`. `packed_ports_tb` connects packed rows,
+subranges and a three-dimensional slice across ports. Trace `copy[1][2]`
+at tick 5 through the output port to `data[0][2]` in both formats.
+
+`packed_lanes_tb` connects generated instances to an ascending array of
+packed structures and uses an enum-returning constant function to choose a
+descending array element. `FMT` must be 2. At tick 4, both
+`selected[2].result[3]` and `selected[2][4]` select flat bit 14 and reach
+`data[1][3]` (bit 7, X). Bit 11 reaches `data[1][0]` (bit 4, Z).
+
+`named_elements_tb` instantiates `named_pipe` twice. The declaration
+`T [2:3] lanes` has shape `[2:3][4:7]` in `vector_pipe` and `[2:3]`
+in `scalar_pipe`. At tick 2, `vector_pipe.q[4]` reaches `b[4]` (X) and
+`vector_pipe.q[7]` reaches `b[7]` (Z). At ticks 1 and 3, `scalar_pipe.q`
+reaches `a[4]` through HDL index 2. Check both the direct trace and a
+depth-one walk across the intermediate array.
+
+`typed_structs_tb` passes two different seven-bit packed structs through
+the same parameterized arbiter. At tick 3 `u_result.data_o.result[3]`
+reaches `data[1].result[3]` through rows 0 and 2 of `data_nodes`.
+`u_packet.data_o.payload[0]` reaches `packets[1].payload[0]` (Z) using
+ascending HDL indices. The FSDB dump without delta order records several
+members of `u_result.data_o` changing together. The aggregate trace must
+report the settled `x10z101` and `unprovenMemberOrder`. Only the
+individual member traces can identify the recorded member transitions.
+
+`generated_tree_tb` builds an eight-input mux tree with `2**level` and
+`2**(level+1)` indices. Follow `q[2]` through four rows of `dut.nodes`.
+At tick 1 it reaches `data[0][2]` (1). At tick 3 the off-path selector
+changes leave the path to `data[7][2]` (X) intact. At tick 4 both
+`choose[6]` and `data[6][2]` (Z) change. Verify the selected bits and
+compare depth-one continuations with a depth-eight trace for each dump.
+
+`matrix_fields_tb` declares `sample_t [2:3][5:4] lanes`. The member
+`lanes[2][4].magnitude[0]` maps to `raw[10]`. At tick 3 this X reaches
+`adjusted.bits[2]` while `adjusted.sign` has its own writer. Tick 4 changes
+both indices and the data together. Expect `unprovenPackedIndexOrder` for
+both indices. At tick 5 the stable selection reaches `raw[6]`. The two
+independent destinations in the same `for` both use candidate iteration 2
+when tracing `flags[2]` or `low[2][1]` at tick 3.
+
+`loop_reductions_tb` uses four separate automatic `flags` variables.
+At tick 2 the OR output bit 2 changes when mask bit 1 goes high.
+The trace shows lane bits 2, 7 and 12, their mask bits and slot boundary
+samples. The XOR loop starts at 1 and reads only bits 7 and 12. The samples
+include X at tick 6 and Z at tick 8. The missing local remains a gap with
+static candidate inputs. At `guarded_out[2]`, inspect the two candidate
+writes to `select_lane.flags`. The default reads `lanes[0][2]`, the guarded
+write reads `lanes[1][2]` under `mask[1] && !mask[2]`. The latter data bit
+is X at tick 5. Both writes remain candidates in the absence of a record of
+which statements executed.
+
+`generated_loops_tb` has two generated lanes. A dumped variable `b` shadows
+the spelling of an undumped `for` counter. At tick 3, `result[1][3]` must
+reach `payload[0][1][3]` (flat bit 15, X) through the candidate iteration
+3. Check that only `lanes[1]` reads the row `payload[0][1]`. For enum
+ports, `codes_out[1][7]` must traverse `code_o[7]` and `code_i[7]` in
+the declared `[4:7]` order and reach bit 0 of `codes_in` (Z).
+Check that the split FSDB rows produce no memory reads in the time graph.
+The three sibling loops each declare their own counter `b`. The assignments
+to `by_lane[1][3]` and `mirrored[0]` both read flat bit 15 at tick 3.
+`middle[1][2]` reads bit 14 through the indexed part select. Set `maxDepth`
+to 1 and follow all continuations for `by_lane[1][3]` and `by_lane`. Check
+the two source changes at ticks 3 and 0 and the whole bus name in VCD.
+For `wave_trace_context` with `output: "paged"`, select the change at tick 3
+using `continueFrom` with `generated_loops_tb.payload[0][1][3]` in FSDB or
+`generated_loops_tb.payload[15]` in VCD. The graph must join that change.
+
+`generate_locals_tb` uses the recorded VPI parameter values to distinguish an
+absent branch from a missing KDB record. Only lane 0 forwards its input and
+lane 2 inverts it. Trace the local variable `dut.rows[2].compute.sample`
+directly and through `dut.gated[2]` at tick 2. The package function tests the
+same four modes against two masks. The active branch belongs to `active_group`.
+At tick 2, trace `monitored[2]` through `rows[2].u_direct` to `data[2]`.
+Use the current VPI probe and `-debug_access+all`. The optional final field
+of each generated scalar record holds the full list of direct port connections.
+`internal_only` has an empty list. `expression` has an unproven connection
+through an AND operation, so its list is absent.
+
+In `enum_lookup_tb` the four-state opcode at tick 5 takes the default arm and
+selects `ready[2]`. `with_effect` contains a system task and retains a
+subroutine stop. The packed struct table yields widths 64, 16 and 8 at
+ticks 1, 2 and 3. Check the sampled RHS for those values, the bias and
+the exponent limit. At ticks 4 and 7 the selector is `xxz` or out of range.
+The trace keeps the recorded outputs and omits the RHS match.
+For `integer_width`, ticks 1, 2, 3, 4, 6 and 7 yield 16, 32, 64, 0, 8
+and 0. The four enum cases cover the entire binary domain. Unknown `fmt`
+values take the default arm and skip the guarded `$fatal`.
+
+## Verilator memory image and byte writes
+
+Use Verilator with JSON output, a C++20 compiler and the LZ4 development
+files. The tests build `x_memory_image_tb.sv` in temporary directories.
+
+```bash
+WAVE_TEST_VERILATOR_MEMORY_IMAGE=1 node --test \
+  --test-name-pattern='Verilator (vcd|fst) traces an HDL memory' test/mcp-headless.test.js
+```
+
+Both formats must resolve the HDL word, locate the selected bit in the
+initialization file and follow the later write back to the input data.
+
 ## Packed port slices
 
 Use `parameter_packed_tb.sv` to check the elaborated range of a parameterized net. Build with `vcs -full64 -sverilog -kdb -debug_access+all -timescale=1ps/1ps -top tb parameter_packed_tb.sv -o simv` and run `./simv` in the build directory. Set `WAVE_TEST_PACKED_PARAMETER_KDB` to the absolute path of `simv.daidir` and run `node --test --test-name-pattern='KDB packed ranges' test/kdb.test.js` from the repository. The same regression supports the independent reader with `WAVE_TEST_INDEPENDENT=1`. Use `WAVE_TEST_PACKED_PARAMETER_BACKEND` to select a freshly built executable.
@@ -2163,19 +2826,68 @@ Compare the offline graph, the online graph and the Markdown report.
 
 ## Verilator assignments written with macros
 
-Build the fixture in a scratch directory with Verilator 5.054 and a C++20
-compiler. The test checks the source line and column of two macro calls in
-each of two elaborated instances. Those sites report
-`unsupportedMacroExpansion` and leave the probe IDs unset.
+Build in a scratch directory with a C++20 compiler. The mapper resolves
+both `WRITE_Q` calls at 5:5 and 6:14 to the definition at 2:1. The two
+elaborated instances yield four statement IDs and two process IDs.
 
 ```sh
 cp "$repo/test/fixtures/trace/macro_map_tb.sv" .
-verilator --binary --timing --trace-vcd --top-module macro_map_tb macro_map_tb.sv
+verilator --binary --timing --trace-vcd -CFLAGS "-std=c++20 -pthread" -LDFLAGS "-pthread" \
+  --top-module macro_map_tb macro_map_tb.sv
 ./obj_dir/Vmacro_map_tb
-verilator --json-only --top-module macro_map_tb macro_map_tb.sv
+verilator --json-only --timing --top-module macro_map_tb macro_map_tb.sv
 WAVE_TEST_VERILATOR_MACRO_MAP="$PWD" node --test \
-  --test-name-pattern='both Verilator macro sites' "$repo/test/mcp-headless.test.js"
+  --test-name-pattern='both Verilator assignment macro sites' "$repo/test/mcp-headless.test.js"
 ```
+
+Open `macro.vcd` and attach `obj_dir/Vmacro_map_tb.tree.json`. Call
+`wave_execution_map` for `signal: "q"` with `instance: "macro_map_tb.left"`
+and then `instance: "macro_map_tb.right"`. Save the two result objects
+as an array in `maps.json`. Build the instrumented model with separate
+storage for the public signals so that each scheduler store has a unique
+target. The harness selects a single simulation thread and an empty model
+name. The original elaboration tree supplies the source coordinates.
+
+```sh
+tool="$repo/scripts/verilator-execution.mjs"
+node "$tool" generate maps.json generated
+verilator --cc --timing --public-flat-rw --exe --trace-vcd \
+  --top-module macro_map_tb --Mdir instrumented \
+  -CFLAGS "-std=c++20 -pthread -I$repo/native -I$PWD/generated" -LDFLAGS "-pthread" \
+  generated/wave_workbench_probe.sv generated/macro_map_tb.sv \
+  "$repo/test/fixtures/trace/macro_sim.cc" "$repo/native/verilator_execution.cc"
+node "$tool" scheduler generated/execution-probes.json instrumented model
+make -C model -f Vmacro_map_tb.mk
+./model/Vmacro_map_tb >raw.jsonl
+node <<'NODE'
+const fs = require('node:fs');
+const hash = file => require('node:crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const coverage = require('./maps.json').map(({instance, signal, statements}) => ({
+  instance, signal, start: '0', writers: [...new Set(statements.map(site => site.processId))]
+}));
+fs.writeFileSync('coverage.json', JSON.stringify(coverage));
+const rtl = 'macro_map_tb.sv';
+fs.writeFileSync('build.json', JSON.stringify({
+  format: 'wave-workbench-build', schemaVersion: 1,
+  roots: [rtl], files: [{path: rtl, sha256: hash(rtl)}], files_complete: true,
+  top_modules: ['macro_map_tb'], defines: [], include_dirs: [], parameter_overrides: [],
+  verilatorArtifacts: {
+    treeSha256: hash('obj_dir/Vmacro_map_tb.tree.json'),
+    metadataSha256: hash('obj_dir/Vmacro_map_tb.tree.meta.json')
+  },
+  waveformSha256: hash('macro.vcd'), harnessSha256: hash('model/Vmacro_map_tb'),
+  runtime: {workingDirectory: process.cwd(), plusargs: [], files: []}
+}));
+NODE
+node "$tool" seal generated/execution-probes.json macro.vcd 1ns raw.jsonl replay.jsonl coverage.json
+WAVE_TEST_VERILATOR_MACRO_REPLAY="$PWD" node --test \
+  --test-name-pattern='Verilator replay pairs' "$repo/test/mcp-headless.test.js"
+```
+
+The replay checks all six pairs of evaluations and commits against their
+source hashes. At tick 3 the second macro call writes 0 on the left and 1
+on the right. The sealer accepts Verilator's `$finish` location message
+on stdout and rejects malformed event records.
 
 ## Recorded DPI call
 

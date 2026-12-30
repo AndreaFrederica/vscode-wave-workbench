@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { version as extensionVersion } from "../package.json";
+import { checkMcpParameterNames, unknownTool } from "./wave-mcp-migration";
 
 type Arguments = Record<string, unknown>;
 
@@ -48,8 +49,11 @@ export const clipProperties = {
       "Maximum events per signal before the total clip budget is applied.",
   },
 };
-type InputProperty = {
-  type: string;
+export type InputProperty = {
+  type?: string;
+  default?: string | number | boolean | null;
+  anyOf?: InputProperty[];
+  minLength?: number;
   enum?: readonly string[];
   minimum?: number;
   maximum?: number;
@@ -62,6 +66,9 @@ type InputProperty = {
 };
 
 function validArgument(value: unknown, property: InputProperty): boolean {
+  if (property.anyOf)
+    return property.anyOf.some((variant) => validArgument(value, variant));
+  if (property.type === "null") return value === null;
   if (property.type === "boolean") return typeof value === "boolean";
   if (property.type === "object") {
     if (!value || typeof value !== "object" || Array.isArray(value))
@@ -81,13 +88,13 @@ function validArgument(value: unknown, property: InputProperty): boolean {
   if (property.type === "string")
     return (
       typeof value === "string" &&
-      value.length > 0 &&
+      value.length >= (property.minLength ?? 1) &&
       (!property.enum || property.enum.includes(value))
     );
-  if (property.type === "integer")
+  if (property.type === "integer" || property.type === "number")
     return (
       typeof value === "number" &&
-      Number.isSafeInteger(value) &&
+      (property.type === "integer" ? Number.isSafeInteger(value) : Number.isFinite(value)) &&
       value >= (property.minimum ?? -Infinity) &&
       value <= (property.maximum ?? Infinity)
     );
@@ -118,23 +125,44 @@ export function tool(
   };
 }
 
+export class McpArgumentError extends Error {
+  constructor(readonly parameter: string) {
+    super(`Invalid argument: ${parameter}`);
+  }
+  reply() {
+    const predicate = ["predicate", "start_cond", "end_cond"].includes(this.parameter);
+    return {
+      status: "error", error_type: "invalid_argument", parameter: this.parameter, error: this.message,
+      hint: predicate
+        ? 'Use a predicate object such as {"k":"sig","name":"top.valid"}.'
+        : "Check the argument name, type and limits with tools/list.",
+    };
+  }
+}
+
+/** Tool owns nested validation and reports parameter-specific examples. */
+export const validateInHandler = Symbol("validateInHandler");
+/** Independent reads can share a turn between two state changes on stdio. */
+export const parallelQuery = Symbol("parallelQuery");
+
 export function validateCall(
   definitions: readonly ReturnType<typeof tool>[],
   name: string,
   args: Arguments,
 ) {
   const definition = definitions.find((entry) => entry.name === name);
-  if (!definition || !args || typeof args !== "object" || Array.isArray(args))
+  if (!definition) throw unknownTool(name);
+  if (!args || typeof args !== "object" || Array.isArray(args))
     throw Error("Invalid Wave Workbench tool call");
-  if (
-    definition.inputSchema.required.some((key) => !Object.hasOwn(args, key)) ||
-    Object.keys(args).some(
-      (key) =>
-        !Object.hasOwn(definition.inputSchema.properties, key) ||
-        !validArgument(args[key], definition.inputSchema.properties[key]),
-    )
-  )
+  const { required, properties } = definition.inputSchema;
+  if (!name.startsWith("wave_")) checkMcpParameterNames(name, args, properties);
+  if (validateInHandler in definition) return;
+  const invalid = required.find((key) => !Object.hasOwn(args, key)) ??
+    Object.keys(args).find((key) => !Object.hasOwn(properties, key) || !validArgument(args[key], properties[key]));
+  if (invalid !== undefined) {
+    if (!name.startsWith("wave_")) throw new McpArgumentError(invalid);
     throw Error("Invalid Wave Workbench tool arguments");
+  }
 }
 
 export function socketDirectory(workspace: string) {
@@ -167,22 +195,110 @@ export function socketDirectory(workspace: string) {
   return directory;
 }
 
-export async function serveMcpStdio(
-  serverName: string,
-  definitions: readonly ReturnType<typeof tool>[],
+export interface McpService {
+  serverName: string;
+  definitions: readonly ReturnType<typeof tool>[];
   call: (
     name: string,
     args: Arguments,
     signal: AbortSignal,
-  ) => Promise<unknown>,
+  ) => Promise<unknown>;
+}
+
+export const supportedVersions = [
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+];
+
+export interface McpRequest {
+  jsonrpc: string;
+  id: string | number;
+  method: string;
+  params?: {
+    name?: string;
+    arguments?: Arguments;
+    protocolVersion?: string;
+    requestId?: string | number;
+  };
+}
+
+/** Common wire replies for stdio and Streamable HTTP. */
+export async function dispatchMcp(
+  service: McpService,
+  request: McpRequest,
+  signal: AbortSignal,
 ) {
-  const supportedVersions = [
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
-  ];
+  const response: Arguments = { jsonrpc: "2.0", id: request.id };
+  if (request.method === "initialize") {
+    const version = request.params?.protocolVersion;
+    response.result = {
+      protocolVersion: supportedVersions.includes(version)
+        ? version
+        : supportedVersions[0],
+      capabilities: { tools: {} },
+      serverInfo: { name: service.serverName, version: extensionVersion },
+    };
+  } else if (request.method === "ping") response.result = {};
+  else if (request.method === "tools/list")
+    response.result = { tools: service.definitions };
+  else if (request.method === "tools/call") {
+    const name = request.params?.name;
+    const args = request.params?.arguments ?? {};
+    try {
+      validateCall(service.definitions, name, args);
+      const result = await service.call(name, args, signal);
+      if (
+        name === "wave_export" &&
+        result &&
+        typeof result === "object" &&
+        "imagePng" in result &&
+        typeof result.imagePng === "string"
+      ) {
+        const { imagePng, ...metadata } = result;
+        response.result = {
+          content: [
+            { type: "text", text: JSON.stringify(metadata) },
+            { type: "image", mimeType: "image/png", data: imagePng },
+          ],
+        };
+      } else {
+        response.result = {
+          content: [{ type: "text", text: JSON.stringify(result) }],
+          ...(!name.startsWith("wave_") && result && typeof result === "object" &&
+            !Array.isArray(result) && { structuredContent: result }),
+        };
+      }
+    } catch (error) {
+      if (error instanceof McpArgumentError) {
+        const structuredContent = error.reply();
+        response.result = {
+          content: [{ type: "text", text: JSON.stringify(structuredContent) }],
+          structuredContent,
+        };
+      } else {
+        response.result = {
+          isError: true,
+          content: [{ type: "text", text: String(error) }],
+        };
+      }
+    }
+  } else response.error = { code: -32601, message: "Method not found" };
+  return response;
+}
+
+export async function serveMcpStdio(
+  serverName: string,
+  definitions: McpService["definitions"],
+  call: McpService["call"],
+) {
+  const service = { serverName, definitions, call };
   const pending = new Map<string | number, AbortController>();
+  const concurrent = new Set(
+    definitions.filter((entry) => parallelQuery in entry).map((entry) => entry.name),
+  );
+  const reads = new Set<Promise<void>>();
   let tools = Promise.resolve();
   for await (const line of readline.createInterface({ input: process.stdin })) {
     let request;
@@ -207,64 +323,36 @@ export async function serveMcpStdio(
       continue;
     }
     if (!Object.hasOwn(request, "id")) continue;
-    const response: Arguments = { jsonrpc: "2.0", id: request.id };
-    if (request.method === "initialize") {
-      const version = request.params?.protocolVersion;
-      response.result = {
-        protocolVersion: supportedVersions.includes(version)
-          ? version
-          : supportedVersions[0],
-        capabilities: { tools: {} },
-        serverInfo: { name: serverName, version: extensionVersion },
-      };
-    } else if (request.method === "ping") response.result = {};
-    else if (request.method === "tools/list")
-      response.result = { tools: definitions };
-    else if (request.method === "tools/call") {
+    if (request.method === "tools/call") {
       const id = request.id as string | number;
       if (pending.has(id)) continue;
       const operation = new AbortController();
       pending.set(id, operation);
-      const params = request.params;
-      tools = tools.then(async () => {
+      const run = async () => {
         try {
           if (operation.signal.aborted) return;
-          const args = params?.arguments ?? {};
-          validateCall(definitions, params?.name, args);
-          const result = await call(params.name, args, operation.signal);
-          if (
-            params?.name === "wave_export" &&
-            result &&
-            typeof result === "object" &&
-            "imagePng" in result &&
-            typeof result.imagePng === "string"
-          ) {
-            const { imagePng, ...metadata } = result;
-            response.result = {
-              content: [
-                { type: "text", text: JSON.stringify(metadata) },
-                { type: "image", mimeType: "image/png", data: imagePng },
-              ],
-            };
-          } else {
-            response.result = {
-              content: [{ type: "text", text: JSON.stringify(result) }],
-            };
-          }
-        } catch (error) {
-          response.result = {
-            isError: true,
-            content: [{ type: "text", text: String(error) }],
-          };
+          const response = await dispatchMcp(service, request, operation.signal);
+          if (!operation.signal.aborted)
+            process.stdout.write(JSON.stringify(response) + "\n");
         } finally {
           pending.delete(id);
         }
-        if (!operation.signal.aborted)
-          process.stdout.write(JSON.stringify(response) + "\n");
-      });
+      };
+      if (concurrent.has(request.params?.name)) {
+        const task = tools.then(run);
+        reads.add(task);
+        const done = () => reads.delete(task);
+        void task.then(done, done);
+      } else {
+        // A close, a defaults revision or a Tcl command sees every previous
+        // query completed. Later reads wait for this mutation to finish.
+        tools = reads.size ? Promise.all([tools, ...reads]).then(run) : tools.then(run);
+        reads.clear();
+      }
       continue;
-    } else response.error = { code: -32601, message: "Method not found" };
+    }
+    const response = await dispatchMcp(service, request, new AbortController().signal);
     process.stdout.write(JSON.stringify(response) + "\n");
   }
-  await tools;
+  await Promise.all([tools, ...reads]);
 }

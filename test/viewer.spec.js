@@ -6,9 +6,7 @@
 async function clickTool(page,selector){const target=page.locator(selector),parent=target.locator('xpath=ancestor::details[contains(@class,"toolMenu")]');if(await parent.count()&&!await parent.evaluate(e=>e.open)){await parent.locator('summary').click();}await target.click();}
 const {test,expect}=require('@playwright/test');
 const fs=require('node:fs');const path=require('node:path');const {Backend}=require('../dist/backend');
-test("live samples publish the current view without marking it as a project edit", async ({ page }) => {
-  const original = { id: "1", scope: "tb", name: "clk", width: 1, supported: true };
-  const later = { id: "2", scope: "tb", name: "data", width: 4, supported: true };
+async function observeProjectStates(page) {
   await page.addInitScript(() => {
     window.projectStates = [];
     window.acquireVsCodeApi = () => ({
@@ -31,6 +29,61 @@ test("live samples publish the current view without marking it as a project edit
   const send = data => page.evaluate(data => window.dispatchEvent(new MessageEvent("message", { data })), data);
   const states = () => page.evaluate(() => window.projectStates);
   await page.goto("http://wave.test/");
+  return { send, states };
+}
+
+test("MCP waveform overlays preserve pending edits and stay transient on ordinary recordings", async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 600 });
+  const { send, states } = await observeProjectStates(page);
+  const clk = { id: "1", scope: "tb", name: "clk", width: 1, supported: true };
+  await send({
+    type: "metadata", start: "0", end: "500", scale: "1 ns", total: 1,
+    title: "clock.fst", backend: "rust-fst", signals: [clk],
+  });
+  await send({
+    type: "ui", action: "managedView", id: 1,
+    payload: { owner: "session", rows: [{ ...clk, rowId: "session:1", managedPath: "tb.clk" }], cursor: 30, window: { start: 10, end: 60 } },
+  });
+  const catalog = page.locator("main > aside");
+  const toggle = page.locator("#managedCatalog");
+  await expect(catalog).toBeHidden();
+  await expect(toggle).toBeVisible();
+  expect((await page.locator("#plot").boundingBox()).width).toBeGreaterThan(185);
+  await toggle.click();
+  await expect(catalog).toBeVisible();
+  await toggle.click();
+  await expect(catalog).toBeHidden();
+  await page.setViewportSize({ width: 1024, height: 600 });
+  await expect(catalog).toBeVisible();
+  await expect(toggle).toBeHidden();
+  await page.setViewportSize({ width: 420, height: 600 });
+  await expect(catalog).toBeHidden();
+  expect((await states()).filter(message => !message.baseline)).toMatchObject([
+    { transient: true, view: { start: 10, end: 60, cursorA: 30, chosen: [{ name: "clk" }] } },
+  ]);
+  await page.evaluate(() => {
+    const radix = document.querySelector("#radix");
+    for (const value of ["bin", "unsigned"]) {
+      radix.value = value;
+      radix.dispatchEvent(new Event("change"));
+    }
+    window.dispatchEvent(new MessageEvent("message", { data: {
+      type: "ui", action: "managedView", id: 2, payload: { owner: "session", rows: [] },
+    } }));
+  });
+  expect((await states()).slice(-3)).toMatchObject([
+    { transient: false, view: { radix: "bin" } },
+    { transient: false, view: { radix: "unsigned", chosen: [{ name: "clk" }] } },
+    { transient: true, view: { radix: "unsigned", chosen: [] } },
+  ]);
+  await expect(catalog).toBeVisible();
+  await expect(toggle).toBeHidden();
+});
+
+test("live samples publish the current view without marking it as a project edit", async ({ page }) => {
+  const original = { id: "1", scope: "tb", name: "clk", width: 1, supported: true };
+  const later = { id: "2", scope: "tb", name: "data", width: 4, supported: true };
+  const { send, states } = await observeProjectStates(page);
   await send({
     type: "metadata", start: "0", end: "0", scale: "1 ns", total: 1,
     title: "Live Simulation.vcd", backend: "rust-vcd", live: true, signals: [original],
