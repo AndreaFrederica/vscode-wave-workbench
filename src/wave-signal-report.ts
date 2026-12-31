@@ -58,6 +58,11 @@ export type TraceReportPaths = {
   timing?: string;
   upstream?: string;
   downstream?: string;
+  openGapCounts?: {
+    timing?: Record<string, number>;
+    upstream?: Record<string, number>;
+    downstream?: Record<string, number>;
+  };
   graphs: Pick<TraceGraphs, "pathCandidates" | "previewPath">;
 };
 
@@ -761,6 +766,10 @@ function scopeReport(
     ]);
     if (reasons.size)
       notes.push(`- ${name} · ${[...reasons].map(inline).join(", ")}`);
+    if (part.graphSnapshot.openGapCounts) {
+      const counts = Object.entries(part.graphSnapshot.openGapCounts);
+      notes.push(`- ${name} · ${counts.map(([reason, count]) => `${count} × ${inline(reason)}`).join(", ")}`);
+    }
     if (timing)
       for (const note of timeZeroGapNotes(metadata.gapSummary))
         notes.push(`- ${name} · ${note}`);

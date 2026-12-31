@@ -1891,18 +1891,20 @@ test('long trace paths open at the root and keep the node menu across changes in
   const messages = [];
   await page.exposeFunction('bridge', message => messages.push(message));
   await openSchematic(page);
-  await page.evaluate(() => {
+  const draw = initialSelection => page.evaluate(initialSelection => {
     const nodes = Array.from({length: 49}, (_, index) => ({
       id: `node-${index}`, label: `stage_${index}`, instance: 'tb.dut',
       kind: index % 2 ? 'logic' : 'signal', wave: index % 2 === 0, source: true,
       detail: index === 2 ? 'tick 9 · ' + 'branch entry #1234 · '.repeat(40) : `tick ${index}`,
     }));
+    if (initialSelection) nodes.at(-1).kind = 'gap';
     const edges = nodes.slice(1).map((node, index) => ({from: node.id, to: nodes[index].id}));
     window.dispatchEvent(new MessageEvent('message', {data: {
       type: 'schematic', traceSnapshot: true, title: 'Trace path · ' + 'tb.dut.'.repeat(12) + 'stage_0 @445000', revision: 12,
-      graph: {root: nodes[0].id, nodes, edges, partial: true},
+      graph: {root: nodes[0].id, initialSelection, nodes, edges, partial: true},
     }}));
-  });
+  }, initialSelection);
+  await draw();
   const root = page.locator('.node.root');
   await expect(root).toBeInViewport();
   const height = (await root.boundingBox()).height;
@@ -1938,6 +1940,14 @@ test('long trace paths open at the root and keep the node menu across changes in
   await expect(page.locator('#selected')).toHaveText('stage_1 · tick 1');
   await page.getByRole('menuitem', {name: '查看源码'}).click();
   await expect.poll(() => messages.at(-1)).toEqual({type: 'source', id: 'node-1', revision: 12});
+  await draw('node-48');
+  await expect(page.locator('.node.selected')).toHaveAttribute('aria-label', 'stage_48');
+  await expect(page.locator('.node.selected')).toBeInViewport();
+  await expect(root).toHaveAttribute('aria-label', 'stage_0');
+  await locate.selectOption('node-0');
+  await expect(root).toBeInViewport();
+  await locate.selectOption('node-48');
+  await expect(page.locator('.node.selected')).toBeInViewport();
 });
 
 test('local RTL schematic lays out data and control and dispatches cross-probe actions', async ({page}) => {

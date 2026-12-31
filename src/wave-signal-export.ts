@@ -283,7 +283,7 @@ export async function exportSignalReport<T extends Partial<SignalReport>>(
       }
     }
     const report = await saveMarkdown(name, reportText(graphSnapshot));
-    return { ...summary, data, ...report, diagrams: sources, ...(paths && { paths }) };
+    return { ...summary, openGapCounts: graphSnapshot.openGapCounts, data, ...report, diagrams: sources, ...(paths && { paths }) };
   }
 
   function* xReport(name: string, evidence: SignalXPreview, sources: string[]) {

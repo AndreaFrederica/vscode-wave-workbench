@@ -54,5 +54,6 @@ export interface SchematicGraph {
   };
   root: string;
   roots?: string[];
+  initialSelection?: string;
   partial: boolean;
 }

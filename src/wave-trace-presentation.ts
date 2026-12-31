@@ -11,6 +11,7 @@ import { contentionTitle, traceBitSchematic, traceSchematic, traceTimeSchematic 
 import type { staticBitPaths } from "./rtl-static-bit-path";
 import type { staticTracePaths } from "./rtl-static-path";
 import type { traceGraphPaths } from "./rtl-trace-path";
+import type { OpenGap } from "./rtl-trace-open-gaps";
 import { findSignal } from "./signal-lookup";
 import { key } from "./shared/signals";
 import { parseWaveTick, waveTick } from "./shared/wave-tick";
@@ -56,7 +57,7 @@ type PathSelection =
 
 // A focused graph must keep the entire route. Never cut off its upstream end
 // to fit the Webview, or turn an unrelated gap into another input on the route.
-export function presentTracePath(selection: PathSelection, waveform?: string) {
+export function presentTracePath(selection: PathSelection, waveform?: string, selectedGap?: OpenGap) {
   const limit = 512;
   const oversized = {
     schematicOmitted: `Path exceeds the ${limit}-node or ${2 * limit}-edge diagram budget. Use fewer endpoints or shortest mode.`,
@@ -71,8 +72,13 @@ export function presentTracePath(selection: PathSelection, waveform?: string) {
     if (time.nodes.length > limit || time.edges.length > 2 * limit) return oversized;
     // A continuation can join its own anchor thousands of times. The
     // report keeps every reference, but those joins draw no connection.
-    const gaps = time.gaps.filter((gap) => gap.status === "joined" &&
-      (gap.target !== undefined || (gap.anchor !== undefined && gap.anchor !== gap.source)));
+    const gaps = time.gaps.filter((gap) => {
+      if (gap.status === "joined")
+        return gap.target !== undefined || (gap.anchor !== undefined && gap.anchor !== gap.source);
+      // Segment-local gap IDs survive path selection even when node IDs change.
+      return selectedGap && "segment" in selectedGap &&
+        gap.segment === selectedGap.segment && gap.gap === selectedGap.gap;
+    });
     if (time.edges.length + gaps.length > 2 * limit) return oversized;
     diagram = traceTimeSchematic(undefined, { ...time, gaps });
     diagram.graph.partial ||= time.gaps.some((gap) => gap.status !== "joined");
@@ -85,7 +91,9 @@ export function presentTracePath(selection: PathSelection, waveform?: string) {
         return oversized;
       diagram = traceBitSchematic(selection.result);
     } else {
-      diagram = traceSchematic(trace);
+      diagram = traceSchematic(trace, selectedGap && {
+        gap: selectedGap, direction: selection.direction,
+      });
     }
     for (const node of diagram.graph.nodes) {
       if (node.kind === "signal" && node.wave === undefined)
@@ -94,6 +102,7 @@ export function presentTracePath(selection: PathSelection, waveform?: string) {
   }
   const { graph, locations } = diagram;
   if (graph.nodes.length > limit || graph.edges.length > 2 * limit) return oversized;
+  if (selectedGap) graph.initialSelection = graph.nodes.find((node) => node.kind === "gap")?.id;
   graph.partial ||= selection.result.paths.some((path) => path.status !== "found");
   const root = graph.nodes.find((node) => node.id === graph.root)!;
   const direction = selection.kind === "temporal" ? "drivers" : selection.direction;

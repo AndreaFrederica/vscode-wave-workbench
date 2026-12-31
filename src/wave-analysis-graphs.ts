@@ -25,6 +25,7 @@ import {
   type StaticPathGraph,
 } from "./rtl-static-path";
 import { createSignalLinks, staticEvidencePages, type StaticSignalLookup } from "./rtl-static-evidence";
+import { gapNote, openGapAt, openGapCounts, openGapPage, type OpenGapIndex } from "./rtl-trace-open-gaps";
 import {
   appendContinuationReport,
   automaticTraceContinuationLimit,
@@ -248,6 +249,7 @@ export function createTraceStorage(options?: { linkSignals: boolean }) {
     {
       sections: GraphSections;
       reportCursors?: readonly string[];
+      openGaps?: OpenGapIndex;
       waveform?: string;
       temporal?: Parameters<typeof traceGraphPaths>[0];
       evidence?: ReturnType<typeof temporalEvidencePages>;
@@ -265,13 +267,15 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
   const { retained, graphs } = storage;
   const link = directory ? reportSourceLinks(directory) : undefined;
   function trim() {
-    // Time nodes refer to sibling Driver/Load IDs. Keep the last four
-    // snapshots, plus any siblings at the eviction boundary (at most two).
-    while (graphs.size > 4) {
-      const [cursor, graph] = graphs.entries().next().value!;
-      const oldest = graph.reportCursors ?? [cursor];
-      if (graphs.size - oldest.length < 4) break;
-      for (const key of oldest) graphs.delete(key);
+    // A three-direction report is one entry, so inspecting it twice still
+    // leaves both focused paths available. Bound the total graph count too.
+    if (graphs.size > 4) {
+      const entries = new Set([...graphs].map(([cursor, graph]) => graph.reportCursors ?? [cursor]));
+      for (const cursors of entries) {
+        if (entries.size <= 4 && graphs.size <= 6) break;
+        for (const key of cursors) graphs.delete(key);
+        entries.delete(cursors);
+      }
     }
     if (retained.size <= 4) return;
     const idle = [...retained].filter(([, entry]) => !entry.busy);
@@ -282,6 +286,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
     // the immutable graph without replaying any signal or changing its IDs.
     for (const graph of graphs.values()) {
       graph.evidence = undefined;
+      graph.openGaps = undefined;
       if (graph.staticTrace) graph.staticTrace.evidence = undefined;
     }
   }
@@ -348,6 +353,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
       graphCursor,
       kind: snapshot.kind,
       metadata: snapshot.metadata,
+      openGapCounts: openGapCounts(snapshot),
       sections: Object.fromEntries(
         Object.entries(sections).map(([name, items]) => [name, items.length]),
       ),
@@ -514,10 +520,14 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
     if (args.nodeId !== undefined && section !== "inputs" && section !== "consumers" && section !== "gaps")
       throw Error("nodeId applies only to the inputs, consumers and gaps sections.");
     if (name === "wave_trace_graph_page") {
-      if (section === "pathCandidates")
+      if (args.gapReason !== undefined && section !== "openGaps")
+        throw Error("gapReason applies only to openGaps.");
+      if (args.endpointsOnly !== undefined && section !== "pathCandidates")
+        throw Error("endpointsOnly applies only to pathCandidates.");
+      if (section === "pathCandidates" || section === "openGaps")
         return pathCandidates(String(args.graphCursor), args, operation);
-      if (args.signalFilter !== undefined || args.tick !== undefined || args.endpointsOnly !== undefined)
-        throw Error("signalFilter, tick and endpointsOnly apply only to pathCandidates.");
+      if (args.signalFilter !== undefined || args.tick !== undefined)
+        throw Error("signalFilter and tick apply only to pathCandidates and openGaps.");
     }
     if (name !== "wave_trace_graph_page" || (section !== "report" && section !== "mermaid"))
       return queryGraph(name, args, operation);
@@ -561,6 +571,10 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
       throw Error("Use a decimal tick for the path search.");
     const tick = typeof args.tick === "string" ? BigInt(args.tick).toString() : undefined;
     const filter = String(args.signalFilter ?? "").trim().toLowerCase();
+    if (args.section === "openGaps") {
+      const page = await openGapPage(graph, args, filter, tick, operation);
+      return { graphCursor, section: "openGaps" as const, ...page };
+    }
     const endpoints = args.endpointsOnly === true ? timingEvidence(graphCursor, operation).endpoints : undefined;
     const count = endpoints?.length ?? events?.length ?? signals!.length;
     const matches: number[] = [];
@@ -594,23 +608,26 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
         };
       },
     }, Number(args.offset ?? 0), Number(args.limit ?? 64));
-    return { graphCursor, section: "pathCandidates", ...page };
+    return { graphCursor, section: "pathCandidates" as const, ...page };
   }
 
   // Interactive inspection must not evict the other directions of the report
   // by inserting a new snapshot on every click.
-  function previewPath(graphCursor: string, nodeId: number, operation: AbortSignal) {
+  function previewPath(graphCursor: string, nodeId: number, operation: AbortSignal, gapOffset?: number) {
     operation.throwIfAborted();
-    const { staticTrace, temporal, waveform, evidence } = getGraph(graphCursor);
+    const graph = getGraph(graphCursor);
+    const { staticTrace, temporal, waveform, evidence } = graph;
+    const gap = gapOffset === undefined ? undefined : openGapAt(graph, gapOffset);
+    if (gap && gap.nodeId !== nodeId) throw Error("The selected gap does not belong to this node.");
     if (temporal) {
       const result = evidence?.selectPaths([nodeId], operation) ??
         traceGraphPaths(temporal, [nodeId], operation);
-      return presentTracePath({ kind: "temporal", result }, waveform);
+      return presentTracePath({ kind: "temporal", result }, waveform, gap);
     }
     if (!staticTrace || staticTrace.bitEdges) throw Error("Select a static or timing report graph.");
-    const { graph, direction } = staticTrace;
-    const result = staticTracePaths(graph, direction, [nodeId], [], "shortest", operation);
-    return presentTracePath({ kind: "static", direction, result }, waveform);
+    const { direction } = staticTrace;
+    const result = staticTracePaths(staticTrace.graph, direction, [nodeId], [], "shortest", operation);
+    return presentTracePath({ kind: "static", direction, result }, waveform, gap);
   }
 
   function queryGraph(
@@ -625,8 +642,15 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
       const mode = args.mode === "all" ? "all" : "shortest";
       const { waveform } = graph;
       const schematic = args.schematic === true || args.show === true;
-      const ids = (args.nodeIds as number[] | undefined) ?? [];
+      let ids = (args.nodeIds as number[] | undefined) ?? [];
       const selectors = (args.nodeSelectors as unknown[] | undefined) ?? [];
+      const gap = args.gapOffset === undefined ? undefined : openGapAt(graph, args.gapOffset as number);
+      const note = gap && gapNote(gap, directory);
+      if (gap) {
+        if (ids.length || selectors.length) throw Error("Use gapOffset alone to select a gap path.");
+        if (gap.nodeId === undefined) throw Error("This gap has no trace node to follow.");
+        ids = [gap.nodeId];
+      }
       if (graph.staticTrace) {
         if (graph.staticTrace.bitEdges)
           throw Error("Use the parent static graph to select another bit path.");
@@ -680,7 +704,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
           waveform,
           staticTrace: { graph: focused, direction, bitExpressions },
           mermaid: () => mergedStaticMermaid(focused),
-          report: (pages) => staticPathReport(selection, direction, pages(), directory),
+          report: (pages) => staticPathReport(selection, direction, pages(), directory, note),
         });
         return {
           graphSnapshot,
@@ -688,7 +712,8 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
           mode,
           direction,
           pathScope: "declaration",
-          ...(schematic && presentTracePath({ kind: "static", result: selection, direction }, waveform)),
+          ...(gap && { selectedGap: gap }),
+          ...(schematic && presentTracePath({ kind: "static", result: selection, direction }, waveform, gap)),
           ...(selection.matches.length ? { matches: selection.matches } : {}),
         };
       }
@@ -713,13 +738,14 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
         waveform,
         temporal: focused,
         mermaid: () => combinedTemporalMermaidPages(focused),
-        report: (pages) => tracePathReport(selection, pages(), directory),
+        report: (pages) => tracePathReport(selection, pages(), directory, note),
       });
       return {
         graphSnapshot,
         paths,
         mode: selection.mode,
-        ...(schematic && presentTracePath({ kind: "temporal", result: selection }, waveform)),
+        ...(gap && { selectedGap: gap }),
+        ...(schematic && presentTracePath({ kind: "temporal", result: selection }, waveform, gap)),
         ...(matches.length ? { matches } : {}),
       };
     }

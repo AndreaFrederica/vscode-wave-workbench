@@ -197,6 +197,7 @@ export function staticPathReport(
   direction: TraceDirection,
   pages: Iterable<string>,
   workspace?: string,
+  selectedGap?: string,
 ) {
   const code = (value: string) => "`" + value.replace(/[`\r\n]/g, " ") + "`";
   const { graph, names, paths } = result;
@@ -204,6 +205,7 @@ export function staticPathReport(
   return [
     "# Static RTL dependency paths",
     "",
+    ...(selectedGap ? [selectedGap, ""] : []),
     "Direction · " +
       direction +
       " · Root · " +

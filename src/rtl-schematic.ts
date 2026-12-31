@@ -19,9 +19,11 @@ import {
   wordWriteLabel,
   type mergeTemporalContinuationGraph,
   type StaticTraceDiagram,
+  type TraceDirection,
   type VideTrace,
 } from "./rtl-trace";
 import type { staticBitPaths } from "./rtl-static-bit-path";
+import type { OpenGap } from "./rtl-trace-open-gaps";
 import type { SchematicGraph } from "./shared/schematic";
 import { driveLabel, inputDelayLabel, type DriverDelta, type DriverInput, type SwitchInput } from "./trace-driver-changes";
 
@@ -229,6 +231,7 @@ export function traceSchematic(
     gaps?: readonly unknown[];
     status?: string;
   },
+  boundary?: { gap: OpenGap; direction: TraceDirection },
 ) {
   const signalId = (id: number) => "signal-" + id;
   const graph: SchematicGraph = {
@@ -308,6 +311,22 @@ export function traceSchematic(
       if (signalNodes.has(signalId(target)))
         graph.edges.push({ from: id, to: signalId(target) });
   });
+  if (boundary && boundary.gap.nodeId !== undefined) {
+    const { gap, direction } = boundary;
+    const node = boundary.gap.nodeId;
+    const id = "gap-" + gap.gapOffset;
+    const line = gap.location ? ` · L${gap.location.range.start.line + 1}` : "";
+    graph.nodes.push({
+      id, kind: "gap", instance: instances.get(node), source: !!gap.location,
+      label: gap.detail + line, detail: `${gap.signal} · ${gap.reason}`,
+    });
+    if (gap.location) locations.set(id, gap.location);
+    const signal = signalId(node);
+    graph.edges.push(direction === "loads"
+      ? { from: signal, to: id, control: true }
+      : { from: id, to: signal, control: true });
+    graph.partial = true;
+  }
   return { graph, locations, signalNodes };
 }
 

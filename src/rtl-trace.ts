@@ -1474,6 +1474,14 @@ export function temporalMermaidPages(
   return graph.pages();
 }
 
+export const staticGapLabels: Record<string, string> = {
+  unresolvedRuntimeInput: "Runtime input",
+  unresolvedProceduralLoop: "Procedural loop",
+  unresolvedProceduralTiming: "Procedural timing",
+  unresolvedVirtualInterfaceBinding: "Virtual interface access",
+  unresolvedUpdateEvaluation: "Increment or decrement",
+};
+
 export const temporalGapLabels: Record<TemporalGap["reason"], string> = {
   unmapped: "No waveform binding",
   enumValueUnavailable: "RTL enum value could not be confirmed",
@@ -4159,16 +4167,9 @@ export function traceReport(
     );
   }
   const traceSites = new Set<string>();
-  const siteLabels: Record<string, string> = {
-    unresolvedRuntimeInput: "Runtime input",
-    unresolvedProceduralLoop: "Procedural loop",
-    unresolvedProceduralTiming: "Procedural timing",
-    unresolvedVirtualInterfaceBinding: "Virtual interface access",
-    unresolvedUpdateEvaluation: "Increment or decrement",
-  };
   for (const { reason, location } of trace.frontier) {
     if (!location) continue;
-    const label = siteLabels[reason];
+    const label = staticGapLabels[reason];
     if (label)
       traceSites.add("- " + label + " · " + site(location));
   }

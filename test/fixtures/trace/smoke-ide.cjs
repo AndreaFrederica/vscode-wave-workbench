@@ -284,6 +284,17 @@ async function run(workspace) {
     assert(gaps.every(gap => gap.target === root || gap.anchor === root));
     const upstream = overview.upstream.graphSnapshot;
     const downstream = overview.downstream.graphSnapshot;
+    for (const snapshot of [overview.timing.graphSnapshot, upstream, downstream]) {
+      const query = { graphCursor: snapshot.graphCursor, section: "openGaps", limit: 16 };
+      const page = await call("wave_trace_graph_page", query);
+      const tcl = await call("wave_tcl", {
+        waveform, script: `waveTool wave_trace_graph_page {${JSON.stringify(query)}}`,
+      });
+      assert.deepEqual(JSON.parse(tcl.result), page);
+      assert.equal(page.total, snapshot.sections.gaps - (snapshot.metadata.gapSummary?.joined ?? 0));
+      assert.equal(page.total, Object.values(snapshot.openGapCounts ?? {}).reduce((sum, n) => sum + n, 0));
+      assert(page.items.every(item => item.status !== "joined" && snapshot.openGapCounts[item.reason] > 0));
+    }
     const staticInputs = await near(upstream.metadata.root, "inputs", upstream.graphCursor);
     const grantRead = staticInputs.find(step => step.sourceSignal?.endsWith(".grant"));
     assert(grantRead?.sites.some(site => site.line === 47));
@@ -345,6 +356,16 @@ async function run(workspace) {
     });
     const direction = extension === "fst" ? "timing" : "upstream";
     assert(first[direction].continuation.remaining > 0);
+    const gapCursor = first[direction].graphSnapshot.graphCursor;
+    const pending = await call("wave_trace_graph_page", { graphCursor: gapCursor, section: "openGaps" });
+    const gap = pending.items.find(row => row.nodeId !== undefined);
+    assert(gap);
+    const selected = await call("wave_trace_graph_path", {
+      graphCursor: gapCursor, gapOffset: gap.gapOffset, schematic: true,
+    });
+    assert.deepEqual(selected.selectedGap, gap);
+    assert.equal(selected.schematic.graph.partial, true);
+    assert(selected.schematic.graph.nodes.some(node => node.kind === "gap"));
     assert.match(first[direction].continuationCursor, /^\d+\.[a-f0-9-]{36}$/);
     const continued = await call("wave_trace_resume", {
       continuationCursor: first[direction].continuationCursor,

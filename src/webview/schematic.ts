@@ -1107,8 +1107,9 @@ async function render(
 
   const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
   const roots = new Set(graph.roots ?? [graph.root]);
+  const initial = view?.selected ?? graph.initialSelection ?? graph.root;
   const stops = traceSnapshot && !moduleMode
-    ? graph.nodes.filter((node) => node.kind === "signal" || node.kind === "constant")
+    ? graph.nodes.filter((node) => node.kind === "signal" || node.kind === "constant" || node.id === graph.initialSelection)
     : [];
   locate.hidden = stops.length < 4;
   locate.replaceChildren();
@@ -1278,16 +1279,16 @@ async function render(
   };
   if (large) {
     redrawTrace = renderDenseGraph(layout, graph, createNode);
-    const rootNode = nodes.get(view?.selected ?? graph.root);
-    if (rootNode) {
-      selected = rootNode;
-      selectedLabel.textContent = [rootNode.label, rootNode.detail]
+    const initialNode = nodes.get(initial);
+    if (initialNode) {
+      selected = initialNode;
+      selectedLabel.textContent = [initialNode.label, initialNode.detail]
         .filter(Boolean)
         .join(" · ");
     }
     zoom = 0.8;
     const root =
-      layout.children?.find(({ id }) => id === graph.root) ??
+      layout.children?.find(({ id }) => id === initial) ??
       (moduleMode
         ? (layout.children?.find(
             ({ id }) => nodes.get(id)?.kind === "register",
@@ -1305,11 +1306,11 @@ async function render(
     for (const box of layout.children ?? []) {
       const element = createNode(box);
       diagram.append(element);
-      if (box.id === (view?.selected ?? graph.root))
+      if (box.id === initial)
         select(nodes.get(box.id)!, element);
     }
-    const root = overviewBoxes.find((box) => box.id === graph.root);
-    if (traceSnapshot && !view && root && fitZoom() < 0.5) focusBox(root);
+    const focus = overviewBoxes.find((box) => box.id === initial);
+    if (traceSnapshot && !view && focus && fitZoom() < 0.5) focusBox(focus);
     else fit();
   }
   if (

@@ -806,6 +806,7 @@ export function tracePathReport(
   { graph, mode, paths }: ReturnType<typeof traceGraphPaths>,
   pages: Iterable<string>,
   workspace?: string,
+  selectedGap?: string,
 ) {
   const code = (value: string) => "`" + value.replace(/[`\r\n]/g, " ") + "`";
   function writerLines(writer: RecordedWriter, segment?: number) {
@@ -863,6 +864,7 @@ export function tracePathReport(
   return [
     "# Selected time graph paths",
     "",
+    ...(selectedGap ? [selectedGap, ""] : []),
     ...(mode === "all"
       ? [
           "Every recorded branch from the selected nodes to a traced root is included. The hop counts describe the shortest routes.",

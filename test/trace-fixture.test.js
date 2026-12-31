@@ -20,6 +20,7 @@ const { parseAssertionExpression } = require("../dist/assertion-expression");
 const { packedDependencies, packedIndexAnalysis } = require("../dist/rtl-trace-bits");
 
 const { staticGraphSnapshot, temporalGraphSnapshot, traceGraphPage } = require("../dist/rtl-trace-graph-page");
+const { summarizeTemporalGaps } = require("../dist/rtl-trace-gaps");
 const { createTraceGraphs, createTraceStorage } = require("../dist/wave-analysis-graphs");
 const { createTraceJobs } = require("../dist/wave-trace-jobs");
 const { exportSignalReport } = require("../dist/wave-signal-export");
@@ -1164,6 +1165,39 @@ test("report search preserves time node IDs, callback order and evidence offsets
   await assert.rejects(read("pathCandidates", { tick: Number(tick) }), /decimal tick/);
 });
 
+test("open static gaps retain non-contiguous signal IDs, direction and the exact unresolved RTL site", async () => {
+  const graphs = createTraceGraphs();
+  const signal = new AbortController().signal;
+  const location = { uri: "file:///dut.sv", range: { start: { line: 20, character: 8 } } };
+  const reason = "unresolvedProceduralLoop";
+  for (const direction of ["drivers", "loads"]) {
+    const graph = {
+      root: 9, signals: [{ id: 9, instance: "tb.dut", name: "q" }], assignments: [], feedbackEdges: [],
+      gaps: [{ signal: 9, reason, locations: [location], stops: [] }],
+    };
+    const snapshot = graphs.saveGraph(staticGraphSnapshot(graph), {
+      staticTrace: { graph, direction }, mermaid: () => [], report: () => [],
+    });
+    assert.deepEqual(snapshot.openGapCounts, { [reason]: 1 });
+    const graphCursor = snapshot.graphCursor;
+    const page = await graphs.readGraph("wave_trace_graph_page", {
+      graphCursor, section: "openGaps", gapReason: reason, signalFilter: "DUT.q",
+    }, signal);
+    assert.equal(page.items[0].nodeId, 9);
+    const result = await graphs.readGraph("wave_trace_graph_path", {
+      graphCursor, gapOffset: page.items[0].gapOffset, schematic: true,
+    }, signal);
+    assert.deepEqual(result.selectedGap, page.items[0]);
+    const { graph: diagram, locations } = result.schematic;
+    assert.equal(diagram.partial, true);
+    assert.equal(diagram.initialSelection, "gap-0");
+    assert.deepEqual(locations, [["gap-0", location]]);
+    const edge = diagram.edges[0];
+    assert.deepEqual([edge.from, edge.to], direction === "drivers" ? ["gap-0", "signal-9"] : ["signal-9", "gap-0"]);
+    assert.deepEqual(result.schematic, graphs.previewPath(graphCursor, 9, signal, 0).schematic);
+  }
+});
+
 test("paging the last static direction keeps a report's time and static cursors together across jobs", async () => {
   const storage = createTraceStorage();
   const session = createTraceGraphs(storage);
@@ -1214,6 +1248,14 @@ test("paging the last static direction keeps a report's time and static cursors 
     session.saveGraph({ kind: "static", metadata: {}, sections: {} }, { mermaid: () => [], report: () => [] });
   assert.equal(storage.graphs.size, 4);
   for (const cursor of third) await assert.rejects(read(cursor, "pathCandidates"), /unavailable/);
+  const report = publish("14");
+  const paths = [];
+  for (const cursor of [report[1], report[1], report[2]]) {
+    const result = await session.readGraph("wave_trace_graph_path", { graphCursor: cursor, nodeIds: [0] }, operation);
+    paths.push(result.graphSnapshot.graphCursor);
+  }
+  assert.equal(storage.graphs.size, 6);
+  for (const cursor of [...paths, ...report]) assert.equal((await read(cursor, "pathCandidates")).total, 1);
 });
 
 test("path export follows joined gaps and retains original evidence through cycles", () => {
@@ -2704,7 +2746,9 @@ test("time node pages and offline links retain alternate inputs, feedback and ga
   const graphs = createTraceGraphs();
   const graph = {
     roots: [0],
+    coverage: { status: "partial", reasons: ["missingObservations"] },
     nodes: ["out", "enable", "data", "shared"].map((signal, id) => ({
+      sources: [{ segment: 0, node: id }],
       signal, point: { tick: String(10 - id), value: String(id % 2), valueChangeOrdinal: 21 - id },
     })),
     edges: [
@@ -2723,9 +2767,9 @@ test("time node pages and offline links retain alternate inputs, feedback and ga
           branchEntry: { line: 16, column: 4, tick: "8" }, recordedCommitOrdinal: 41,
         } } },
       },
-      { status: "pending", target: 2, anchor: 2, signal: "tb.next", segment: 0,
+      { status: "pending", target: 2, anchor: 2, signal: "tb.next", segment: 0, gap: 17,
         evidence: { reason: "staticBudget", tick: "8" } },
-      { status: "unresolved", target: 2, signal: "tb.unobserved", segment: 0, evidence: {
+      { status: "unresolved", target: 2, signal: "tb.unobserved", segment: 0, gap: 18, evidence: {
         reason: "unmapped", tick: "7", use: { target: 2, kind: "data", assignment: 0 },
         staticDrivers: { assignments: [1, 2], total: 3, partial: true },
       } },
@@ -2735,12 +2779,43 @@ test("time node pages and offline links retain alternate inputs, feedback and ga
       id, { kind: "blocking", location: { uri: "file:///branch.sv", range: { start: { line: 20 + id } } } },
     ]))],
   };
+  graph.gapSummary = summarizeTemporalGaps(graph.gaps, graph.nodes);
   const graphSnapshot = graphs.saveGraph(temporalGraphSnapshot(graph), {
     temporal: graph, mermaid: () => [], report: () => ["Timing"],
   });
   const signal = new AbortController().signal;
   const read = (section, nodeId, options = {}) => graphs.readGraph("wave_trace_graph_page",
     { graphCursor: graphSnapshot.graphCursor, section, nodeId, ...options }, signal);
+  assert.deepEqual(graphSnapshot.openGapCounts, { staticBudget: 1, unmapped: 1 });
+  const open = await read("openGaps", undefined, { limit: 1 });
+  assert.equal(open.total, 2);
+  assert.equal(open.items[0].gapOffset, 1);
+  const filtered = await read("openGaps", undefined, { signalFilter: "UNOBS", tick: "007", gapReason: "unmapped" });
+  assert.deepEqual(filtered.items, (await read("openGaps", undefined, { offset: open.nextOffset })).items);
+  const [boundary] = filtered.items;
+  assert.equal(boundary.gapOffset, 2);
+  assert.equal(boundary.nodeId, 2);
+  assert.equal(boundary.attachedSignal, "data");
+  assert.equal(boundary.attachedTick, "8");
+  assert.equal((await read("openGaps", undefined, { tick: "8", gapReason: "unmapped" })).total, 0);
+  await assert.rejects(read("gaps", undefined, { gapReason: "unmapped" }), /openGaps/);
+  const selectGap = (gapOffset, fields) => graphs.readGraph("wave_trace_graph_path", {
+    graphCursor: graphSnapshot.graphCursor, gapOffset, schematic: true, ...fields,
+  }, signal);
+  await assert.rejects(selectGap(0), /open gap/);
+  await assert.rejects(selectGap(2, { nodeIds: [2] }), /gapOffset alone/);
+  await assert.rejects(selectGap(-1), /gapOffset/);
+  const selected = await selectGap(2);
+  assert.deepEqual(selected.selectedGap, boundary);
+  assert.deepEqual(selected.schematic.graph.nodes.filter(n => n.kind === "gap").map(n => n.label), ["tb.unobserved"]);
+  assert.equal(selected.schematic.graph.initialSelection, selected.schematic.graph.nodes.find(n => n.kind === "gap").id);
+  const selectedReport = await graphs.readGraph("wave_trace_graph_page", {
+    graphCursor: selected.graphSnapshot.graphCursor, section: "report",
+  }, signal);
+  assert.match(selectedReport.items[0], /Selected gap 2.*tb\.unobserved @7.*target.*data @8/);
+  graphs.releaseIndexes();
+  assert.deepEqual(await read("openGaps", undefined, { gapReason: "unmapped" }), filtered);
+  assert.deepEqual(graphs.previewPath(graphSnapshot.graphCursor, 2, signal, 2).schematic, selected.schematic);
   const first = await read("inputs", 2, { limit: 2 });
   assert.equal(first.total, 3);
   assert.equal(first.nextOffset, 2);

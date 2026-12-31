@@ -1487,6 +1487,7 @@ export const toolDefinitions = [
           "pathCandidates",
           "evidencePaths",
           "gaps",
+          "openGaps",
           "xCauses",
           "xGaps",
           "xDriverChanges",
@@ -1507,11 +1508,15 @@ export const toolDefinitions = [
       },
       signalFilter: {
         type: "string",
-        description: "For pathCandidates, match a case-insensitive substring of the RTL or waveform path. Use the returned nodeId in wave_trace_graph_path.",
+        description: "Match a case-insensitive substring of the RTL or waveform path in pathCandidates, or the missing input or static signal in openGaps.",
       },
       tick: {
         type: "string",
-        description: "For pathCandidates in a timing graph, select events at this exact tick.",
+        description: "Exact event tick in pathCandidates, or the input evidence tick in openGaps. Timing graphs only.",
+      },
+      gapReason: {
+        type: "string",
+        description: "Filter openGaps by a reason from graphSnapshot.openGapCounts. Each row points to the original gaps section via gapOffset. Joined continuations are excluded.",
       },
       endpointsOnly: {
         type: "boolean",
@@ -1524,12 +1529,17 @@ export const toolDefinitions = [
   ),
   tool(
     "wave_trace_graph_path",
-    "Extract paths from selected signals or time nodes to traced roots. Reuse a snapshot to get a schematic, Mermaid or Markdown without tracing the waveform again.",
+    "Extract paths from selected signals, time nodes or an open evidence gap to traced roots. Reuse a snapshot to get a schematic, Mermaid or Markdown without tracing the waveform again.",
     {
       graphCursor: {
         type: "string",
         description:
           "Cursor of a paged RTL trace graph or a previously selected time path.",
+      },
+      gapOffset: {
+        type: "integer",
+        minimum: 0,
+        description: "Use a gapOffset from openGaps alone to follow the attached node. The schematic marks the selected evidence gap.",
       },
       nodeIds: {
         type: "array",

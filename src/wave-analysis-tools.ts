@@ -397,6 +397,11 @@ export function createAnalysisTools<V extends AnalysisView>(
             timing: report.timing?.graphSnapshot?.graphCursor,
             upstream: report.upstream.graphSnapshot?.graphCursor,
             downstream: report.downstream?.graphSnapshot?.graphCursor,
+            openGapCounts: {
+              timing: report.timing?.graphSnapshot?.openGapCounts,
+              upstream: report.upstream.graphSnapshot?.openGapCounts,
+              downstream: report.downstream?.graphSnapshot?.openGapCounts,
+            },
             graphs,
           });
       }
