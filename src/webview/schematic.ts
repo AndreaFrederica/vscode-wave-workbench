@@ -175,7 +175,10 @@ function fit() {
   updateViewport();
 }
 
-new ResizeObserver(updateViewport).observe(scene);
+new ResizeObserver(() => {
+  updateViewport();
+  placeOverview();
+}).observe(scene);
 scene.addEventListener(
   "wheel",
   (event) => {
@@ -247,9 +250,42 @@ for (const eventType of ["click", "dblclick"]) {
   );
 }
 
+// Pick a corner when framing the graph. Keep it fixed while panning, zooming
+// and dragging the viewport on the map, including in the canvas renderer.
+function placeOverview() {
+  if (overview.hidden || overviewDrag || !overviewBoxes.length) return;
+  const width = overview.offsetWidth;
+  const height = overview.offsetHeight;
+  const right = scene.clientWidth - width - 10;
+  const bottom = scene.clientHeight - height - 10;
+  const corners = [
+    { x: right, y: bottom },
+    { x: 10, y: bottom },
+    { x: right, y: 10 },
+    { x: 10, y: 10 },
+  ].map(({ x, y }) => ({ x, y, covered: 0, selection: 0 }));
+  for (const box of overviewBoxes) {
+    const x = (box.x! - origin.x) * zoom;
+    const y = (box.y! - origin.y) * zoom;
+    const x2 = x + box.width! * zoom;
+    const y2 = y + box.height! * zoom;
+    for (const corner of corners) {
+      const dx = Math.min(x2, corner.x + width) - Math.max(x, corner.x);
+      const dy = Math.min(y2, corner.y + height) - Math.max(y, corner.y);
+      if (dx <= 0 || dy <= 0) continue;
+      corner.covered += dx * dy;
+      if (box.id === selected?.id) corner.selection += dx * dy;
+    }
+  }
+  corners.sort((a, b) => a.selection - b.selection || a.covered - b.covered);
+  overview.classList.toggle("left", corners[0].x !== right);
+  overview.classList.toggle("top", corners[0].y !== bottom);
+}
+
 function drawOverview() {
   overviewProjection = undefined;
   if (overview.hidden) return;
+  placeOverview();
   const { clientWidth: width, clientHeight: height } = overview;
   if (width <= 16 || height <= 16) return;
   const scale = Math.min(
@@ -1040,7 +1076,6 @@ async function render(
     overviewToggle.getAttribute("aria-pressed") !== "true";
   overviewDrag = undefined;
   overview.classList.remove("dragging");
-  drawOverview();
 
   const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
   const roots = new Set(graph.roots ?? [graph.root]);
@@ -1236,6 +1271,7 @@ async function render(
     origin = view.origin;
     updateViewport();
   }
+  drawOverview();
   const message = graph.partial
     ? localize("图中含未解析连接")
     : graph.nodes.length
@@ -1252,7 +1288,10 @@ document.querySelector<HTMLButtonElement>("#in")!.onclick = () =>
   scale(zoom * 1.3);
 document.querySelector<HTMLButtonElement>("#out")!.onclick = () =>
   scale(zoom / 1.3);
-document.querySelector<HTMLButtonElement>("#fit")!.onclick = fit;
+document.querySelector<HTMLButtonElement>("#fit")!.onclick = () => {
+  fit();
+  placeOverview();
+};
 source.onclick = () =>
   vscode.postMessage({ type: "source", id: selected?.id, revision });
 wave.onclick = () =>

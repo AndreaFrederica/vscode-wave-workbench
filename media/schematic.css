@@ -44,6 +44,8 @@ header button{flex-shrink:0}
 #diagram{position:relative}
 
 #overview{position:absolute;right:10px;bottom:10px;width:clamp(92px,27%,174px);height:clamp(66px,24%,118px);border:1px solid var(--vscode-contrastBorder,var(--vscode-panel-border,#515e70));border-radius:4px;background:var(--vscode-editor-background,#18212b);overflow:hidden;cursor:crosshair}
+#overview.left{left:10px;right:auto}
+#overview.top{top:10px;bottom:auto}
 #overview:focus-visible{outline:1px solid var(--vscode-focusBorder,#6cf);outline-offset:2px}
 #overview.dragging{cursor:grabbing}
 #overview-map,#overview-overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}

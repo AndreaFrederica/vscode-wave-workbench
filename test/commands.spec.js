@@ -1936,10 +1936,24 @@ test('local RTL schematic lays out data and control and dispatches cross-probe a
   await page.getByRole('button', {name: '适应视图'}).click();
   expect(await viewBox()).toEqual(before);
   const overviewButton = page.getByRole('button', {name: '鸟瞰图'});
+  const map = await overview.boundingBox();
   await overviewButton.click();
   await expect(overview).toBeHidden();
+  // Put the selected signal in the default map corner before showing the map.
+  const root = page.locator('svg .node.root');
+  const box = await root.boundingBox();
+  const x = bounds.x + bounds.width - map.width / 2 - 10;
+  const y = bounds.y + bounds.height - map.height / 2 - 10;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(x, y, {steps: 4});
+  await page.mouse.up();
+  await expect(root).toHaveClass(/selected/);
   await overviewButton.click();
   await expect(overview).toBeVisible();
+  expect(await root.evaluate((node, point) =>
+    node.contains(document.elementFromPoint(point.x, point.y)), {x, y})).toBe(true);
+  await page.getByRole('button', {name: '适应视图'}).click();
   await page.getByRole('button', {name: 'a', exact: true}).click();
   await page.getByRole('button', {name: '查看源码'}).click();
   await page.getByRole('button', {name: '加入波形'}).click();
