@@ -1899,7 +1899,7 @@ test('long trace paths open at the root and keep the node menu across changes in
     }));
     const edges = nodes.slice(1).map((node, index) => ({from: node.id, to: nodes[index].id}));
     window.dispatchEvent(new MessageEvent('message', {data: {
-      type: 'schematic', traceSnapshot: true, title: 'Trace path', revision: 12,
+      type: 'schematic', traceSnapshot: true, title: 'Trace path · ' + 'tb.dut.'.repeat(12) + 'stage_0 @445000', revision: 12,
       graph: {root: nodes[0].id, nodes, edges, partial: true},
     }}));
   });
@@ -1913,8 +1913,27 @@ test('long trace paths open at the root and keep the node menu across changes in
   await locate.selectOption('node-48');
   await expect(page.locator('.node.selected')).toHaveAttribute('aria-label', 'stage_48');
   await expect(page.locator('.node.selected')).toBeInViewport();
+  await locate.selectOption('node-24');
+  await page.setViewportSize({width: 375, height: 700});
+  await expect.poll(async () => {
+    const box = await page.locator('.node.selected').boundingBox();
+    return Math.abs(box.x + box.width / 2 - 375 / 2);
+  }).toBeLessThan(2);
+  const suffix = await page.locator('#title').evaluate(title => {
+    const range = document.createRange();
+    range.selectNodeContents(title);
+    range.setStart(title.firstChild, title.textContent.indexOf('stage_0'));
+    const bounds = range.getBoundingClientRect();
+    return bounds.left >= 0 && bounds.right <= innerWidth;
+  });
+  expect(suffix).toBe(true);
   await locate.selectOption('node-2');
   await expect(page.locator('#selected')).toContainText('branch entry #1234');
+  expect((await page.locator('#selected').boundingBox()).width).toBeGreaterThan(330);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
+  await page.locator('#out').click();
+  await page.locator('#out').click();
+  await expect(page.locator('.node[aria-label="stage_1"]')).toBeInViewport();
   await page.locator('.node[aria-label="stage_1"]').click({button: 'right'});
   await expect(page.locator('#selected')).toHaveText('stage_1 · tick 1');
   await page.getByRole('menuitem', {name: '查看源码'}).click();

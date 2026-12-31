@@ -1,8 +1,8 @@
-body{margin:0;display:flex;flex-direction:column;height:100vh;background:var(--vscode-editor-background);color:var(--vscode-editor-foreground);font-family:var(--vscode-font-family,sans-serif)}
-header,footer{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--vscode-panel-border)}
+body{margin:0;padding:0;display:flex;flex-direction:column;height:100vh;background:var(--vscode-editor-background);color:var(--vscode-editor-foreground);font-family:var(--vscode-font-family,sans-serif)}
+header,footer{display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--vscode-panel-border)}
 footer{border-bottom:0;border-top:1px solid var(--vscode-panel-border)}
-output{flex:1;min-width:0;max-height:7em;overflow:auto;overflow-wrap:anywhere}
-#locate{width:9em;max-width:24vw;font:inherit;color:var(--vscode-dropdown-foreground);background:var(--vscode-dropdown-background);border:1px solid var(--vscode-dropdown-border,var(--vscode-panel-border));border-radius:4px;padding:4px}
+output{flex:1 1 18em;min-width:0;max-height:min(7em,18vh);overflow:auto;overflow-wrap:anywhere}
+#locate{width:9em;max-width:100%;font:inherit;color:var(--vscode-dropdown-foreground);background:var(--vscode-dropdown-background);border:1px solid var(--vscode-dropdown-border,var(--vscode-panel-border));border-radius:4px;padding:4px}
 button{font:inherit;border:1px solid var(--vscode-panel-border);border-radius:4px;padding:4px 9px;background:var(--vscode-button-secondaryBackground,#354354);color:var(--vscode-button-secondaryForeground,#fff);cursor:pointer}
 button:disabled{opacity:.45;cursor:default}
 #node-menu{position:fixed;z-index:5;min-width:140px;max-height:calc(100vh - 8px);overflow:auto;padding:4px;background:var(--vscode-menu-background,#252526);color:var(--vscode-menu-foreground,#eee);border:1px solid var(--vscode-menu-border,var(--vscode-panel-border,#515e70));border-radius:5px;box-shadow:0 2px 9px var(--vscode-widget-shadow,#0005)}
@@ -36,9 +36,18 @@ button:disabled{opacity:.45;cursor:default}
 #scene.panning,#scene.panning .node{cursor:grabbing}
 #gestureHint{color:var(--vscode-descriptionForeground);white-space:nowrap;font-size:.85em}
 
-#title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+/* Clip the hierarchy at the left so the selected signal and tick stay visible. */
+.heading{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;flex:1 1 15em}
+#status{font-size:.92em;max-width:100%;overflow-wrap:anywhere}
+#status:empty,output:empty{display:none}
 header button{flex-shrink:0}
-@media(max-width:680px){#gestureHint{display:none}header,footer{gap:5px;padding-inline:8px}}
+@media(max-width:1100px){#gestureHint{display:none}}
+@media(max-width:860px){
+  header,footer{gap:6px;padding:7px 8px}
+  header button,footer button{padding-inline:6px}
+  .heading,output{order:-1;flex-basis:100%}
+  #locate{margin-right:auto}
+}
 
 #scene{position:relative}
 #trace-edges{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
@@ -52,7 +61,6 @@ header button{flex-shrink:0}
 #overview-map,#overview-overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 #overview-window{fill:var(--vscode-focusBorder,#6cf);fill-opacity:.17;stroke:var(--vscode-focusBorder,#6cf);stroke-width:1.5}
 #trace-layout{font:inherit;color:var(--vscode-dropdown-foreground,inherit);background:var(--vscode-dropdown-background,#354354);border:1px solid var(--vscode-dropdown-border,var(--vscode-panel-border));border-radius:4px;padding:3px 6px;flex-shrink:0}
-@media(max-width:540px){header{flex-wrap:wrap}#title{order:-1;flex:1 0 100%}}
 #trace-frames{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 .trace-frame rect{fill:var(--vscode-editor-background,#18212b);stroke:var(--vscode-charts-purple,#b99ae5);stroke-width:1.6;vector-effect:non-scaling-stroke}
 .trace-frame .header{stroke:var(--vscode-editorGroup-border,#576271);stroke-width:1;vector-effect:non-scaling-stroke}

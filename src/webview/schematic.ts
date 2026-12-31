@@ -191,6 +191,16 @@ function focusBox(box: ElkNode) {
 }
 
 new ResizeObserver(() => {
+  const { clientWidth, clientHeight } = scene;
+  if (!clientWidth || !clientHeight) return;
+  const previous = diagram.viewBox.baseVal;
+  if (loaded && !navigation && previous.width && previous.height) {
+    // Preserve the center of the visible path when editor groups resize.
+    origin = {
+      x: previous.x + (previous.width - clientWidth / zoom) / 2,
+      y: previous.y + (previous.height - clientHeight / zoom) / 2,
+    };
+  }
   // Changing the selection can resize the footer just after a right-click.
   updateViewport(true);
   placeOverview();
