@@ -501,6 +501,7 @@ Wave Workbench 在开始追踪时按关联的仿真构建生成配置。优先�
 
 ## Phase 5　精确执行记录与回放
 
+- [x] 用同一份 VCS 记录构建恢复原始 RTL。验证插桩 KDB、VIDE、VPI 参数和变量声明共用源路径，覆盖 VCD、Verdi 和独立 FSDB 两条路径。 [构建命令](test/fixtures/trace/README.md#vcs-nba-commit-probes) · [实测记录](RTL_TRACE_AUDIT.md#插桩-kdb-与原始-rtl)
 - [x] VCS 记录完整监视声明的注册值，在线与离线共用槽末采样、位选择及同刻顺序恢复。对初值缺失、序号断裂和波形身份变化提供诊断。前台、静默 MCP 和 Tcl 可选择 `observationSource: "recording"`。 [复现方法](RTL_TRACE_QUICKSTART.md#按在线会话的采样范围离线复查)
 - [x] 通过新旧两份构建记录核对打包结构体、命名过程块向量的静态采样清单。用 CV32 APU 实例复核 3,310 路监视信号。 [采样证据](RTL_TRACE_AUDIT.md#打包结构体和块内信号的静态清单)
 
@@ -690,6 +691,7 @@ Wave Workbench 在开始追踪时按关联的仿真构建生成配置。优先�
 
 | 日期 | 阶段 | 已验证的证据 |
 | --- | --- | --- |
+| 2026-12-31 | 3–7 | 修改版 VIDE `890c6379` 与 Workbench `73fee91`、`be08f28`、`892d2e5`。修复两类总线的启动序号和鸟瞰图遮挡。复核 CV32 的端点路径、工作区前后台 MCP、Tcl 和两份 VSIX。 [总线与路径](RTL_TRACE_AUDIT.md#启动时的总线续查和全图可达性) · [工作区与原理图](RTL_TRACE_AUDIT.md#工作区-mcp-和原理图复测) |
 | 2026-12-31 | 3–7 | 修改版 VIDE `890c6379` 配合 Workbench `f181b46` 通过六种原生桌面验收。`650098d` 在 3,302 路和 3,320 路核对同一监视范围内三种观测来源。`d37b950` 续查拆分结构体，`233293d` 批量核验参考波形。 [全图核对](RTL_TRACE_AUDIT.md#三模式全图复验) · [专项测试命令](test/fixtures/trace/README.md#live-x-sources-and-driver-history) |
 | 2026-12-30 | 2–7 | Wave Workbench `858e430` 和修改版 VIDE `e906df06` 工作树。核对 VCS 实例参数、打包枚举与生成作用域。用两次 CV32 长任务复核全图及报告。Linux VS Code、MCP、Tcl 从动态地址追到初始化文件。 [实测记录](RTL_TRACE_AUDIT.md#从动态地址到镜像文件) |
 | 2026-12-30 | 1–7 | Wave Workbench `858e430`、修改版 VIDE `e906df06` 工作树。VCS 47 个用例核对 544 组查询，143 个时间区间经在线、回放与离线三方比较，复读 201 份争用、门和延时输出报告。另验证 CV32 APU 的 14,048 次续查、两级延时及归档回看。 [证据和复现](RTL_TRACE_AUDIT.md#2026-12-30-从总线变化追到控制输入) |

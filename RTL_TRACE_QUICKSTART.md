@@ -374,6 +374,10 @@ waveTool wave_trace_job [string map [list JOB $job] {{"jobId":"JOB","action":"st
 
 带源码映射的执行回放需要对应的源码、编译信息和覆盖声明。实时会话使用相同构建清单及执行日志时，可核对根信号和上游的求值、提交与回调。VCS 可用 `wave_execution_map` 生成探针，固定目标和数组字 NBA 可选 `captureGuards`。 [执行记录与在线控制参数](COMMANDS.md#rtl-追踪与波形证据) · [VCS NBA 构建及回放命令](test/fixtures/trace/README.md#vcs-nba-commit-probes)
 
+**插桩后跳回原始 RTL**　用 `generate-vcs-nba` 生成副本，保留同目录的 `execution-probes.json`。通过 `record-vcs-build.mjs --executable simv --discover-sources` 编译，再用 `record-trace-run.mjs --vcs-kdb simv.daidir` 运行并用 `seal-vpi` 封存。打开这次仿真的波形，关联这份 **插桩后的** `simv.daidir`。插件从相邻的 `simv.wave-vcs-build.json` 核对可执行文件、库、探针包、映射和各份副本的指纹，按原始路径恢复 VIDE 编译输入和 KDB 源码跳转。
+
+自动映射要求每处插桩保留行数。旧构建可用显式源码映射和对应的原始编译清单。用报告中的 `sourceMatch`、赋值行和提交序号分别核对构建、源码和执行证据。VCD 使用默认波形观测并附加 `executionLog`，FSDB 可加 `observationSource: "recording"` 复现在线采样。
+
 同一位段在一个时刻有多条 NBA 时，生成 `wave_execution_map` 时可加 `captureNbaSchedule: true`，再用 `generate-vcs-nba` 生成 VCS 探针。打开详细报告的写入图，沿每次求值查看 RTL 行、标记回调、目标读回值和提交结论。仿真器合并的中间更新可见 `assignment-unobserved`。[同范围示例](test/fixtures/trace/README.md#vcs-site-tags-for-coalesced-writes)
 
 已有 VCS 项目可先关联与波形对应的 `simv.daidir`。插件可从 `vcs_rebuild` 恢复 testbench 的编译参数，也可使用显式 filelist、`vide.toml` 或带哈希的构建清单。报告中的编译缺口、未采集信号及同一时槽的候选用于判断哪些关系还需要更多证据。 [TB 编译配置与兼容性](RTL_TRACE_PLAN.md#testbench-与-vide-工程配置)

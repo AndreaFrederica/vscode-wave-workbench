@@ -1278,8 +1278,9 @@ node "$repo/scripts/verilator-execution.mjs" seal-vpi rv32a_atomic_adapter.vcd \
 ~~~
 
 Place the build manifest beside the VCD and bind it to the replay waveform
-and instrumented executable hashes. Use the original RTL hashes and set
-source path mappings in `workspace/.vscode/settings.json` for the
+and instrumented executable hashes. Use the [recorded probe build](#vcs-nba-commit-probes)
+for automatic source mapping. For earlier builds, use the original RTL hashes
+and set source path mappings in `workspace/.vscode/settings.json` for the
 instrumented source and the build's source directory. Attach
 `rebuild/simv.daidir` to the VCD. In the verified VCS T-2022.06-SP2
 recording, the two transitions of `hart_q` at 375000 and 465000 ps link
@@ -1601,6 +1602,35 @@ In the clock fixture, include the observed `d` and `q` writers in `coverage.json
 The capture includes the same-value commit to `q` at tick 1. It can trigger an
 `assignment-committed` breakpoint with `timing: "simulator-commit"`. At tick 5,
 the time graph links the NBA to the blocking write to `d` at tick 4.
+
+To follow both KDB navigation and VIDE analysis back to the original RTL,
+keep `execution-probes.json` beside the generated package. In a fresh
+directory with `maps.json` and `coverage.json` for the two writers, run
+the following commands after building the extension.
+
+~~~sh
+node "$repo/scripts/verilator-execution.mjs" generate-vcs-nba maps.json generated
+cc -std=c11 -shared -fPIC -I"$VCS_HOME/include" -I"$PWD/generated" \
+  -DWAVE_WORKBENCH_VCS_PROBES "$repo/native/vpi_execution.c" -o wave_vpi.so
+node "$repo/scripts/record-vcs-build.mjs" --executable simv --discover-sources -- \
+  vcs -full64 -sverilog -kdb -debug_access+all +vpi -timescale=1ns/1ns \
+  -top clock_tb -load "$PWD/wave_vpi.so:wave_workbench_register_vpi" \
+  "$PWD/wave_vpi.so" "$PWD/generated/wave_workbench_probe.sv" \
+  "$PWD/generated/vpi_live_tb.sv"
+node "$repo/scripts/record-trace-run.mjs" --vcs-kdb simv.daidir \
+  --waveform live.vcd -- ./simv +wave_execution_events=raw.jsonl \
+  +wave_watch=clock_tb.clk +wave_watch=clock_tb.d +wave_watch=clock_tb.q
+node "$repo/scripts/verilator-execution.mjs" seal-vpi live.vcd raw.jsonl \
+  sealed.jsonl generated/execution-probes.json coverage.json
+~~~
+
+Open `live.vcd`, attach the instrumented `simv.daidir` and query
+`clock_tb.q` at tick 5 with `executionLog` set to `sealed.jsonl`.
+The saved `live.vcd.wave-build.json` should list the original testbench
+and its hash. The executable, its libraries and the probe map must match
+`simv.wave-vcs-build.json`. Automatic path recovery requires line-preserving
+edits in every instrumented file. For older maps, supply the explicit
+source mappings and reference manifest described above.
 
 Repeat the build with `vcs_nba_burst_tb.sv`, top `nba_burst_tb`, and `q` as the
 selected signal. Declare its initial process as the writer from tick 1. VCS

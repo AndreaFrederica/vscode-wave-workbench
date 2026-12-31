@@ -2,8 +2,8 @@
 
 import { createHash } from "node:crypto";
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve } from "node:path";
-import { waveformHash } from "./rtl-execution";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { waveformHash } from "./trace-file-hash";
 import type { VcsVariableEvidence } from "./shared/protocol";
 
 export async function vcsBuildIdentity(program: string) {
@@ -130,14 +130,23 @@ export function validVcsParameters(
   return snapshot.sha256 === vcsParameterDigest(harness, waveform, snapshot);
 }
 
-export async function readVcsBuildSources(filename: string, build: Awaited<ReturnType<typeof vcsBuildIdentity>>) {
+async function readBuildRecord(filename: string) {
   const info = await stat(filename);
   if (!info.isFile() || info.size > 8 * 1024 * 1024)
     throw Error("Invalid VCS build source manifest.");
   const data = JSON.parse(await readFile(filename, "utf8"));
   if (data?.format !== vcsBuildSourceFormat || data.version !== 1 || !Array.isArray(data.sources) ||
+      (data.workingDirectory !== undefined && (typeof data.workingDirectory !== "string" ||
+        !isAbsolute(data.workingDirectory) || /[\r\n\0]/.test(data.workingDirectory))) ||
       !data.sources.length || data.sources.length > 16384)
     throw Error("Invalid VCS build source manifest.");
+  return data as { programHash: string; buildLibraries: unknown; sources: unknown[]; workingDirectory?: string };
+}
+
+function buildSources(
+  data: Awaited<ReturnType<typeof readBuildRecord>>,
+  build: Awaited<ReturnType<typeof vcsBuildIdentity>>,
+) {
   if (data.programHash !== build.programHash || JSON.stringify(data.buildLibraries) !== JSON.stringify(build.buildLibraries))
     throw Error("The VCS build source manifest belongs to a different executable or build library set.");
   const sources = new Map<string, string>();
@@ -149,4 +158,53 @@ export async function readVcsBuildSources(filename: string, build: Awaited<Retur
     sources.set(resolve(entry[0]), entry[1]);
   }
   return sources;
+}
+
+export async function readVcsBuildSources(filename: string, build: Awaited<ReturnType<typeof vcsBuildIdentity>>) {
+  return buildSources(await readBuildRecord(filename), build);
+}
+
+// The package, probe map and every instrumented file must come from the
+// same recorded build. Never infer an RTL path from a basename alone.
+export async function vcsProbeSources(sources: ReadonlyMap<string, string>) {
+  const packages = [...sources.keys()].filter(file => basename(file) === "wave_workbench_probe.sv");
+  if (packages.length !== 1) return;
+  const packageFile = packages[0];
+  const directory = dirname(packageFile);
+  const mapFile = resolve(directory, "execution-probes.json");
+  const digest = sources.get(mapFile);
+  if (!digest) return;
+  const info = await stat(mapFile);
+  if (!info.isFile() || info.size > 64 * 1024 * 1024) throw Error("Invalid VCS probe map.");
+  const bytes = await readFile(mapFile);
+  if (createHash("sha256").update(bytes).digest("hex") !== digest)
+    throw Error("The VCS probe map changed after compilation.");
+  const { vcsNba, vcsSources } = JSON.parse(bytes.toString("utf8"));
+  if (!vcsNba || !vcsSources) return;
+  if (vcsSources.packageSha256 !== sources.get(packageFile) ||
+      !Array.isArray(vcsSources.files) || !vcsSources.files.length || vcsSources.files.length > sources.size)
+    throw Error("The VCS probe package and source map do not match.");
+  const originals = new Map<string, { path: string; sha256: string }>();
+  for (const file of vcsSources.files) {
+    if (typeof file?.path !== "string" || !isAbsolute(file.path) || /[\r\n\0]/.test(file.path) ||
+        typeof file.sha256 !== "string" || !sha256.test(file.sha256))
+      throw Error("Invalid VCS probe source.");
+    const generated = resolve(directory, basename(file.path));
+    const original = resolve(file.path);
+    if (!sources.has(generated) || sources.get(generated) !== file.generatedSha256 ||
+        sources.has(original) || originals.has(generated) || generated === packageFile || generated === mapFile)
+      throw Error("The instrumented RTL differs from the VCS probe map: " + generated);
+    originals.set(generated, { path: original, sha256: file.sha256 });
+  }
+  return { packageFile, mapFile, mapSha256: digest, originals };
+}
+
+export async function kdbProbeSources(database: string) {
+  if (!database.endsWith(".daidir")) return;
+  const executable = database.slice(0, -".daidir".length);
+  const data = await readBuildRecord(executable + ".wave-vcs-build.json");
+  if (!data.sources.some(entry => Array.isArray(entry) && typeof entry[0] === "string" &&
+      basename(entry[0]) === "execution-probes.json")) return;
+  const probes = await vcsProbeSources(buildSources(data, await vcsBuildIdentity(executable)));
+  if (probes) return { ...probes, workingDirectory: data.workingDirectory ?? dirname(executable) };
 }

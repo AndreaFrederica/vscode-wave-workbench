@@ -673,6 +673,7 @@ async function generate(mapsFile, output, externalFile, { nbaSimulator, liveScal
   const imports = probeImports(sites, liveScale, taggedNba, hasBlockingParts, fileReads);
   const nbaTags = new Map();
   const scheduleTags = new Map();
+  const vcsSources = [];
   const names = new Set([
     "wave_workbench_probe.sv",
     "wave_workbench_probes.h",
@@ -1411,10 +1412,15 @@ async function generate(mapsFile, output, externalFile, { nbaSimulator, liveScal
     if (xcelium) localizeProbeImports(edits, lexical, filename, imports);
     edits.sort((a, b) => b.start - a.start || b.end - a.end);
     let previous = text.length;
+    let preservesLines = true;
     file.contents = text;
     for (const edit of edits) {
       if (edit.end > previous)
         throw Error("Selected assignments overlap in " + filename);
+      // Two edits can cancel each other's line delta while shifting every
+      // intervening declaration in KDB.
+      if (edit.replacement.split("\n").length !== text.slice(edit.start, edit.end).split("\n").length)
+        preservesLines = false;
       file.contents =
         file.contents.slice(0, edit.start) +
         edit.replacement +
@@ -1425,6 +1431,8 @@ async function generate(mapsFile, output, externalFile, { nbaSimulator, liveScal
     if (names.has(file.name))
       throw Error("Duplicate generated filename " + file.name);
     names.add(file.name);
+    if (taggedNba && !xcelium && preservesLines)
+      vcsSources.push({ path: filename, sha256: file.sha256, generatedSha256: digest(file.contents) });
   }
   if (maps.some(map => map.captureNbaSchedule) && !scheduleTags.size)
     throw Error("Schedule capture requires repeated fixed nonblocking writes to the same destination.");
@@ -1435,11 +1443,22 @@ async function generate(mapsFile, output, externalFile, { nbaSimulator, liveScal
       if (scheduleTags.has(site.site)) site.nbaScheduleTag = scheduleTags.get(site.site);
     }
   const hasModports = sites.some(({ owner }) => owner);
+  const probePackage = [
+    "/* verilator lint_off TIMESCALEMOD */",
+    "package wave_workbench_probe;",
+    ...imports,
+    "endpackage",
+    "/* verilator lint_on TIMESCALEMOD */",
+    "",
+  ].join("\n");
   const probeMap =
     JSON.stringify(
       {
         statements,
         sites,
+        ...(vcsSources.length && vcsSources.length === files.size
+          ? { vcsSources: { packageSha256: digest(probePackage), files: vcsSources } }
+          : {}),
         ...(xcelium ? { xceliumNba: true } : taggedNba ? { vcsNba: true } : {}),
         ...(hasModports ? { vcsModportCallbacks: true } : {}),
       },
@@ -1501,17 +1520,7 @@ async function generate(mapsFile, output, externalFile, { nbaSimulator, liveScal
       scale: liveScale,
       statements,
     }) + "\n")] : []),
-    !xcelium && writeFile(
-      path.join(output, "wave_workbench_probe.sv"),
-      [
-        "/* verilator lint_off TIMESCALEMOD */",
-        "package wave_workbench_probe;",
-        ...imports,
-        "endpackage",
-        "/* verilator lint_on TIMESCALEMOD */",
-        "",
-      ].join("\n"),
-    ),
+    !xcelium && writeFile(path.join(output, "wave_workbench_probe.sv"), probePackage),
     writeFile(
       path.join(output, "wave_workbench_probes.h"),
       '#define WAVE_WORKBENCH_PROBES_SHA256 "' +

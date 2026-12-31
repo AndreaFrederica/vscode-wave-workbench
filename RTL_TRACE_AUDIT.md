@@ -41,6 +41,28 @@
 
 `x_indexed_members_tb.sv` 使用 `$bits(packet)`、参数化和多维结构体数组、枚举数组。Verdi 与独立读取器分别用原始波形和 VCS 记录核对 tick 0–3 的 45 位值，22 个字段的次序和 X/Z 均匹配。证据见 `live-x/ports/proof-550/549-values.json`。 [复现样本](test/fixtures/trace/README.md#live-x-sources-and-driver-history)
 
+### 启动时的总线续查和全图可达性
+
+第 543 轮从 `apu_en_o @ 445000 ps` 开始，沿输入边、续查接合和历史锚点反向遍历。105,615 个节点中有 3 个无法从根到达。VCS 启动时一条声明在 tick 0 有多次变化。已知的是该信号的局部顺序，跨信号回调序号仍然缺失。续查遗漏 `changeOrder` 后，子查询返回了同刻较早的变化。
+
+Workbench `73fee91` 和 `892d2e5` 分别修复 FSDB 拆分成员和直接绑定总线。只有信号、时间和顺序均与锚点一致的整条声明才沿用该次序。位投影、初始样本和顺序未知的成员保留各自的语义。`x_watch_members_tb.sv` 在 `ready → packet → data[7:0]` 上分别选中第三次启动变化，独立检查时间和值。在线、回放和离线三种查询在 tick 1 都接回 19 条静态深度边界上的关系。
+
+真实 CV32 例中，`apu_write_regs_o` 只需第三次变化，`fmt_outputs` 需要第二、三次，`apu_write_regs` 需要全部三次。两个 FSDB 读取器经 MCP、Tcl 验证了这 12 次选择。第 567 轮在线图的 107,709 个节点全部可达，106,100 个端点的最短路径中最长 67 跳。按信号、位、tick、值、变化次序及回调号对照第 543 轮，仅移除了上述三个孤立观测和终点在它们上的 11 条关系。不同求值处的采样点即使取值相同也单独保留。第 567 轮仅遍历时间关系。证据见 `live-x/apu/parents586/proof.json` 和 `live-x/apu/live567/audit-stream/`。
+
+### 工作区 MCP 和原理图复测
+
+在 `opentitan-pre-bus` 按 `.codex/config.toml` 中的命令启动前台和后台进程。前台使用独立 VS Code 1.151.0 窗口，后台直接运行 `dist/mcp-headless.js`。两端各列出 125 个工具。独立 FSDB 读取器加 KDB 查询 `ready @ 1` 和 `apu_en_o @ 445000`，两端的时间图和输入分页均与 Tcl 相同。9 份响应在归一化进程内游标和输出目录后相同。47 个导出文件中有 45 个逐字节相同，两份 `index.md` 的差异仅为 `wave_trace_resume` 游标。详见 `live-x/ui/mcp599/comparison.json`。升级前已运行的客户端需要重新连接。 [检查步骤](RTL_TRACE_QUICKSTART.md#通过-mcp-导出图和报告)
+
+`be08f28` 在取景、恢复视图或打开鸟瞰图时优先避开选中信号，再选择遮挡节点面积较小的角落。缩放、平移和拖动鸟瞰窗口时保持位置。`892d2e5` 与修改版 VIDE `890c6379` 安装在 Linux x64 上，核对了 1,247 个程序和资源文件。在 Verdi 读取器的实测页面上，`apu_en_o` 的鸟瞰图移到右上角，`ready` 的鸟瞰图保持右下角，两者与目标节点的相交面积均为 0。五项前台追踪调用与 Tcl 相符，重开工作区后 `ready` 保持移动后的 tick 1 和录制采样方式。见 `live-x/ui/slots594`、`slots595`、`refresh596` 和 `installed-593.json`。
+
+### 插桩 KDB 与原始 RTL
+
+在 Linux x64、VCS T-2022.06-SP2、配套修改版 VIDE `890c6379` 上，按 [VCS 插桩构建步骤](test/fixtures/trace/README.md#vcs-nba-commit-probes) 重建 `clock_tb`。直接绑定插桩构建产生的 `simv.daidir`，在空工作区以 `wave_trace_signal` 读取 VCD 和 `executionLog`。`q` 在 tick 5 回到原始 `vpi_live_tb.sv` 第 8 行，`d` 在 tick 4 回到第 14 行。两者均为 `sourceMatch: matched` 和 `recordedCommit`。测试另覆盖编译输出位于子目录、探针映射被改写和副本指纹不符。
+
+在 CV32 APU 用例中插桩 TB、取指、解码和控制器四个文件。构建清单恢复 59 个编译根、60 份文件，777 个参数、1,681 个变量及 25 条标量端口记录的路径都回到原始工程。3,320 路采样的 `cycles.csv` 和 `dispatch.csv` 与基准逐字节一致，FSDB 通过 `seal-vpi --reference-wave`。本机证据在 `live-x/clock-626/` 和 `live-x/apu/clock615/repro626/`。
+
+独立和 Verdi 两条路径均在 435000 ps 找到 TB 第 27 行对 `idata` 的提交 #11010。445000 ps 时，取指级第 242 行提交的 `instr_rdata_id_o` 是 `0x18c58553`（#11381），第 246 行提交的 PC 为 `0x90`（#11386）。同刻的 `idata` 已经换成下一条 `0x00128293`。解码器第 1040 行对 `apu_en` 的提交是 #11497，`apu_en` 和 `apu_en_o` 的回调为 #11532、#11533。第 3023 行连续赋值的局部判定为 `orderedContinuousCause`。外部 PLI 执行仍使全局 `sourceMatch` 为 `unverified`。
+
 ### 封存参考波形
 
 `233293d` 对 VPI 监视路径批量查找唯一精确匹配，切片、拆分结构体和别名沿用原解析路径。`seal-vpi --reference-wave` 每批预取至多 64 个物理句柄的有序历史，遇到截断回读完整的边界 tick。时隙末值查询和有序事件查询分别匹配预取页。保留两次仿真的逐成员、逐事件检查。

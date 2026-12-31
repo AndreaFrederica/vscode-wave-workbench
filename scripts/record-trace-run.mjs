@@ -75,6 +75,27 @@ async function readBuildTemplate(filename) {
   };
 }
 
+// VIDE parses the original HDL. Keep the probe executable, PLI libraries
+// and run inputs as recorded, and remove only the generated helper package.
+function originalVcsBuild(build, probes) {
+  if (!probes) return build;
+  const { originals, packageFile } = probes;
+  const source = file => originals.get(file)?.path ?? file;
+  const designFiles = names => names.filter(file => file !== packageFile).map(source);
+  const units = build.compilation_units?.map(designFiles);
+  return {
+    ...build,
+    roots: designFiles(build.roots),
+    library_files: designFiles(build.library_files),
+    source_libraries: build.source_libraries?.filter(file => file.path !== packageFile)
+      .map(file => ({ ...file, path: source(file.path) })),
+    compilation_units: units?.filter(unit => unit.length),
+    compilation_unit_options: build.compilation_unit_options?.filter((_, i) => units[i].length),
+    files: build.files.filter(file => file.path !== packageFile)
+      .map(file => originals.get(file.path) ?? file),
+  };
+}
+
 async function readVcsBuild(database, reference) {
   const require = createRequire(import.meta.url);
   const {
@@ -111,13 +132,15 @@ async function readVcsBuild(database, reference) {
   const executable = path.dirname(rebuild.filelist).slice(0, -".daidir".length);
   const recordedSources = executable + ".wave-vcs-build.json";
   let compiledIdentity;
-  const { readVcsBuildSources, vcsBuildIdentity } = require("../dist/vcs-build-identity.js");
+  const { readVcsBuildSources, vcsBuildIdentity, vcsProbeSources } = require("../dist/vcs-build-identity.js");
+  let probes;
   // record-vcs-build fingerprints the inputs before compilation. A current
   // checkout alone cannot identify the files used to produce this simv.
   if (!reference && (await fingerprint(recordedSources))) {
     try {
       const identity = await vcsBuildIdentity(executable);
       const sources = await readVcsBuildSources(recordedSources, identity);
+      probes = await vcsProbeSources(sources);
       reference = { files: Array.from(sources, ([path, sha256]) => ({ path, sha256 })) };
       compiledIdentity = identity;
     } catch (error) {
@@ -150,6 +173,14 @@ async function readVcsBuild(database, reference) {
       ),
     )),
   ];
+  if (probes) {
+    for (const file of [probes.packageFile, ...probes.originals.keys()]) {
+      if (!selected.has(file)) throw Error("Missing VCS probe input in the compiled design: " + file);
+    }
+    inputs.push(await simulationInputFingerprint(probes.mapFile));
+    for (const file of probes.originals.values())
+      inputs.push(await simulationInputFingerprint(file.path));
+  }
   async function recordPliFile(filename, limit) {
     inputs.push(await simulationInputFingerprint(filename));
     const attributes = await stat(filename).catch((error) => {
@@ -182,10 +213,11 @@ async function readVcsBuild(database, reference) {
     parameterCapture: compiledIdentity && traceLibrary?.sha256 && filesComplete
       ? {
           buildLibraries: compiledIdentity.buildLibraries, directory: rebuild.workingDirectory,
+          originals: probes?.originals,
           scalarPorts: debug.length === 1 && debug[0] === "-debug_access+all",
         }
       : undefined,
-    build: {
+    build: originalVcsBuild({
       schemaVersion: 1,
       format: "wave-workbench-build",
       roots,
@@ -204,10 +236,12 @@ async function readVcsBuild(database, reference) {
       vcs_pli: vcsPli.length ? vcsPli : undefined,
       vcs_trace_library: traceLibrary,
       unsupported: profile.unsupported,
-    },
+    }, probes),
     assertCurrent: async () => {
       if (!(await simulationFilelistsCurrent(inputs)))
         throw Error("The VCS rebuild inputs changed during the simulation.");
+      if (probes && await sha256(probes.mapFile) !== probes.mapSha256)
+        throw Error("The VCS probe map changed during the simulation.");
       if (compiledIdentity) {
         const current = await vcsBuildIdentity(executable);
         if (current.programHash !== compiledIdentity.programHash ||
@@ -242,14 +276,18 @@ async function runSimulator(executable, args, cwd, capture) {
     const end = lines.indexOf("[]");
     if (end < 0) return;
     const variableEnd = lines.indexOf("[]", end + 1);
+    function sourcePath(file) {
+      const compiled = path.resolve(capture.directory, file);
+      return capture.originals?.get(compiled)?.path ?? compiled;
+    }
     function declaration(line, length) {
       const entry = JSON.parse(line);
       if (!Array.isArray(entry) || (entry.length !== length && !(length === 7 && entry.length === 8)))
         throw Error("Invalid VPI declaration.");
-      entry[1] = path.resolve(capture.directory, entry[1]);
+      entry[1] = sourcePath(entry[1]);
       if (entry.length === 8) {
         if (capture.scalarPorts) {
-          for (const port of entry[7]) port[2] = path.resolve(capture.directory, port[2]);
+          for (const port of entry[7]) port[2] = sourcePath(port[2]);
         } else entry.pop();
       }
       return entry;

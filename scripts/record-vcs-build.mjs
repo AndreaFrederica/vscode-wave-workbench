@@ -109,6 +109,13 @@ async function main() {
   const executable = path.resolve(values.executable);
   const discovered = discover ? await discoverSources(compiler, args, path.dirname(executable)) : [];
   const files = [...new Set([...discovered, ...(values.source ?? []).map(file => path.resolve(file))])];
+  // Pin the generated map alongside the HDL before VCS runs. A map added
+  // after compilation cannot establish which RTL produced this executable.
+  const probePackage = files.find(file => path.basename(file) === "wave_workbench_probe.sv");
+  if (probePackage) {
+    const probes = path.join(path.dirname(probePackage), "execution-probes.json");
+    if (!files.includes(probes) && await identity(probes)) files.push(probes);
+  }
   if (files.length > 16384 || files.some(file => /[\r\n\0]/.test(file)))
     throw Error("Invalid VCS build source list.");
   if (files.includes(executable)) throw Error("VCS output must differ from every input source.");
@@ -152,6 +159,7 @@ async function main() {
     version: 1,
     programHash,
     buildLibraries,
+    ...(probePackage && { workingDirectory: process.cwd() }),
     sources: inputs.map(({ file, digest }) => [file, digest]),
   };
   const filename = executable + ".wave-vcs-build.json";

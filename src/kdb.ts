@@ -10,6 +10,7 @@ import type {
 } from "./shared/protocol";
 import { portSources } from "./shared/protocol";
 import { Backend } from "./backend";
+import { kdbProbeSources } from "./vcs-build-identity";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -132,6 +133,7 @@ function mapPrefix(value: string, mappings: Record<string, string> = {}) {
 }
 class KdbSession implements DesignSession {
   readonly kind = "kdb";
+  private probeSources?: Awaited<ReturnType<typeof kdbProbeSources>>;
   packedStruct?: DesignSession["packedStruct"];
   private packedStructCache = new Map<string, Promise<BackendProtocol["kdbPackedStruct"]["result"]>>();
   private moduleSources?: Promise<string[]>;
@@ -170,7 +172,7 @@ class KdbSession implements DesignSession {
   constructor(
     binary: string,
     home: string | undefined,
-    log: (text: string) => void = () => {},
+    private readonly log: (text: string) => void = () => {},
     launch: {
       args?: string[];
       useVerdiLibraries?: boolean;
@@ -204,6 +206,22 @@ class KdbSession implements DesignSession {
       fs.rm(this.scratch, { recursive: true, force: true }, () => {}),
     );
   }
+  private original(file: string) {
+    if (!file || !this.probeSources) return file;
+    const compiled = path.resolve(this.probeSources.workingDirectory, file);
+    return this.probeSources.originals.get(compiled)?.path ?? file;
+  }
+  private locations(rows: Location[]) {
+    if (this.probeSources) {
+      for (const row of rows) {
+        row.file = this.original(row.file);
+        row.definitionFile = this.original(row.definitionFile);
+        if (row.interfaceDeclaration)
+          row.interfaceDeclaration.file = this.original(row.interfaceDeclaration.file);
+      }
+    }
+    return rows;
+  }
   async open(database: string) {
     let candidate = database;
     if (fs.statSync(candidate).isFile()) candidate = path.dirname(candidate);
@@ -213,13 +231,25 @@ class KdbSession implements DesignSession {
       );
     this.path = candidate;
     const opened = await this.backend.request("kdbOpen", { path: candidate });
+    this.probeSources = await kdbProbeSources(candidate).catch(error => {
+      if (error.code !== "ENOENT") this.log(`Skipping VCS probe source mapping: ${error.message}`);
+      return undefined;
+    });
     if (opened.packedStructs)
       this.packedStruct = (query) =>
         this.cached(this.packedStructCache, query, () => this.backend.request("kdbPackedStruct", { query }));
     if (opened.genericInterfaceTypes) {
       this.genericInterfaceTypes = (instance) =>
         this.cached(this.genericInterfaceTypeCache, instance, () =>
-          this.backend.request("kdbGenericInterfaceTypes", { query: instance }),
+          this.backend.request("kdbGenericInterfaceTypes", { query: instance }).then(rows => {
+            if (this.probeSources) {
+              for (const row of rows) {
+                row.formalFile = this.original(row.formalFile);
+                row.interfaceFile = this.original(row.interfaceFile);
+              }
+            }
+            return rows;
+          }),
         );
     }
     if (opened.interfaceMembers) {
@@ -227,7 +257,7 @@ class KdbSession implements DesignSession {
         this.cached(this.interfaceMemberCache, instance + "." + member, () =>
           this.backend.request("kdbInterfaceMember", {
             query: instance + "." + member,
-          }),
+          }).then(rows => this.locations(rows)),
         );
       this.interfaceMembers = members;
       this.interfaceMember = async (instance, member) => {
@@ -259,7 +289,7 @@ class KdbSession implements DesignSession {
                     {
                       instance,
                       interfacePath,
-                      file,
+                      file: this.original(file),
                       line,
                       ...(interfaceRange && { interfaceRange }),
                     },
@@ -295,7 +325,13 @@ class KdbSession implements DesignSession {
   }
   scanPorts(instance: string) {
     return this.cached(this.portCache, instance, () =>
-      this.backend.request("kdbPortLinks", { query: instance }),
+      this.backend.request("kdbPortLinks", { query: instance }).then(result => {
+        if (this.probeSources) {
+          for (const link of result.links) link.file = this.original(link.file);
+          for (const driver of result.constants ?? []) driver.file = this.original(driver.file);
+        }
+        return result;
+      }),
     );
   }
   cached<T>(
@@ -321,7 +357,7 @@ class KdbSession implements DesignSession {
       this.locationCache,
       fullname,
       async () =>
-        (await this.backend.request("kdbResolve", { query: fullname }))[0],
+        this.locations(await this.backend.request("kdbResolve", { query: fullname }))[0],
     );
   }
   children(fullname = "", all = false) {
@@ -329,7 +365,7 @@ class KdbSession implements DesignSession {
       this.backend
         .request(all ? "kdbScopes" : "kdbChildren", { query: fullname })
         .then((rows) =>
-          rows.sort((a, b) =>
+          this.locations(rows).sort((a, b) =>
             a.fullname.localeCompare(b.fullname, "en", { numeric: true }),
           ),
         ),
@@ -340,12 +376,13 @@ class KdbSession implements DesignSession {
   }
   instances(module: string) {
     return this.cached(this.instanceCache, module, () =>
-      this.backend.request("kdbInstances", { query: module }),
+      this.backend.request("kdbInstances", { query: module }).then(rows => this.locations(rows)),
     );
   }
   moduleSourceFiles() {
     return (this.moduleSources ??= this.backend
       .request("kdbModuleSources", {})
+      .then(files => files.map(file => this.original(file)))
       .catch((error) => {
         this.moduleSources = undefined;
         throw error;
