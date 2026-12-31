@@ -663,9 +663,9 @@ The same test also checks the following VCS build and stimulus inputs.
   `seal-vpi --reference-wave` must match each FSDB member by its full suffix,
   width and event history. Run with `+change_payload` to change only the
   payload of lane zero and require the reference check to reject the run.
-  With `maxDepth: 1`, continue through all three changes of `packet` at
-  tick 1 and the startup sample. Check the selected callback order in live,
-  replay and recorded-watch traces.
+  With `maxDepth: 1`, resume the third startup change of `packet` by its
+  word-local order, then follow all three tick 1 callbacks. Check the
+  selected changes in live, replay and recorded-watch traces.
 - `x_indexed_members_tb.sv` splits a 45-bit word across 22 FSDB rows.
   Read the word at ticks 0 through 3 through both KDB readers. Compare
   FSDB and VPI values, including X and Z, across ascending, descending,

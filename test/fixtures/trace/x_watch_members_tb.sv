@@ -11,7 +11,7 @@ module x_watch_members_tb;
     logic failed;
   } packet_t;
   logic clk = 0;
-  logic [7:0] data = 0;
+  logic [7:0] data;
   logic fault = 0;
   packet_t packet;
   assign packet = {data, fault};
@@ -21,6 +21,12 @@ module x_watch_members_tb;
   initial begin
     $fsdbDumpfile("trace.fsdb");
     $fsdbDumpvars(0, x_watch_members_tb, "+all");
+    // At startup the sampled word has a local order before a complete
+    // cross-signal callback order is available.
+    data[7] = 0;
+    #0 data[6] = 0;
+    #0 data[5] = 0;
+    #0 data = 0;
     // FSDB stores the fields separately. The VPI watch sees all three
     // changes to the packed declaration before the end of this time slot.
     #1 data = 8'h20;

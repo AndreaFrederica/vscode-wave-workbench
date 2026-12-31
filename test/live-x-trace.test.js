@@ -345,7 +345,18 @@ test("live VCS, replay and offline X sources agree through MCP and Tcl", {
       assert.equal(aggregate.context.waveformFragments[aggregate.root].length, 5);
       for (const source of [streamed, { ...streamed, executionLog: project.executionLog }, projection]) {
         const shallow = { ...source, tick: "1", maxDepth: 1 };
-        const result = await call(source.liveSessionId ? "wave_live_trace" : "wave_trace_context", shallow);
+        const tool = source.liveSessionId ? "wave_live_trace" : "wave_trace_context";
+        const startup = await call(tool, { ...shallow, tick: "0" });
+        const { nodes, gaps } = startup.context.temporalTrace;
+        const first = gaps.filter(gap => gap.reason === "staticBudget");
+        assert.deepEqual(first.map(gap => gap.continuation?.changeOrder), [1, 2, 3]);
+        const last = first.at(-1);
+        assert.equal(nodes[last.anchor].valueChangeOrdinal, undefined);
+        const continued = await call(tool, { ...shallow, ...last.continuation });
+        const resumed = continued.context.temporalTrace.nodes.filter(node => node.signal === continued.root);
+        assert.deepEqual(resumed.map(node => node.orderAtTick), [3]);
+        assert.equal(resumed[0].value, nodes[last.anchor].value);
+        const result = await call(tool, shallow);
         const word = result.context.observations.find(row => row.waveformSignal === `${top}.packet`);
         assert(!result.context.unmapped.includes(word.signal));
         const inputs = result.context.temporalTrace.gaps.filter(gap =>

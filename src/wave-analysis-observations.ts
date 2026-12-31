@@ -1097,13 +1097,15 @@ export function createAnalysisObservations<V extends AnalysisView>(
           (!packed && !bindings.has(gap.signal) && !dumpedWords.has(gap.signal))
         )
           continue;
-        // A whole word can change several times while a selected bit stays
-        // constant. Carry the callback's order only for the same word and tick.
+        // A split dump resumes on the same sampled declaration. Its local
+        // change order survives even when startup lacks a callback ordinal.
+        // A bit projection can have fewer changes than its parent word.
         const anchor = gap.anchor === undefined ? undefined : temporalTrace.nodes[gap.anchor];
-        const orderedCallback =
+        const sameWordOrder =
           historyCutoff === undefined &&
           gap.bit === undefined &&
-          anchor?.valueChangeOrdinal !== undefined &&
+          anchor !== undefined &&
+          (anchor.valueChangeOrdinal !== undefined || sampledPacked.has(gap.signal)) &&
           anchor.signal === gap.signal &&
           anchor.tick === gap.tick &&
           anchor.orderAtTick === gap.orderAtTick;
@@ -1114,7 +1116,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
             : { historyStart: "auto" as const }),
           ...(live ? { liveSessionId: live.id } : {}),
           ...(gap.orderAtTick !== undefined &&
-          (!slotSamples || orderedCallback || gap.use?.evidence?.waitResumeCause === "orderedCallbacks")
+          (!slotSamples || sameWordOrder || gap.use?.evidence?.waitResumeCause === "orderedCallbacks")
             ? { changeOrder: gap.orderAtTick }
             : {}),
         };
