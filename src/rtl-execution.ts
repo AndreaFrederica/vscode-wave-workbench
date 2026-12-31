@@ -47,7 +47,7 @@ import {
   vscOperandExpression,
 } from "./rtl-selection";
 import { readReplayCache, writeReplayCache } from "./rtl-execution-cache";
-import { executionSignalKey, ProbePrefix, probeReplayWindow } from "./rtl-execution-probes";
+import { executionSignalKey, ProbePrefix, probeReplayWindow, recordedWithoutTaskProbes } from "./rtl-execution-probes";
 import {
   packedCoordinateRange,
   packedCoordinateSelectionWidth,
@@ -2687,6 +2687,8 @@ export async function attachRecordedTaskTransfers(
 ) {
   const file = await realpath(filename);
   const fingerprint = hashFingerprint(await stat(file, { bigint: true }));
+  operation?.throwIfAborted();
+  if (recordedWithoutTaskProbes(file, fingerprint)) return;
   const end = BigInt(tick);
   let header: ExecutionHeader | undefined;
   let ordinal = 0;
@@ -3192,7 +3194,7 @@ export async function readExecutionEvidenceBatch(
       if (!isHeader(data)) throw Error("Unsupported execution trace header.");
       header = data;
       await verifyHeader(data);
-      if (observedSignals && !header.coverage)
+      if (observedSignals)
         prefix = new ProbePrefix(header, observedSignals);
       continue;
     }
@@ -3526,7 +3528,7 @@ export async function readExecutionEvidenceBatch(
           status: completeForCursor
             ? ("complete" as const)
             : ("partial" as const),
-          declared: coverage,
+          declared: coverage && { ...coverage, writers: [...coverage.writers] },
           checkedThrough: checkedThrough?.toString(),
           gaps,
           unexpectedWriters: [...unexpectedWriters],

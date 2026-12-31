@@ -5,8 +5,8 @@ import type { ExecutionEvent, ExecutionHeader, ExecutionSignal, ObservedExecutio
 type ProbeRow = { line: string; offset: number; tick: bigint };
 
 // An automatic trace asks for many different targets in the same recording.
-// Share only a contiguous, validated prefix of simple probe events. Keep JSON
-// lines so annotations added to a returned event stay local to that query.
+// Share a complete, ordered prefix of validated probe rows. Keep the raw JSON
+// so each query checks its own writer pairs and annotates fresh event objects.
 const maxPrefixBytes = 8 * 1024 * 1024;
 const maxEvents = 65_536;
 const probePrefixes = new Map<string, {
@@ -29,21 +29,10 @@ export class ProbePrefix {
   ) {}
 
   append(event: ExecutionEvent, tick: bigint, line: string, offset: number) {
+    // Match indexExecutionTargets: an ordinary event belongs to its signal
+    // or its entire instance. Interface events can reach other instances.
     if (offset > maxPrefixBytes || event.ordinal >= maxEvents ||
         event.interfaceAccesses?.length || event.interfaceBindings?.length) return false;
-    switch (event.kind) {
-      case "signal-value-changed":
-      case "contention-sampled":
-      case "assignment-entered":
-      case "signal-forced":
-      case "signal-released":
-      case "force-entered":
-      case "release-entered":
-        break;
-      default:
-        // Evaluation/commit pairs and writer coverage need the full scan.
-        return false;
-    }
     if (this.ticks.at(-1) !== tick) this.ticks.push(tick);
     const key = executionSignalKey(event);
     const rows = this.bySignal.get(key) ?? [];
@@ -96,4 +85,9 @@ export function probeReplayWindow(
   const entry = probePrefixes.get(source);
   if (entry?.fingerprint === fingerprint && upper <= entry.checkedThrough)
     return entry.prefix.window(targets, upper, entry.checkedThrough);
+}
+
+export function recordedWithoutTaskProbes(source: string, fingerprint: string) {
+  const entry = probePrefixes.get(source);
+  return entry?.fingerprint === fingerprint && !entry.prefix.header.taskTransferProbes;
 }

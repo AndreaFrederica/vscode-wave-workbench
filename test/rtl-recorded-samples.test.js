@@ -6,7 +6,7 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
-const { readExecutionEvidence } = require("../dist/rtl-execution");
+const { attachRecordedTaskTransfers, readExecutionEvidence } = require("../dist/rtl-execution");
 const { recordedTraceWindow } = require("../dist/rtl-recorded-samples");
 
 async function fixture(t) {
@@ -64,6 +64,52 @@ test("VPI projection preserves startup, held X/Z and stable slots without renumb
   assert.equal(projected.observations[0].bit, 3);
   assert.equal(projected.observations[0].value, "z");
   assert.equal(projected.wholeRoot.value, "x10z");
+});
+
+test("a watched VCS recording shares the verified prefix across slots and covered writes", async t => {
+  const { read, header, log, waveform } = await fixture(t);
+  const target = { instance: "tb.gen[1]", signal: "q" };
+  const site = { ...target, statementId: "load", processId: "writer", writeKind: "nonblocking" };
+  header.statements.load = { file: "tb.sv", line: 12, column: 3 };
+  header.coverage = [{ ...target, start: "0", writers: ["writer"] }];
+  const events = [
+    { ...site, tick: "1", kind: "assignment-evaluated", ordinal: 0, value: "10xz" },
+    { instance: "tb", signal: "hold", tick: "2", kind: "signal-value-changed", ordinal: 1, value: "1" },
+    { ...site, tick: "3", kind: "assignment-committed", ordinal: 2, evaluationOrdinal: 0, value: "10xz" },
+    { ...target, tick: "3", kind: "signal-value-changed", ordinal: 3, value: "10xz" },
+    { ...site, tick: "5", kind: "assignment-evaluated", ordinal: 4, value: "1010" },
+  ];
+  const save = () => fs.writeFile(log, [
+    header, ...events, { type: "end", tick: "6", eventCount: events.length },
+  ].map(JSON.stringify).join("\n"));
+  await save();
+  assert.equal((await read("6")).readWindow().observations[0].value, "10xz");
+  const stream = t.mock.method(require("node:fs"), "createReadStream");
+  const query = (start, end) => readExecutionEvidence(log, waveform, "1ps", target.instance, "q", start, end);
+  const pending = await query("0", "1");
+  assert.deepEqual(pending.coverage.gaps, ["pendingEvaluation"]);
+  assert.equal(pending.coverage.checkedThrough, "1");
+  const committed = await query("2", "3");
+  assert.deepEqual(committed.events.map(event => event.ordinal), [2, 3]);
+  assert.equal(committed.cursor.latestCommit.evaluationOrdinal, 0);
+  assert.equal(committed.coverage.checkedThrough, "4");
+  committed.coverage.declared.writers.length = 0;
+  committed.events[0].value = "0000";
+  const repeated = await query("0", "4");
+  assert.deepEqual(repeated.coverage.declared.writers, ["writer"]);
+  assert.equal(repeated.cursor.latestCommit.value, "10xz");
+  assert.equal((await query("0", "6")).cursor, undefined);
+  assert.equal((await read("2")).readWindow().observations[1].value, "1");
+  await attachRecordedTaskTransfers(log, waveform, "1ps", "3", {}, {}, new Set());
+  assert.equal(stream.mock.callCount(), 0);
+
+  // A slot query validates the callback stream. A later writer query must
+  // still check its evaluation/commit pair, including a pre-window evaluation.
+  events[2].value = "1111";
+  await save();
+  await read("6");
+  await assert.rejects(query("2", "3"), /outcome does not match/);
+  assert.equal(stream.mock.callCount(), 1);
 });
 
 test("VPI projection checks identity, coverage and malformed or older headers before returning samples", async t => {
