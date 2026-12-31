@@ -1361,6 +1361,7 @@ export async function traceSignalReport(
       markdown.push(
         "## Paths to the selected change",
         `Showing ${causal.displayed} shortest paths. Dotted edges mark candidates and continuation links. Numbers identify nodes in the timing graph.`,
+        ...(causal.writeTable ? [causal.writeTable] : []),
         mermaidMarkdown(causal.pages),
       );
       if (causal.sourceLines.length)

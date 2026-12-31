@@ -23,8 +23,8 @@ const { staticGraphSnapshot, temporalGraphSnapshot, traceGraphPage } = require("
 const { createTraceGraphs, createTraceStorage } = require("../dist/wave-analysis-graphs");
 const { createTraceJobs } = require("../dist/wave-trace-jobs");
 const { exportSignalReport } = require("../dist/wave-signal-export");
-const { evidenceDiagram } = require("../dist/wave-signal-paths");
-const { selectTracePathNodes, temporalEndpoints, temporalEvidencePaths, traceGraphPaths, tracePathReport } = require("../dist/rtl-trace-path");
+const { evidenceDiagram, evidencePathReport } = require("../dist/wave-signal-paths");
+const { selectTracePathNodes, temporalEndpoints, temporalEvidencePages, temporalEvidencePaths, traceGraphPaths, tracePathReport } = require("../dist/rtl-trace-path");
 const { temporalFeedback } = require("../dist/rtl-trace-feedback");
 const { staticTracePaths, staticPathReport } = require("../dist/rtl-static-path");
 const { createSignalLinks } = require("../dist/rtl-static-evidence");
@@ -2590,6 +2590,7 @@ test("a long timing path pages through every hop and preserves assignment sites 
     roots: [0],
     nodes: Array.from({ length: 71 }, (_, id) => ({
       signal: `tb.stage${id}`,
+      sources: [{ segment: 0, node: id }],
       point: { tick: String(100 - id), value: "1" },
     })),
     edges: Array.from({ length: 69 }, (_, target) => ({
@@ -2601,8 +2602,14 @@ test("a long timing path pages through every hop and preserves assignment sites 
     }],
     assignmentSources: [{
       0: { kind: "continuous", location: { uri, range: { start: { line: 4 } } } },
+      1: { kind: "nonblocking", location: { uri, range: { start: { line: 5 } } } },
     }],
   };
+  graph.nodes[38].point.recordedWriter = {
+    assignment: 1, commitOrdinal: 18, evaluation: { ordinal: 11, tick: "61", value: "1" },
+  };
+  graph.nodes[38].point.valueChangeOrdinal = 15;
+  graph.nodes[0].point.recordedWriter = { assignment: 1, commitOrdinal: 41 };
   const { graphCursor } = graphs.saveGraph(temporalGraphSnapshot(graph), {
     temporal: graph, mermaid: () => [], report: () => [],
   });
@@ -2620,6 +2627,16 @@ test("a long timing path pages through every hop and preserves assignment sites 
     assert.equal(part.root, 0);
     assert.equal(part.hops, 70);
     assert.equal(part.stepOffset ?? 0, steps.length);
+    if (!stepOffset) assert.equal(part.recordedWrites, undefined);
+    if (stepOffset === 32) {
+      assert.equal(part.recordedWrites.length, 1);
+      assert.deepEqual(JSON.parse(JSON.stringify(part.recordedWrites[0])), {
+        nodeId: 38, signal: "tb.stage38", tick: "62", callbackOrdinal: 15,
+        segment: 0, assignment: 1, site: { assignment: 1, kind: "nonblocking", uri, line: 6 },
+        commitOrdinal: 18, evaluationOrdinal: 11, evaluationTick: "61", evaluationValue: "1",
+      });
+    }
+    if (stepOffset === 64) assert.deepEqual(part.recordedWrites.map(w => w.nodeId), [0]);
     steps.push(...part.steps);
     assert.equal(part.omitted, 70 - steps.length);
     assert.equal(part.nextStepOffset, part.omitted ? steps.length : undefined);
@@ -2634,6 +2651,8 @@ test("a long timing path pages through every hop and preserves assignment sites 
     assert.deepEqual(step.sites, [{ assignment: 0, kind: "continuous", uri, line: 5 }]);
   }
   assert.deepEqual((await read({ stepOffset: 100 })).items[0].steps, []);
+  assert.equal((await read({ stepOffset: 100 })).items[0].recordedWrites, undefined);
+  assert.equal(temporalEvidencePaths(graph, [0])[0].recordedWrites[0].commitOrdinal, 41);
   await assert.rejects(read({ stepOffset: -1 }), /Invalid path step offset/);
   await assert.rejects(read({ stepOffset: 1.5 }), /Invalid path step offset/);
   await assert.rejects(read({ section: "nodes", stepOffset: 0 }), /only to the evidencePaths/);
@@ -2648,6 +2667,53 @@ test("a long timing path pages through every hop and preserves assignment sites 
   assert.equal(anchor.steps[0].target, 68);
   assert.equal(anchor.steps[0].assignment, undefined);
   assert.equal(anchor.steps[0].sites, undefined);
+});
+
+test("evidence paths resolve packed writes in their original segment and bound the summary", () => {
+  const uri = "file:///workspace/rtl/packed.sv";
+  const write = {
+    assignment: 0, commitOrdinal: 12, targetRange: [7, 4], contributingRanges: [[6, 5]],
+    evaluation: { tick: "4", ordinal: 0, value: "1x0z" },
+  };
+  const graph = {
+    roots: [0],
+    nodes: [
+      { signal: "tb.out", point: { tick: "5", value: "1" }, sources: [{ segment: 0, node: 0 }] },
+      {
+        signal: "tb.word", sources: [{ segment: 0, node: 1 }, { segment: 1, node: 0 }],
+        point: { tick: "5", value: "1x0z0000", valueChangeOrdinal: 9 },
+        recordedWordEvidence: [{ segment: 1, node: 0, writers: [write, write] }],
+      },
+    ],
+    edges: [{ source: 1, target: 0, kind: "data", segment: 0, assignment: 0 }],
+    gaps: [],
+    assignmentSources: [
+      { 0: { kind: "continuous", location: { uri, range: { start: { line: 2 } } } } },
+      { 0: { kind: "nonblocking", location: { uri, range: { start: { line: 9 } } } } },
+    ],
+  };
+  const paths = temporalEvidencePaths(graph, [1]);
+  assert.equal(paths[0].recordedWrites.length, 1);
+  const [row] = paths[0].recordedWrites;
+  assert.equal(row.segment, 1);
+  assert.equal(row.site.line, 10);
+  assert.deepEqual(row.contributingRanges, [[6, 5]]);
+  const { writeTable } = evidenceDiagram(graph, paths, "/workspace");
+  assert.match(writeTable, /packed\.sv#L10.*\[7:4\].*#0 @4 = `1x0z`.*#12.*#9/);
+  graph.nodes[0].point.recordedWriter = {
+    assignment: 0, commitOrdinal: 19, evaluation: { tick: "5", ordinal: 16, value: "00001111" },
+  };
+  const signal = new AbortController().signal;
+  const pages = temporalEvidencePages(graph, signal);
+  const report = [...evidencePathReport(pages, "/workspace", signal, () => "")].join("");
+  assert.match(report, /packed\.sv#L10.*contributes \[6:5\].*evaluated #0 @4 = `1x0z` · commit #12/);
+  assert.match(report, /packed\.sv#L3.*evaluated #16 @5 = `0x0f` · commit #19/);
+  for (let i = 0; i < 32; i++)
+    graph.nodes[1].recordedWordEvidence[0].writers.push({ ...write, commitOrdinal: 13 + i });
+  const [bounded] = temporalEvidencePaths(graph, [1]);
+  assert.equal(bounded.recordedWrites.length, 32);
+  assert.equal(bounded.recordedWritesTruncated, true);
+  assert.match(evidenceDiagram(graph, [bounded], "").writeTable, /first 32 writes/);
 });
 
 test("an offline path index links both directions across pages without duplicating shared hops", async (t) => {

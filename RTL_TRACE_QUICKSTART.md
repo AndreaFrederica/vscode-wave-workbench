@@ -219,6 +219,28 @@ jq '.timing.summary.drivers[].contributors[] |
     select(.continuousCause) | {signal, tick, value, continuousCause, sourceWrite}' signal.json
 ```
 
+### 核对路径上的实际写入
+
+用带写入探针的 `executionLog` 或启用写入记录的在线会话执行 `wave_trace_signal`，设置 `detail: "full"`。将结果对象保存到 `signal.json`。`index.md` 在因果图前列出首条含写入的可见路径，`paths.md` 在各节点附上 RTL 链接。用以下命令提取首条路径上的求值、提交探针和采样回调序号。
+
+```sh
+jq '.evidencePaths[0].recordedWrites[]? |
+  {nodeId, signal, tick, site, evaluationTick, evaluationOrdinal,
+   evaluationValue, commitOrdinal, callbackOrdinal}' signal.json
+```
+
+在 CV32 APU 样本中，`apu_en_o @ 445000 ps` 的首条路径从 `mem[36][6]` 开始。序号取自同一次 VCS 记录。表中一行表示一个节点，按序号大小读取同一 tick 内各探针和回调的先后顺序。
+
+| 信号 | 采样时间（ps） | 源码行 | 右值求值 | 提交探针 | 采样回调 |
+| --- | ---: | --- | --- | --- | --- |
+| `idata[6]` | 435000 | `cv32_apu_overlap_tb.sv` L27 | #10968，整字 `0x18c58553` | #11010 | #11001 |
+| `instr_rdata_id_o[31:0]` | 445000 | `cv32e40p_if_stage.sv` L242 | #11342，`0x18c58553` | #11381 | #11365 |
+| `apu_en` | 445000 | `cv32e40p_decoder.sv` L1040 | #11496，`1` | #11497 | #11532 |
+
+同一时刻查看 `idata` 会读到下一条 `0x00128293`。沿路径回到上一个周期，才能核对取指级锁存的值。`apu_en_o` 第 3023 行连续赋值的回调是 #11533。每条边的证据强度见 `steps[].confidence`，提交仅证明对应节点的写入。外部 PLI 仍使本例的整体源码核验为 `unverified`。
+
+`wave_trace_graph_page` 使用 `section: "evidencePaths"` 可继续按端点和跳数读写入表。`recordedWritesTruncated` 表示本页超过 32 次写入。以 `nodeId` 为 `offset`，查询 `section: "nodes"`、`limit: 1`，检查 `point.recordedWriter` 和 `recordedWordEvidence`。没有写入探针的路径可继续核对波形、回调和 RTL 候选。
+
 ### 追踪带延时的输出
 
 在 [延时门样本](test/fixtures/trace/x_delayed_outputs_tb.sv) 中选中 `x_delayed_outputs_tb.combined`，把 A 游标设在 tick 21，选择「追踪 → 分析 A 游标的变化原因与上下游」。第 8 行的与门有 4 ns 下降延时。`enable` 在 17 变为 0，此时 `data` 保持 tick 11 的 1。`data` 在 18 才下降，这次变化没有改变已经为 0 的表达式。报告用实线标出 `enable @17` 到 `combined @21`，并列出 `data` 在求值时的取值。

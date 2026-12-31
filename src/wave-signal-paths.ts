@@ -19,6 +19,26 @@ import { evidenceDiagramNodeLimit, type temporalEvidencePages, type temporalEvid
 
 type EvidencePath = ReturnType<typeof temporalEvidencePaths>[number];
 type EvidenceStep = EvidencePath["steps"][number];
+type PathWrite = NonNullable<EvidencePath["recordedWrites"]>[number];
+
+function writeSite(write: PathWrite, directory: string) {
+  const { site, segment, assignment, targetRange, contributingRanges } = write;
+  const location = site ? sourceLink(site, directory) : assignmentReference(segment, assignment);
+  const target = targetRange ? ` [${targetRange.join(":")}]` : "";
+  const bits = contributingRanges?.map(range => `[${range.join(":")}]`).join(", ");
+  return location + target + (bits ? ` · contributes ${bits}` : "");
+}
+
+function writeEvaluation({ evaluationOrdinal, evaluationTick, evaluationValue }: PathWrite) {
+  if (evaluationOrdinal === undefined) return;
+  const event = `#${evaluationOrdinal} @${evaluationTick}`;
+  if (!evaluationValue || evaluationValue.length > 64) return event;
+  const hex = /^[01]{8,64}$/.test(evaluationValue) && evaluationValue.length % 4 === 0;
+  const value = hex
+    ? "0x" + BigInt("0b" + evaluationValue).toString(16).padStart(evaluationValue.length / 4, "0")
+    : evaluationValue;
+  return `${event} = ${inline(value)}`;
+}
 
 type Sample = {
   callbackOrdinal?: number;
@@ -146,7 +166,8 @@ export function* evidencePathReport(
   yield "# Upstream paths\n\n" +
     "Start at a trace root and follow Inputs upstream. Follow the arrow at any node to return toward the selected signal. " +
     "Each arrow follows a shortest path. Other inputs list parallel branches and feedback with their own [timing graph](timing.json) evidence.\n\n";
-  for (const { id, node, hops, endpoint, offset, step, inputs, gaps, staticSignals } of index.pathNodes(operation)) {
+  for (const entry of index.pathNodes(operation)) {
+    const { id, node, hops, endpoint, offset, step, inputs, gaps, staticSignals } = entry;
     const { signal, point } = node;
     const observation = observationLabel(signal, point.tick, point.value, {
       ...point,
@@ -157,13 +178,19 @@ export function* evidencePathReport(
       inline(observation),
       point.valueChangeOrdinal !== undefined && `callback #${point.valueChangeOrdinal}`,
       point.initialCallbackOrdinal !== undefined && `initial callback #${point.initialCallbackOrdinal}`,
-      point.recordedWriter && `commit #${point.recordedWriter.commitOrdinal}`,
       step ? `${hops} ${hops === 1 ? "hop" : "hops"} to root` : "**Trace root**",
       endpoint && `endpoint offset ${offset}`,
       endpoint?.gaps.length && `gaps ${endpoint.gaps.map(inline).join(", ")}`,
       staticSignals && staticLinks(staticSignals),
     ].filter(Boolean).join(" · ");
     const lines = [`### Node ${id}`, "", description, ""];
+    for (const write of entry.recordedWrites ?? []) {
+      const rhs = writeEvaluation(write);
+      const evaluation = rhs ? `evaluated ${rhs} · ` : "";
+      lines.push(`${writeSite(write, directory)} · ${evaluation}commit #${write.commitOrdinal}`, "");
+    }
+    if (entry.recordedWritesTruncated)
+      lines.push("More writes in the [timing graph](timing.json) at this node.", "");
     for (const source of point.memorySources ?? []) {
       const loc = memoryWordLocation(source.path, source.word);
       const label = inline(memorySourceLabel(source));
@@ -224,6 +251,31 @@ export function* evidencePathReport(
   }
 }
 
+function pathWriteTable(path: EvidencePath, workspace: string) {
+  if (!path.recordedWrites?.length) return;
+  const names = compactSignalLabels(path.recordedWrites.map(write => write.signal));
+  const rows = [
+    `### Recorded writes on the path from node ${path.nodeId}`,
+    "",
+    "| Node · signal | Sample tick | RTL writer | RHS evaluation | Commit probe | Sample callback |",
+    "| --- | --- | --- | --- | --- | --- |",
+  ];
+  for (const write of path.recordedWrites) {
+    const cells = [
+      `${write.nodeId} · ${inline(names(write.signal))}`,
+      write.tick,
+      writeSite(write, workspace),
+      writeEvaluation(write) ?? "—",
+      `#${write.commitOrdinal}`,
+      write.callbackOrdinal === undefined ? "—" : `#${write.callbackOrdinal}`,
+    ];
+    rows.push("| " + cells.map(cell => cell.replaceAll("|", "\\|")).join(" | ") + " |");
+  }
+  if (path.recordedWritesTruncated)
+    rows.push("", "Showing the first 32 writes. See the timing graph nodes for the remaining writers.");
+  return rows.join("\n");
+}
+
 export function evidenceDiagram(
   graph: Parameters<typeof temporalEvidencePaths>[0],
   paths: ReturnType<typeof temporalEvidencePaths>,
@@ -234,6 +286,7 @@ export function evidenceDiagram(
   const links = new Map<number, (typeof paths)[number]["steps"][number]>();
   let displayed = 0;
   let depth = 0;
+  let writeTable: string | undefined;
   for (const path of paths) {
     if (path.omitted || !path.steps.length) continue;
     const ids = [path.root, ...path.steps.map((step) => step.source)];
@@ -241,6 +294,7 @@ export function evidenceDiagram(
       continue;
     for (const id of ids) nodes.add(id);
     for (const step of path.steps) links.set(step.source, step);
+    writeTable ??= pathWriteTable(path, workspace);
     depth = Math.max(depth, path.hops);
     displayed++;
   }
@@ -313,5 +367,5 @@ export function evidenceDiagram(
     if (step.sites?.length)
       sourceLines.push(`- ${endpoint(step.source)} → ${endpoint(step.target)} · ${stepEvidence(step, workspace)}`);
   }
-  return { displayed, pages: flow.pages(), sourceLines };
+  return { displayed, pages: flow.pages(), sourceLines, writeTable };
 }

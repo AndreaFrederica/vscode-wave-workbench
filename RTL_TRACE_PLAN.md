@@ -502,6 +502,7 @@ Wave Workbench 在开始追踪时按关联的仿真构建生成配置。优先�
 
 ## Phase 5　精确执行记录与回放
 
+- [x] 将求值、提交、采样回调和 RTL 行号关联到最短路径节点，导出首条含写入的可见路径表格和逐节点写入链接。覆盖跨页边界、零跳、打包字多写入、缺失求值和编号为零的事件。 [使用方法](RTL_TRACE_QUICKSTART.md#核对路径上的实际写入)
 - [x] 用同一份 VCS 记录构建恢复原始 RTL。验证插桩 KDB、VIDE、VPI 参数和变量声明共用源路径，覆盖 VCD、Verdi 和独立 FSDB 两条路径。 [构建命令](test/fixtures/trace/README.md#vcs-nba-commit-probes) · [实测记录](RTL_TRACE_AUDIT.md#插桩-kdb-与原始-rtl)
 - [x] VCS 记录完整监视声明的注册值，在线与离线共用槽末采样、位选择及同刻顺序恢复。对初值缺失、序号断裂和波形身份变化提供诊断。前台、静默 MCP 和 Tcl 可选择 `observationSource: "recording"`。 [复现方法](RTL_TRACE_QUICKSTART.md#按在线会话的采样范围离线复查)
 - [x] 通过新旧两份构建记录核对打包结构体、命名过程块向量的静态采样清单。用 CV32 APU 实例复核 3,310 路监视信号。 [采样证据](RTL_TRACE_AUDIT.md#打包结构体和块内信号的静态清单)

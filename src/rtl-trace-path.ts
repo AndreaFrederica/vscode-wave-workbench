@@ -18,7 +18,7 @@ import {
   wordWriteLabel,
   type mergeTemporalContinuationGraph,
 } from "./rtl-trace";
-import type { RecordedWriter } from "./rtl-trace-candidates";
+import type { RecordedWordWriter, RecordedWriter } from "./rtl-trace-candidates";
 import { temporalFeedback } from "./rtl-trace-feedback";
 import { summarizeTemporalGaps, timeZeroGapNotes } from "./rtl-trace-gaps";
 import { mermaidMarkdown } from "./trace-mermaid";
@@ -469,6 +469,49 @@ function temporalEvidenceStep(graph: TimeGraph, node: number, link: PathLink) {
   };
 }
 
+function* writerGroups({
+  point, sources, recordedWordEvidence,
+}: TimeGraph["nodes"][number]): Iterable<{ segment: number; writers?: RecordedWordWriter[] }> {
+  if (point.recordedWordWriters?.length)
+    yield { segment: sources[0].segment, writers: point.recordedWordWriters };
+  else if (point.recordedWriter)
+    yield { segment: sources[0].segment, writers: [point.recordedWriter] };
+  if (recordedWordEvidence) yield* recordedWordEvidence;
+}
+
+// A commit belongs to an observed node, even when the incoming relation is
+// only a candidate. Keep its local assignment in the writer's own segment.
+function recordedPathWrites(graph: TimeGraph, ids: number[]) {
+  const recordedWrites = [];
+  for (const nodeId of ids) {
+    const node = graph.nodes?.[nodeId];
+    if (!node) continue;
+    const { point } = node;
+    if (!point.recordedWriter && !node.recordedWordEvidence && !point.recordedWordWriters) continue;
+    const commits = new Set<number>();
+    for (const { segment, writers } of writerGroups(node)) {
+      for (const writer of writers ?? []) {
+        if (commits.has(writer.commitOrdinal)) continue;
+        // The full per-segment records remain available in the nodes section.
+        if (recordedWrites.length === 32) return { recordedWrites, recordedWritesTruncated: true };
+        commits.add(writer.commitOrdinal);
+        const { assignment, commitOrdinal, evaluation, targetRange, contributingRanges } = writer;
+        const [site] = assignmentSites(graph, segment, [assignment]);
+        recordedWrites.push({
+          nodeId, signal: node.signal, tick: point.tick,
+          callbackOrdinal: point.valueChangeOrdinal,
+          segment, assignment, site, commitOrdinal,
+          evaluationOrdinal: evaluation?.ordinal,
+          evaluationTick: evaluation?.tick,
+          evaluationValue: evaluation?.value,
+          targetRange, contributingRanges,
+        });
+      }
+    }
+  }
+  return recordedWrites.length ? { recordedWrites } : undefined;
+}
+
 // Return one shortest dependency chain per boundary in the original snapshot's
 // numbering. Only the overview is bounded. The graph cursor retains every link.
 export function temporalEvidencePaths(
@@ -494,12 +537,17 @@ export function temporalEvidencePaths(
       steps.push(temporalEvidenceStep(graph, node, link));
       node = link.target;
     }
+    // The boundary node is the first source on the next page. Include the
+    // root only on the final page, including a zero-hop path.
+    const ids = steps.map((step) => step.source);
+    if (node === path.root && (steps.length || !stepOffset)) ids.push(node);
     return [
       {
         nodeId,
         root: path.root,
         hops: path.hops,
         steps,
+        ...recordedPathWrites(graph, ids),
         ...(stepOffset && { stepOffset: start }),
         ...(start + steps.length < path.hops && { nextStepOffset: start + steps.length }),
         omitted: path.hops - start - steps.length,
@@ -588,6 +636,7 @@ export function temporalEvidencePages(graph: TimeGraph, operation?: AbortSignal,
         const records = endpoint?.gaps.length ? (gaps ??= gapIndex(signal)).get(id) : undefined;
         yield {
           id, node, hops, offset,
+          ...recordedPathWrites(graph, [id]),
           staticSignals: lookup?.(node),
           endpoint,
           gaps: (records ?? []).flatMap(index => {

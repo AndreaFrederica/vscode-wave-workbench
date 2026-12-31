@@ -1466,7 +1466,7 @@ export const toolDefinitions = [
   ),
   tool(
     "wave_trace_graph_page",
-    "Read a graph page, Mermaid or Markdown. Select a nodeId for inputs, consumers or gaps. Both static directions show RTL data flow. In timing graphs evidencePaths follows endpoints in order. For wave_trace_signal, staticSignals points to matching upstream and downstream signal IDs. Filtered timing gaps include references to the original records and RTL sites.",
+    "Read a graph page, Mermaid or Markdown. Select a nodeId for inputs, consumers or gaps. Both static directions show RTL data flow. In timing graphs evidencePaths follows endpoints in order and includes recordedWrites with evaluation, commit and callback ordinals when available. For wave_trace_signal, staticSignals points to matching upstream and downstream signal IDs. Filtered timing gaps include references to the original records and RTL sites.",
     {
       graphCursor: {
         type: "string",
