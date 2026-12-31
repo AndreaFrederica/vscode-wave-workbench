@@ -6,12 +6,12 @@
 
 复现本轮的短层次路径、参数化 modport 和嵌套拼接写入追踪时，使用与当前 Workbench 配套的修改版 VIDE 工作树。两个仓库并列放置时，可从 Workbench 目录运行 `npm --prefix ../vide/editors/vscode ci` 和 `npm --prefix ../vide/editors/vscode run package:vsix`，再安装生成的 VIDE 包。参数位段绑定依赖双方支持的 `interfaceRangeRequired` 字段。拼接写入依赖修改版 VIDE 提供逐段 `slice` 映射。[拼接示例与结果](RTL_TRACE_AUDIT.md#2026-12-27-嵌套拼接写入)
 
-在 Wave Workbench 工作树执行 `npm ci` 和 `npm run package:native`。驱动与负载追踪、按仿真工程追踪和 VCS KDB 模块内的 RTL 逻辑显示需要项目 fork 提供的 VIDE 接口。下面的命令固定已验证的公开基线 `cfb0a7c0`。本地核查另验证了该基线之后的层次引用和虚接口诊断改动。 [Wave Workbench 构建要求](README.md#安装) · [修改版 VIDE 提交](https://github.com/AndreaFrederica/vide/commit/cfb0a7c04e77a93e5f3f2396fc68f91bcc1b97ad) · [当前核查和平台范围](RTL_TRACE_AUDIT.md)
+在 Wave Workbench 工作树执行 `npm ci` 和 `npm run package:native`。驱动与负载追踪、按仿真工程追踪和 VCS KDB 模块内的 RTL 逻辑显示需要项目 fork 提供的 VIDE 接口。下面的命令固定到与桌面核查配套的 `890c6379`。 [Wave Workbench 构建要求](README.md#安装) · [修改版 VIDE 提交](https://github.com/AndreaFrederica/vide/commit/890c6379b378e62afeca662484525d216e703530) · [当前核查和平台范围](RTL_TRACE_AUDIT.md)
 
 ```sh
 git clone --recurse-submodules --branch wave-workbench-trace https://github.com/AndreaFrederica/vide.git
 cd vide
-git checkout --detach cfb0a7c04e77a93e5f3f2396fc68f91bcc1b97ad
+git checkout --detach 890c6379b378e62afeca662484525d216e703530
 git submodule update --init --recursive
 cd editors/vscode
 npm ci
@@ -597,6 +597,8 @@ call_trace_tool wave_trace_signal \
 [可复现的 VCS 用例](test/fixtures/trace/README.md#live-x-sources-and-driver-history) · [MCP 与 Tcl 参数](COMMANDS.md#x-来源和持续争用)
 
 ## 在桌面 VS Code 验证 VSIX
+
+在 GitHub Actions 的 `Platform VSIX` 中手动运行时勾选 `rtl_trace`。Linux x64 构建一次双请求仲裁 testbench 供各平台复用。桌面测试在对应架构安装 Wave Workbench 和固定提交的修改版 VIDE，运行 `scripts/smoke-rtl-trace.mjs`，输出 VS Code 版本、平台、架构和两种格式的图统计。 [平台验证配置](.github/workflows/release.yml)
 
 按双请求仲裁 fixture 的构建说明生成 `hart1` 目录，包含 `trace.vcd`、`trace.fst` 和同一构建配置的 Verilator JSON 与元数据。目录可复制到另一台机器，在目标系统上运行对应架构的两份 VSIX。 [双请求仲裁 fixture](test/fixtures/trace/README.md#rtl-trace-fixture)
 

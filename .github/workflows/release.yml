@@ -3,6 +3,11 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      rtl_trace:
+        description: Install Wave Workbench and the modified VIDE in desktop VS Code and test RTL Trace
+        type: boolean
+        default: false
 permissions:
   contents: read
 
@@ -12,7 +17,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &platforms
         include:
           - { platform: linux-x64, runner: ubuntu-22.04, rust: x86_64-unknown-linux-gnu }
           - { platform: linux-arm64, runner: ubuntu-22.04-arm, rust: aarch64-unknown-linux-gnu }
@@ -64,6 +69,89 @@ jobs:
           name: ${{ matrix.platform }}
           path: wave-workbench-${{ matrix.platform }}-*.vsix
           if-no-files-found: error
+      - name: Simulate the same arbiter for all desktop tests
+        if: inputs.rtl_trace && matrix.platform == 'linux-x64'
+        working-directory: test/fixtures/trace
+        run: |
+          sudo apt-get install -y liblz4-dev zlib1g-dev
+          python3 -m pip install --only-binary :all: --no-deps --target "$RUNNER_TEMP/simulator" verilator==5.48.0
+          export VERILATOR_ROOT="$RUNNER_TEMP/simulator/verilator"
+          export MAKEFLAGS=PYTHON3=python3
+          verilator="$VERILATOR_ROOT/bin/verilator_bin"
+          flags=(--top-module trace_tb +define+TRACE_PREFER_HART_1)
+          "$verilator" --json-only "${flags[@]}" --Mdir hart1 trace_tb.sv
+          for format in fst vcd; do
+            "$verilator" --cc --exe --build -j 2 "--trace-$format" "${flags[@]}" \
+              --Mdir "hart1/obj_$format" -CFLAGS "-std=c++20 -pthread" -LDFLAGS "-llz4 -lz -pthread" trace_tb.sv sim.cc
+            (cd hart1 && "./obj_$format/Vtrace_tb")
+          done
+      - uses: actions/upload-artifact@v4
+        if: inputs.rtl_trace && matrix.platform == 'linux-x64'
+        with:
+          name: arbiter
+          path: |
+            test/fixtures/trace/hart1/trace.vcd
+            test/fixtures/trace/hart1/trace.fst
+            test/fixtures/trace/hart1/Vtrace_tb.tree*.json
+          if-no-files-found: error
+  trace:
+    name: Desktop RTL Trace ${{ matrix.platform }}
+    if: inputs.rtl_trace && !cancelled()
+    needs: package
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: *platforms
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: arbiter
+          path: hart1
+      - uses: actions/checkout@v4
+        with:
+          repository: AndreaFrederica/vide
+          ref: 890c6379b378e62afeca662484525d216e703530
+          submodules: recursive
+          path: vide
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          architecture: ${{ endsWith(matrix.platform, 'arm64') && 'arm64' || 'x64' }}
+      - name: Configure the Windows compiler
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.platform == 'win32-arm64' && 'arm64' || 'x64' }}
+      - name: Build the matching VIDE package
+        working-directory: vide/editors/vscode
+        env:
+          CARGO_BUILD_JOBS: 2
+          CMAKE_BUILD_PARALLEL_LEVEL: 2
+        run: |
+          rustup toolchain install --no-self-update
+          npm ci
+          npm run package:vsix -- --target ${{ matrix.platform }} --profile release --server build
+      - name: Download desktop VS Code
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm install --no-save --ignore-scripts --no-audit --no-fund "@vscode/test-electron@2.5.2"
+          node -e "require('@vscode/test-electron').downloadAndUnzipVSCode('1.124.2').then(exe => require('node:fs').appendFileSync(process.env.GITHUB_ENV, 'TRACE_CODE=' + exe + '\n'))"
+      - name: Verify the two installed extensions through MCP and Tcl
+        shell: bash
+        env:
+          WAVE_SMOKE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          display=()
+          if [[ "$RUNNER_OS" == Linux ]]; then display=(xvfb-run -a); fi
+          "${display[@]}" node scripts/smoke-rtl-trace.mjs "$TRACE_CODE" \
+            wave-workbench-${{ matrix.platform }}-*.vsix vide/editors/vscode/vide-vscode-${{ matrix.platform }}.vsix hart1
   publish:
     if: github.ref_type == 'tag'
     needs: package

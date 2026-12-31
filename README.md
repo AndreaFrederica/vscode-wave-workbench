@@ -23,14 +23,14 @@ npm run package:native
 
 ### 安装修改版 Vide
 
-完整 RTL Trace 需要配套的修改版 VIDE。下方公开基线提供基础追踪，2026-12-27 复验的层次引用、虚接口、嵌套拼接和大工程索引优化使用本项目本地配套构建。安装时请将两个 VSIX 放到同一个扩展宿主，Remote SSH 工程使用远端宿主。[验收记录](RTL_TRACE_AUDIT.md)
+完整 RTL Trace 需要配套的修改版 VIDE。驱动与负载分析、层次引用、虚接口、嵌套拼接和按仿真工程解析 testbench 都会调用该版本的分析接口。 [验收记录](RTL_TRACE_AUDIT.md)
 
-使用本项目 fork 的 `wave-workbench-trace` 分支。以下命令固定到配套的 `cfb0a7c0` 提交。构建需要该仓库指定的 Rust 工具链、CMake 和支持 C++20 的编译器。 [Vide 分支](https://github.com/AndreaFrederica/vide/tree/wave-workbench-trace) · [配套提交](https://github.com/AndreaFrederica/vide/commit/cfb0a7c04e77a93e5f3f2396fc68f91bcc1b97ad)
+使用本项目 fork 的 `wave-workbench-trace` 分支。以下命令固定到配套的 `890c6379` 提交。构建需要该仓库指定的 Rust 工具链、CMake 和支持 C++20 的编译器。 [VIDE 分支](https://github.com/AndreaFrederica/vide/tree/wave-workbench-trace) · [配套提交](https://github.com/AndreaFrederica/vide/commit/890c6379b378e62afeca662484525d216e703530)
 
 ```sh
 git clone --recurse-submodules --branch wave-workbench-trace https://github.com/AndreaFrederica/vide.git
 cd vide
-git checkout --detach cfb0a7c04e77a93e5f3f2396fc68f91bcc1b97ad
+git checkout --detach 890c6379b378e62afeca662484525d216e703530
 git submodule update --init --recursive
 cd editors/vscode
 npm ci

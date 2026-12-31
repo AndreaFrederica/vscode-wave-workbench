@@ -106,6 +106,10 @@ function run(logName, args, commandEnv) {
   });
   const log = join(output, logName);
   writeFileSync(log, (child.stdout ?? "") + (child.stderr ?? ""));
+  const failure = join(workspace, "failure.log");
+  if (existsSync(failure)) throw Error(readFileSync(failure, "utf8"));
+  if (child.error || child.status !== 0)
+    process.stderr.write(readFileSync(log, "utf8").slice(-4096));
   if (child.error) throw Error(log, { cause: child.error });
   if (child.status !== 0) throw Error("VS Code failed. See " + log);
 }
@@ -145,4 +149,9 @@ run(
 const evidence = join(workspace, "verified.json");
 if (!existsSync(evidence))
   throw Error("No trace smoke result. See the logs in " + output);
-process.stdout.write(readFileSync(evidence, "utf8"));
+const result = readFileSync(evidence, "utf8");
+process.stdout.write(result);
+const { platform, arch } = JSON.parse(result);
+const expected = process.env.WAVE_SMOKE_PLATFORM;
+if (expected && `${platform}-${arch}` !== expected)
+  throw Error(`Expected ${expected}, VS Code ran as ${platform}-${arch}`);
