@@ -32,7 +32,9 @@
 - [x] 在 VS Code 中用封存的 VCS 采样核对菜单预览、五种 MCP 和 Tcl 调用、移动游标及工作区重开后的信号和采样来源。 [前台采样与工作区恢复](RTL_TRACE_AUDIT.md#前台采样与工作区恢复)
 - [x] 缓存已封存块，在同一时间窗一次扫描多个信号。三轮复跑并核对时间图及报告内容。 [大图耗时对照](RTL_TRACE_AUDIT.md#大图耗时对照)
 - [x] 对执行记录建立有文件指纹和波形哈希保护的连续前缀索引。回放和离线各做三轮 128 窗口复测，返回事件 SHA-256 一致，并覆盖损坏缓存、日志修改、序号缺口和重复目标。 [执行记录窗口](RTL_TRACE_AUDIT.md#大图耗时对照)
-- [ ] 统一 3,302 路大图的在线、执行记录回放和 FSDB 离线观测投影。第 484 轮已经完成三种任务并核对主要回调，完整图仍有初值、记录覆盖和 FSDB-only 变化差异。 [三模式差异](RTL_TRACE_AUDIT.md#大图耗时对照)
+- [x] 在同一份 VCS 采样范围内逐字节核对在线、回放、FSDB 配合记录离线复查的时间图。3,302 路与补采后的 3,320 路均通过，另逐项核对回调和 54 组 MCP / Tcl 分页。 [三模式全图复验](RTL_TRACE_AUDIT.md#三模式全图复验)
+- [x] 用两个读取器核对嵌套结构体与枚举数组的 22 个 FSDB 成员、45 位总线、升降序和 X/Z。三种模式下从 `ready` 续查 `packet` 的同刻三次变化。 [拆分总线续查](RTL_TRACE_AUDIT.md#拆分总线续查)
+- [x] 在 4,096 路和 CV32 两个样本上核对批量封存前后的 JSONL、尾页同刻变化及两条 FSDB 路径。 [封存参考波形](RTL_TRACE_AUDIT.md#封存参考波形)
 
 ### 2026-12-30 从总线变化追到控制输入
 
@@ -101,7 +103,7 @@
 - [x] 对照独立 KDB、Verdi NPI 的多实例接口参数、升降序位段和拼接映射。
 - [x] VCS 同范围合并写入按语句采集 NBA 标记。2 ns、4 ns 的总线和两个位选在离线、在线和回放中核对了六个标记、两次提交及四个观测缺口。 [验收数据](RTL_TRACE_AUDIT.md) · [复现](test/fixtures/trace/README.md#vcs-site-tags-for-coalesced-writes)
 - [x] 在 Linux 桌面复查四组信号、104 次 A 游标切换及六个 RTL 赋值链接。在线与回放共 18 组前台 MCP 与 Tcl 查询核对写入摘要和图表。 [性能预算](RTL_TRACE_AUDIT.md#2026-12-27-配套-vsix图表与性能预算)
-- [ ] 复验其他桌面平台。 [分阶段清单](RTL_TRACE_PLAN.md)
+- [x] 在 Linux、macOS、Windows 的 x64 和 ARM64 原生桌面安装两份 VSIX，用 VCD、FST 分别核对追踪结果。 [六平台双包验收](RTL_TRACE_AUDIT.md#六平台双包验收)
 
 ### 2026-12-26 腾讯原名接口验收
 
@@ -354,7 +356,7 @@ python3 test/compare-wave-mcp.py /path/to/wave-mcp --routes /path/to/isolated-wo
 - [x] 用 VCS 的 FSDB 和 VCD 核对混合位宽枚举及隐式递增。前台与静默 MCP 均从 `direct_q @ 5 ps` 追到 `DIRECT_MIX=00010011`。同样的嵌套混合符号表达式在 VCS 为 2，在 Verilator 为 18。追踪保留其声明和波形根值，并将常量编码留作缺口。
 - [x] 用 VCS 的 FSDB、VCD 和 KDB 核对字面量枚举范围，覆盖计数、升序与降序下标。前台与静默 MCP 的 Driver、Load 和 12 条时间查询一致。各生成项有独立身份，并指向共享的 RTL 声明。
 - [x] VCS 的 FSDB 和 VCD 复验无法确认的枚举编码。前台与静默 MCP 均返回 `enumValueUnavailable`，保留根波形值和枚举声明，详细报告忽略 VIDE revision 后一致。Mermaid 图已用 Chromium 渲染。
-- [ ] 核对 macOS 和 Windows 的 VS Code 桌面 Trace。原生 Windows x64 与 arm64 的 MCP 命名管道注册已复验通过。 [平台矩阵](https://github.com/AndreaFrederica/vscode-wave-workbench/actions/runs/45012295235)
+- [x] 核对 macOS 和 Windows 的 VS Code 桌面 Trace、原生 MCP 和 Tcl。各架构均在 VS Code 1.124.2 复核源码跳转、图和报告。 [平台矩阵](https://github.com/AndreaFrederica/vscode-wave-workbench/actions/runs/52867846032)
 - [x] 逐项核对 454 条 RTL Trace 清单中的 31 条开放项。核查表记录现有证据、验收状态和缺口，覆盖 Phase 0–7，并附本轮仿真回归、Linux 桌面实测和性能复测。 [全量核查](RTL_TRACE_AUDIT.md)
 - [x] 复验并通过 9 项 Trace 验收，覆盖隔离编译配置、Driver/Load、递归、图与报告。修复 Verdi NPI 切片别名的物理总线范围、Verilator 展开参数读取和解码器实例标识。Linux VSIX、当前 Windows x64 Node 在 Wine 下的 MCP 命名管道，以及三个真实双 hart VCS 回放用例均通过。 [修复与复验](RTL_TRACE_AUDIT.md#修复与复验)
 - [x] VCS KDB 上的静态和时间图已能绑定普通向下层次引用。复验子实例端口、局部网线、双实例引用隔离、常量索引 generate 和从 RHS 追踪的写入目标。Linux VS Code 与静默 MCP 的 `q_pair` 图一致。 [复现夹具](test/fixtures/trace/README.md#vcs-hierarchical-reads)

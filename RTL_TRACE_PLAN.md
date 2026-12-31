@@ -2,7 +2,7 @@
 
 **项目目标**　在波形中选中信号、实例、位范围和时间点，查看驱动与负载、追溯该值形成的原因，并在 Trace Explorer 和 MCP 中获得可核对的 RTL 源码、实例路径和仿真证据。支持 FST、VCD、现有 FSDB 路径，以及可选的 Verilator 执行记录和实时调试。
 
-**当前进度**　Linux VS Code 已验证修改版 VIDE、Verilator FST 和 OpenTitan FSDB 的静态图、时间因果图及 MCP 详细报告。仿真 filelist、波形旁构建清单或 VCS 生成的元数据可生成隔离的 testbench 配置。Verilator 样本已核对实际调度提交点和在线语句断点。VCS 样本已核对在线步进、信号断点、赋值入口断点及上游回放。复杂语义、通用调度器接入和 macOS、Windows 原生验收仍在计划中。PR 创建暂缓。
+**当前进度**　Linux、macOS、Windows 的 x64 和 ARM64 已在原生 VS Code 安装 Wave Workbench 与修改版 VIDE，验证 VCD、FST 的 Driver、Load、时间因果图及 MCP 详细报告。Linux x64 另测 OpenTitan FSDB、VCS KDB、在线步进、信号断点、赋值入口断点及上游回放。仿真 filelist、波形旁构建清单或 VCS 元数据可生成隔离的 testbench 配置。Verilator 样本已核对实际调度提交点和在线语句断点。复杂语义和通用调度器的支持范围见 [核查记录](RTL_TRACE_AUDIT.md)。PR 创建暂缓。
 
 [当前实现目标](IMPLEMENTATION_GOAL.md) 优先核查单信号自动追踪、时间因果图和对应的执行证据。验收与复核待办列于 [检查 TODO](CHECK_TODO.md#rtl-trace)。原理图的实数值标注及模拟事件证据见 [模拟波形计划](ANALOG_WAVE_PLAN.md)。
 
@@ -639,10 +639,11 @@ Wave Workbench 在开始追踪时按关联的仿真构建生成配置。优先�
   - [x] 并发查询在同一份仿真 filelist 更新后共享刷新后的 VIDE 会话。在隔离的 Linux VS Code 测试宿主中，用测试钩子同步并发的 filelist 检查，三轮各发出八次 MCP 查询。24 次查询均返回当前宏对应的驱动。通过 VS Code 切换到另一份 filelist 时，进行中的旧查询被拒绝，新查询使用切换后的驱动。
 - [x] 实现并验证 Windows MCP 本地 IPC，例如 Named Pipe。覆盖当前 Unix socket 路径、同工作区多 VS Code 实例及退出清理。保持 MCP stdio 桥采用本地传输。
   - [x] Windows 命名管道按会话生成随机注册名和凭证，读取时跳过损坏的登记，正常退出移除本会话记录。跨平台发现对每个候选执行有界探测。
-  - [x] Linux 两个真实 VS Code 窗口用同一工作区打开不同 FSDB，MCP 按波形路径分别返回正确的时间图，关闭一个窗口后发现与查询正常。Windows x64 Node 在 Wine 下通过命名管道冒烟，覆盖凭证拒绝、损坏旧登记、无响应候选、取消和退出清理。原生 Windows VS Code 实测仍待补。
+  - [x] Linux 两个真实 VS Code 窗口用同一工作区打开不同 FSDB，MCP 按波形路径分别返回正确的时间图，关闭一个窗口后发现与查询正常。Windows x64 Node 在 Wine 下通过命名管道冒烟，覆盖凭证拒绝、损坏旧登记、无响应候选、取消和退出清理。
   - [x] 平台打包冒烟检查通过实际 MCP stdio 与两个服务进程联调，检查多会话路由和正常退出清理。Linux 上用长临时目录实测 Unix socket 路径处理。
-- [ ] 完成 Linux/macOS/Windows 的适用构建、平台 VSIX、真实 IDE 与 MCP 冒烟验证。区分开源 Verilator/FST/VCD 必测场景和需要对应环境的既有 FSDB/KDB 场景，记录各平台实测范围。
-  - [x] 2026-12-30 在隔离的 Linux x64 VS Code 中安装两份本地 VSIX。复核 VCD、FST，另用 VCS 的 FSDB、KDB、在线记录和回放分批运行 14 组前台操作。补测 QEMU Linux ARM64、Wine Windows x64 的 MCP 和 VS Code 双包冒烟。原生 Windows 与 macOS 桌面待验收。 [桌面验收](RTL_TRACE_AUDIT.md#前台和平台验证)
+- [x] 完成 Linux/macOS/Windows 的适用构建、平台 VSIX、真实 IDE 与 MCP 冒烟验证。区分开源 Verilator/FST/VCD 必测场景和需要对应环境的既有 FSDB/KDB 场景，记录各平台实测范围。
+  - [x] 2026-12-31 六种原生桌面组合均完成打包和安装。VS Code 1.124.2 通过前台 MCP、Tcl 和详细报告复核 VCD 与 FST 的 16 条赋值、34 个时间节点、43 条边和 19 个端点。 [六平台双包验收](RTL_TRACE_AUDIT.md#六平台双包验收)
+  - [x] 2026-12-30 在隔离的 Linux x64 VS Code 中安装两份本地 VSIX。复核 VCD、FST，另用 VCS 的 FSDB、KDB、在线记录和回放分批运行 14 组前台操作。补测 QEMU Linux ARM64、Wine Windows x64 的 MCP 和 VS Code 双包冒烟。 [桌面验收](RTL_TRACE_AUDIT.md#前台和平台验证)
   - [x] Linux arm64 QEMU 与 Windows x64 Wine 下复查配套原生进程、Tcl、MCP IPC 和离线报告。Windows 版 VS Code 在 Wine 下装入两份 VSIX，并复查真实的盘符路径、静态端口映射和两种波形。 [索引与平台实测](RTL_TRACE_AUDIT.md#2026-12-27-全芯片索引优化与平台验证)
   - [x] 2026-12-26 在隔离的 Linux x64 VS Code 1.124.2 安装 Wave Workbench 0.9.33 与修改版 VIDE 1.3.0。前台 `show: true`、Tcl 及 A 游标入口复核两种开源波形的单信号报告和时间图，详见 [验收记录](RTL_TRACE_AUDIT.md)。
   - [x] 从当前工作树打包 Linux x64 的 Wave Workbench 0.9.22 与 VIDE 1.3.0，在隔离的 VS Code 1.124.2 中安装。开源 Verilator VCD 双构建验证静态与时间图、TB 配置和可选详细报告。商业 VCS 用例通过同一对包复测 RV32A 在线提交断点及回放。打包冒烟通过内置 Tcl、原生读取器和多会话 MCP 传输检查。
@@ -666,7 +667,7 @@ Wave Workbench 在开始追踪时按关联的仿真构建生成配置。优先�
 | 精确执行回放 | 单线程 Verilator 5.054 的阻塞写入、支持形式的 NBA 求值、覆盖和提交及同步 DPI 步骤。VCS T-2022.06-SP2 的 VPI 回调及选定写入的探针记录，可核对求值、提交、局部操作数和波形 | 其他调度器生成形式、多线程提交、复杂左值的精确提交、异步外部执行及更多宏展开语句的映射 |
 | 在线 Trace | Verilator harness 和 VCS T-2022.06-SP2 的暂停、继续、时钟步进、信号值与受支持的语句断点。使用同构建记录时，UI 和 MCP 可核对根与上游写入 | 其他仿真器的在线适配器、其他 VCS 版本及平台 |
 | TB 编译配置 | 隔离 `vide.toml` 接收显式 filelist、清单、已有 VIDE 配置及 VCS `vcs_rebuild`。实际 OpenTitan 用例验证 54 个编译根 | 未恢复的构建参数、无法读取的产物及部分层次化参数语义仍进入报告 |
-| 平台 | Linux x64 的真实 VS Code 和 Trace。六种原生平台均有 VSIX、包与 MCP 冒烟记录，含 Windows x64 与 arm64 命名管道。Windows x64 在 Wine 下也通过独立波形和 KDB 验证 | Linux arm64、原生 Windows 与 macOS 桌面 Trace |
+| 平台 | Linux、macOS、Windows 的 x64、ARM64 均用真实 VS Code 验证双包、VCD、FST、MCP 和 Tcl。Linux x64 另测 VCS、FSDB 和 KDB | 其他商业工具版本和平台需配套 SDK 及样本 |
 
 ### 用例
 
@@ -689,6 +690,7 @@ Wave Workbench 在开始追踪时按关联的仿真构建生成配置。优先�
 
 | 日期 | 阶段 | 已验证的证据 |
 | --- | --- | --- |
+| 2026-12-31 | 3–7 | 修改版 VIDE `890c6379` 配合 Workbench `f181b46` 通过六种原生桌面验收。`650098d` 在 3,302 路和 3,320 路核对同一监视范围内三种观测来源。`d37b950` 续查拆分结构体，`233293d` 批量核验参考波形。 [全图核对](RTL_TRACE_AUDIT.md#三模式全图复验) · [专项测试命令](test/fixtures/trace/README.md#live-x-sources-and-driver-history) |
 | 2026-12-30 | 2–7 | Wave Workbench `858e430` 和修改版 VIDE `e906df06` 工作树。核对 VCS 实例参数、打包枚举与生成作用域。用两次 CV32 长任务复核全图及报告。Linux VS Code、MCP、Tcl 从动态地址追到初始化文件。 [实测记录](RTL_TRACE_AUDIT.md#从动态地址到镜像文件) |
 | 2026-12-30 | 1–7 | Wave Workbench `858e430`、修改版 VIDE `e906df06` 工作树。VCS 47 个用例核对 544 组查询，143 个时间区间经在线、回放与离线三方比较，复读 201 份争用、门和延时输出报告。另验证 CV32 APU 的 14,048 次续查、两级延时及归档回看。 [证据和复现](RTL_TRACE_AUDIT.md#2026-12-30-从总线变化追到控制输入) |
 | 2026-12-29 | 1、4–7 | Wave Workbench `858e430`、修改版 VIDE `e906df06` 工作树。VCS T-2022.06-SP2 的 396 组常规和 93 组附加查询核对三种模式，33 份详细报告经复读。VIDE 工作区测试 754 项通过、6 项忽略。对照固定延时改动前后的 `held_driver` 静态图、动态写入及外部 PLI 缺口，实测 Linux VS Code 暂停与退出后的菜单。 [证据](RTL_TRACE_AUDIT.md#2026-12-29-从一个信号追踪-x-来源和持续争用) |
