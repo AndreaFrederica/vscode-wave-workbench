@@ -6,6 +6,43 @@ import type { mergeTemporalContinuationGraph } from "./rtl-trace";
 type TimeGraph = ReturnType<typeof mergeTemporalContinuationGraph>;
 type Relation = TimeGraph["edges"][number] | TimeGraph["gaps"][number];
 type Origins = NonNullable<Relation["additionalSources"]>;
+type SegmentSource = TimeGraph["nodes"][number]["sources"][number]
+  | ReturnType<typeof mergeStaticContinuationGraph>["assignments"][number]["sources"][number];
+const packedSourceThreshold = 32;
+
+// A time node or a static assignment can be reached from many segments.
+// Only the segment number and the local ID vary within one source list.
+function packSourcePairs(sources: SegmentSource[]) {
+  const nodes = "node" in sources[0];
+  const ids = new Uint32Array(2 * sources.length);
+  for (const [index, source] of sources.entries()) {
+    const local = "node" in source ? source.node : source.assignment;
+    ids[2 * index] = source.segment;
+    ids[2 * index + 1] = local;
+    if (ids[2 * index] !== source.segment || ids[2 * index + 1] !== local) return;
+  }
+  return () => {
+    const result = [];
+    for (let offset = 0; offset < ids.length; offset += 2) {
+      const segment = ids[offset];
+      const local = ids[offset + 1];
+      result.push(nodes ? { segment, node: local } : { segment, assignment: local });
+    }
+    return result;
+  };
+}
+
+export function compactSegmentSources(rows: { sources: SegmentSource[] }[]) {
+  for (const row of rows) {
+    // Trim spare capacity from the many short arrays grown with push().
+    if (row.sources.length < packedSourceThreshold) {
+      row.sources = row.sources.slice();
+      continue;
+    }
+    const get = packSourcePairs(row.sources);
+    if (get) Object.defineProperty(row, "sources", { get });
+  }
+}
 
 // Overlapping cones can contribute millions of segment-local references to
 // a single snapshot. Store triples densely and expand only the relations a
@@ -44,10 +81,15 @@ function packOrigins(sources: Origins) {
 // The merge has finished writing these lists. Preserve the enumerable array
 // property used by JSON export, graph pages and focused-path copies.
 export function compactTemporalSources(graph: TimeGraph) {
+  compactSegmentSources(graph.nodes);
   for (const rows of [graph.edges, graph.gaps]) {
     for (const row of rows) {
       const sources = row.additionalSources;
-      if (!sources || sources.length < 32) continue;
+      if (!sources) continue;
+      if (sources.length < packedSourceThreshold) {
+        row.additionalSources = sources.slice();
+        continue;
+      }
       const get = packOrigins(sources);
       if (get) Object.defineProperty(row, "additionalSources", { get });
     }

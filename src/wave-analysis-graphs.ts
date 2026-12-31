@@ -58,6 +58,7 @@ import {
   type StaticWalk,
 } from "./rtl-static-continuations";
 import {
+  compactSegmentSources,
   compactTemporalSources,
   staticGraphSnapshot,
   temporalGraphSnapshot,
@@ -403,6 +404,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
   ) {
     const bitExpressions = new Map();
     const graph = mergeStaticContinuationGraph(initial, walk, bitExpressions);
+    compactSegmentSources(graph.assignments);
     return saveGraph(
       staticGraphSnapshot(graph),
       {

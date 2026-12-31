@@ -1642,8 +1642,9 @@ test("combined time graphs join only the same transition and retain both edge so
     const operation = new AbortController().signal;
     const page = (cursor, section) => graphs.queryGraph("wave_trace_graph_page",
       { graphCursor: cursor, section, limit: 128 }, operation).items;
-    for (const section of ["edges", "gaps"]) {
-      assert.equal(expected[section][0].additionalSources.length, 32);
+    assert.equal(expected.nodes[0].sources.length, 33);
+    for (const section of ["nodes", "edges", "gaps"]) {
+      if (section !== "nodes") assert.equal(expected[section][0].additionalSources.length, 32);
       assert.equal(JSON.stringify(page(graphCursor, section)), JSON.stringify(expected[section]));
       assert.deepEqual(structuredClone(page(graphCursor, section)), expected[section]);
     }
@@ -2074,6 +2075,12 @@ test("combined static graphs share elaborated declarations and keep ordered evid
     links: [],
   };
   const combined = mergeStaticContinuationGraph(initial, walk);
+  const repeated = { ...walk, segments: Array(32).fill(walk.segments[0]), remaining: [] };
+  const pages = createTraceGraphs();
+  const { graphCursor } = pages.pagedStatic(initial, "drivers", "tb.q", () => "", {}, repeated);
+  const saved = pages.queryGraph("wave_trace_graph_page", { graphCursor, section: "assignments" }, new AbortController().signal);
+  assert.equal(saved.items[0].sources.length, 33);
+  assert.deepEqual(structuredClone(saved.items), mergeStaticContinuationGraph(initial, repeated).assignments);
   assert.deepEqual(combined.signals.map(({ id, instance, name }) => [id, instance, name]),
     [[0, "tb", "q"], [1, "tb", "a"], [2, "tb", "b"], [3, "tb.other", "a"]]);
   assert.deepEqual(combined.assignments[0].sources, [
