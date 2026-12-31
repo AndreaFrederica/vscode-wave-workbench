@@ -22,7 +22,7 @@ export type CompareSource = {
   backend: Backend;
   meta: Metadata;
   includeInitial?: boolean;
-  firstPage?: { start: bigint; end: bigint; blocks: QueryResult };
+  firstPage?: { start: bigint; end: bigint; blocks: QueryResult; ordered?: boolean };
 };
 type CompareSignal = Signal & {
   slice?: { offset: number; width: number } | { offsets: number[]; width: number };
@@ -320,8 +320,10 @@ export async function* readSignalEventRecords(
   ordered: boolean, limit = 4096, includeSequence = false,
 ): AsyncGenerator<[bigint, string, number | null | undefined]> {
   let firstPage = true;
-  let prefetched = !ordered && !includeSequence && source.firstPage?.start === start && source.firstPage.end === end
-    ? source.firstPage.blocks[descriptor.id] : undefined;
+  const page = source.firstPage;
+  let prefetched = !includeSequence && page?.start === start && page.end === end &&
+      (page.ordered ?? false) === ordered
+    ? page.blocks[descriptor.id] : undefined;
   while (start <= end) {
     operation.throwIfAborted();
     const block = prefetched ?? (await source.backend.request("query", {

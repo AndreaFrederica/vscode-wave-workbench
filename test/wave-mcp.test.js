@@ -236,6 +236,54 @@ test("multi-column prefetch shares physical handles and reads a truncated bounda
   ]);
 });
 
+test("ordered reference pages retain same-tick changes and stay separate from slot-end samples", async () => {
+  const requests = [];
+  const backend = {
+    async request(method, { signals, start, preserveSameTick }) {
+      assert.equal(method, "query");
+      requests.push([signals, start, preserveSameTick]);
+      if (!preserveSameTick)
+        return { q: { events: [["0", "0"], ["1", "1"], ["2", "0"]] } };
+      if (start === "0")
+        return {
+          q: {
+            events: [["0", "0"], ["1", "x"], ["1", "1"], ["2", "z"]],
+            truncated: true,
+          },
+          clk: { events: [["0", "1"]] },
+        };
+      return { q: { events: [["2", "z"], ["2", "0"]] } };
+    },
+  };
+  const q = { id: "q", width: 1 };
+  const clk = { id: "clk", width: 1 };
+  const operation = new AbortController().signal;
+  const source = await prefetchEventPage(
+    { backend, meta: { start: "0" } },
+    [q, clk],
+    0n,
+    2n,
+    operation,
+    true,
+  );
+  const rows = async (column, ordered) => {
+    const values = [];
+    for await (const event of readSignalEvents(source, column, 0n, 2n, operation, ordered))
+      values.push(event);
+    return values;
+  };
+  assert.deepEqual(await rows(q, true), [
+    [0n, "0"], [1n, "x"], [1n, "1"], [2n, "z"], [2n, "0"],
+  ]);
+  assert.deepEqual(await rows(clk, true), [[0n, "1"]]);
+  assert.deepEqual(await rows(q, false), [[0n, "0"], [1n, "1"], [2n, "0"]]);
+  assert.deepEqual(requests, [
+    [["q", "clk"], "0", true],
+    [["q"], "2", true],
+    [["q"], "0", false],
+  ]);
+});
+
 async function openFixture(t) {
   const workspace = await mkdtemp(path.join(tmpdir(), "wave-mcp-"));
   const file = path.join(workspace, "dump.fst");

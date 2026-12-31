@@ -104,6 +104,7 @@ export async function prefetchEventPage(
   start: bigint,
   end: bigint,
   operation: AbortSignal,
+  ordered = false,
 ): Promise<CompareSource> {
   if (end < start) return source;
   const widths = new Map<string, number>();
@@ -135,7 +136,7 @@ export async function prefetchEventPage(
         start: String(start),
         end: String(end),
         limit,
-        preserveSameTick: false,
+        preserveSameTick: ordered,
         rawLogic: true,
       }),
     );
@@ -145,7 +146,7 @@ export async function prefetchEventPage(
     backend: source.backend,
     meta: source.meta,
     includeInitial: source.includeInitial,
-    firstPage: { start, end, blocks },
+    firstPage: { start, end, blocks, ordered },
   };
 }
 

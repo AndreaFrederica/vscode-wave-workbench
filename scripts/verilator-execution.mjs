@@ -9,7 +9,9 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { Backend } from "../dist/backend.js";
+import { normalName } from "../dist/signal-lookup.js";
 import { findFsdbPackedMembers } from "../dist/wave-compare-array.js";
+import { prefetchEventPage } from "../dist/wave-query-batch.js";
 import {
   comparisonSignalIssue, digitalValue, femtosecondsPerTick, findComparisonSignal, readSignalEvents,
 } from "../dist/wave-compare.js";
@@ -2397,9 +2399,28 @@ async function sealVpi(
   }
 }
 
-async function referenceMembers({ backend, meta }, signal, width) {
+async function directReferenceSignals(backend, signals) {
+  // A full VPI watch list can contain thousands of declarations. Resolve
+  // ordinary paths in one catalog pass, then use the comparison resolver
+  // for slices, aliases, aggregates and ambiguous or missing names.
+  const direct = new Map();
+  const names = [...signals].filter(name => name.length <= 4096 && !/[\\{}:\s]/.test(name));
+  if (names.length < 2 || names.length > 20000) return direct;
+  const { matches, truncated } = await backend.request("matchNames", { names, query: "" });
+  if (truncated) return direct;
+  for (const name of names) {
+    const candidates = matches[name];
+    if (candidates?.length !== 1) continue;
+    const [signal] = candidates;
+    if (normalName(signal.scope + "." + signal.name, ".") === name)
+      direct.set(name, signal);
+  }
+  return direct;
+}
+
+async function referenceMembers({ backend, meta, direct }, signal, width) {
   try {
-    const descriptor = await findComparisonSignal(backend, signal);
+    const descriptor = direct.get(signal) ?? await findComparisonSignal(backend, signal);
     if (width !== undefined && descriptor.width !== width)
       throw Error("VPI and dumped signal widths differ: " + signal);
     return new Map([["", descriptor]]);
@@ -2429,7 +2450,8 @@ async function checkReferenceHistory(reference, waveform, signals, widths) {
       const meta = await backend.request("open", { path: path.resolve(filename) });
       if (!meta.supportsOrderedHistory || (meta.axis && meta.axis !== "time"))
         throw Error("Reference validation requires ordered waveform history: " + filename);
-      return { backend, meta, scale: femtosecondsPerTick(meta.scale) };
+      const direct = await directReferenceSignals(backend, signals);
+      return { backend, meta, direct, scale: femtosecondsPerTick(meta.scale) };
     }));
     const [base, probe] = sources;
     for (const edge of ["start", "end"]) {
@@ -2437,10 +2459,8 @@ async function checkReferenceHistory(reference, waveform, signals, widths) {
         throw Error("Reference and recorded waveform time ranges differ.");
     }
     const operation = new AbortController().signal;
-    async function compareHistory(signal, descriptors) {
-      if (descriptors.some(({ real, width }) => real || width !== descriptors[0].width))
-        throw Error("Reference and recorded digital signal shapes differ: " + signal);
-      const histories = sources.map((source, index) =>
+    async function compareHistory(signal, descriptors, pages) {
+      const histories = pages.map((source, index) =>
         readSignalEvents(source, descriptors[index], BigInt(source.meta.start),
           BigInt(source.meta.end), operation, true),
       );
@@ -2459,6 +2479,16 @@ async function checkReferenceHistory(reference, waveform, signals, widths) {
       }
       if (!hasSamples) throw Error("Reference validation found no values for " + signal);
     }
+    const pending = [];
+    async function compareBatch() {
+      const pages = await Promise.all(sources.map((source, index) =>
+        prefetchEventPage(source, pending.map(pair => pair.descriptors[index]),
+          BigInt(source.meta.start), BigInt(source.meta.end), operation, true),
+      ));
+      for (const { signal, descriptors } of pending)
+        await compareHistory(signal, descriptors, pages);
+      pending.length = 0;
+    }
     for (const signal of signals) {
       const [left, right] = await Promise.all(
         sources.map(source => referenceMembers(source, signal, widths.get(signal))),
@@ -2468,9 +2498,13 @@ async function checkReferenceHistory(reference, waveform, signals, widths) {
       for (const [suffix, descriptor] of left) {
         const match = right.get(suffix);
         if (!match) throw Error("Missing recorded signal member: " + signal + suffix);
-        await compareHistory(signal + suffix, [descriptor, match]);
+        if (descriptor.real || match.real || descriptor.width !== match.width)
+          throw Error("Reference and recorded digital signal shapes differ: " + signal + suffix);
+        pending.push({ signal: signal + suffix, descriptors: [descriptor, match] });
+        if (pending.length === 64) await compareBatch();
       }
     }
+    if (pending.length) await compareBatch();
   } finally {
     for (const backend of backends) backend.dispose();
   }
