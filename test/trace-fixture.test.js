@@ -759,6 +759,50 @@ test("bitwise accumulators require bounded iterations and keep both the accumula
   assert.equal(map(), undefined);
 });
 
+test("repeated loop reductions spend the static bit budget once per binding", () => {
+  const location = { uri: "file:///flags.sv", range: { start: { line: 8, character: 2 } } };
+  function reduction(base, instance, limit = 16) {
+    const signal = (offset, name, fields) => ({
+      id: base + offset, name, instance, declaration: location, ...fields,
+    });
+    const counter = { op: "signal", args: base + 2 };
+    const trace = {
+      root: base, diagnostics: [], frontier: [],
+      signals: [
+        signal(0, "flags", { packedRange: [31, 0] }),
+        signal(1, "lanes", { packedRange: [511, 0] }),
+        signal(2, "i", { proceduralLoopVariable: true }),
+        signal(3, "N", { parameterValue: { bits: limit.toString(2), signed: false } }),
+      ],
+      assignments: [{
+        instance, kind: "blocking", location, targets: [base],
+        value: { op: "binary", args: [
+          "bitOr", { op: "signal", args: base },
+          { op: "packedIndexedSelect", args: [base + 1, [counter], [[15, 0], [31, 0]]] },
+        ] },
+        inputs: [
+          { signal: base, kind: "data", location },
+          { signal: base + 1, kind: "data", location },
+          { signal: base + 2, kind: "data", location, loopIndex: { start: 0, endParameter: base + 3 } },
+          { signal: base + 3, kind: "control", location },
+        ],
+      }],
+    };
+    return { signal: instance + ".flags", trace, coverage: staticTraceCoverage(trace) };
+  }
+  // Each copy costs 32 bits × 4 inputs × 16 lanes. The ninth used to
+  // create a second assignment with no bit table and starve the next instance.
+  const segments = Array.from({ length: 9 }, (_, i) => reduction(10 + 4 * i, "tb.a"));
+  segments.push(reduction(4, "tb.b"), reduction(51, "tb.a", 2));
+  const graph = mergeStaticContinuationGraph(reduction(0, "tb.a").trace, {
+    status: "resolvedWithinScope", segments, links: [],
+  });
+  assert.deepEqual(graph.assignments.map(site => site.sources.length), [10, 1, 1]);
+  const reads = graph.assignments.map(site => site.bitDependencies[0].reads[1]);
+  assert.deepEqual(reads.map(read => [read.signal, read.bits.length]), [[1, 16], [5, 16], [1, 2]]);
+  assert.deepEqual(reads[2].bits, [0, 32]);
+});
+
 test("static loop bit paths require a proven counter and disjoint writes", () => {
   const { focusPackedTrace } = require("../dist/rtl-trace-bits");
   const location = { uri: "file:///loop.sv", range: { start: { line: 3, character: 0 } } };
@@ -789,6 +833,23 @@ test("static loop bit paths require a proven counter and disjoint writes", () =>
   ], "all");
   assert.deepEqual(result.paths.map(path => path.status), ["found", "unreachable"]);
   assert.deepEqual(result.edges.map(edge => [edge.input.bit, edge.output.bit]), [[2, 2]]);
+  const guarded = bits => ({
+    ...trace,
+    signals: [...trace.signals, {
+      id: 10, name: "ENABLE", instance: "tb", declaration: location,
+      instanceParameterValue: { bits, signed: false },
+    }],
+    assignments: [{
+      ...write,
+      guards: [{ location, takenWhenTrue: true, expression: { op: "signal", args: 10 } }],
+    }],
+  });
+  const disabled = guarded("0");
+  const variants = mergeStaticContinuationGraph(guarded("1"), {
+    status: "resolvedWithinScope", links: [],
+    segments: [{ signal: "tb.q", trace: disabled, coverage: staticTraceCoverage(disabled) }],
+  });
+  assert.deepEqual(variants.assignments.map(site => site.bitDependencies.length), [3, 0]);
   const aliases = { ...write, targetIndex: { op: "binary", args: [
     "bitAnd", counter, { op: "literal", args: ["1", false] },
   ] } };

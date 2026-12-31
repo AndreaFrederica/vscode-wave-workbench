@@ -238,6 +238,7 @@ Wave Workbench 在开始追踪时按关联的仿真构建生成配置。优先�
 
 ## Phase 3　静态 Trace Explorer 与 MCP
 
+- [x] 对同一条循环赋值在多次续查中复用位依赖。用 CV32 两份完整 Load 遍历验证归并后的赋值与反馈，覆盖局部 ID 重排以及参数、守卫变化。 [验收记录](RTL_TRACE_AUDIT.md#循环赋值的位依赖与重复续查)
 - [x] 实现 VIDE 客户端、信号解析、实例映射和统一 Trace Service。复用 `src/kdb.ts`、`src/verilator.ts` 的 DesignSession、`src/source-sync.ts` 以及已有路径配置。
 - [x] 先贯通 FST 中一个单模块信号，再加入端口跨模块、重复实例、generate、切片和常量连接。用 DesignSession 验证映射，保留 `unresolved`/partial 并返回具体原因。
   - [x] Verilator JSON 基础端口连接已合并进跨实例图，包括简单变量引用、命名和位置端口，以及生成实例的一位选择。边保存源和目标位索引。

@@ -165,7 +165,7 @@ type ScopedBindings = ReadonlyMap<number | string, ScopedBinding>;
 
 function remap(
   expression: GuardExpression,
-  ids: Map<number, number>,
+  ids: Pick<ReadonlyMap<number, number>, "get">,
   scopedIds?: ScopedBindings,
   generateIndices?: ReadonlyMap<string, number>,
   packedDimensions?: ReadonlyMap<number, [number, number][]>,
@@ -187,6 +187,8 @@ function remap(
   const right = remap(expression.args[1], ids, scopedIds, generateIndices, packedDimensions, transformBounds);
   return left && right && { op: expression.op, args: [left, right] };
 }
+
+export { remap as remapGuard };
 
 function remapWaitPredicates(
   predicates: VideTrace["assignments"][number]["waitPredicates"],

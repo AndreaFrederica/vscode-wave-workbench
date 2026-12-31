@@ -18,7 +18,7 @@ import {
   type TraceWalkProgress,
   type VideTrace,
 } from "./rtl-trace";
-import { remapLoopIndex, remapValue } from "./rtl-trace-instances";
+import { remapGuard, remapLoopIndex, remapValue } from "./rtl-trace-instances";
 import { loopBitDependencies } from "./rtl-trace-bits";
 import { createMermaidFlowchart, mermaidMarkdownParts } from "./trace-mermaid";
 
@@ -326,6 +326,35 @@ function projectedFeedback(
   );
 }
 
+// The same source site can have different bounds, selectors or guards in
+// another binding. Include constants referenced only by expressions too.
+function loopBinding(
+  relation: VideTrace["assignments"][number],
+  localSignals: ReadonlyMap<number, number>,
+  descriptors: ReadonlyMap<number, VideTrace["signals"][number]>,
+) {
+  const operands = new Set([...relation.targets, ...relation.inputs.map(input => input.signal)]);
+  const ids = {
+    get(id: number) {
+      operands.add(id);
+      return localSignals.get(id);
+    },
+  };
+  const value = relation.value && remapValue(relation.value, ids);
+  const index = relation.targetIndex && remapValue(relation.targetIndex, ids);
+  const guards = relation.guards?.map(({ expression, takenWhenTrue }) =>
+    [expression && remapGuard(expression, ids), takenWhenTrue]);
+  const bindings = [...operands].map(id => {
+    const signal = descriptors.get(id);
+    return [
+      signal?.packedRange, signal?.signed, signal?.proceduralLoopVariable,
+      signal?.parameterValue ?? signal?.instanceParameterValue ?? signal?.packageParameterValue,
+      signal?.enumValue,
+    ];
+  });
+  return [value, index, guards, relation.unresolvedControlOnly, relation.targetIndexedPart, bindings];
+}
+
 export function mergeStaticContinuationGraph(
   initial: VideTrace,
   walk?: StaticWalk,
@@ -385,6 +414,7 @@ export function mergeStaticContinuationGraph(
   let root = 0;
   let hasProjection = false;
   let loopBitBudget = 16_384;
+  const loopTables = new Map<string, Assignment["bitDependencies"]>();
   const traces = [
     initial,
     ...(walk?.segments ?? []).map((segment) =>
@@ -412,6 +442,14 @@ export function mergeStaticContinuationGraph(
     }
     if (segment === 0) root = localSignals.get(trace.root)!;
     let descriptors: Map<number, Signal> | undefined;
+    const remapBits = (mappings: Assignment["bitDependencies"]) =>
+      mappings?.map(({ targetBit, reads }) => ({
+        targetBit,
+        reads: reads.flatMap(({ signal, bits }) => {
+          const combined = localSignals.get(signal);
+          return combined === undefined ? [] : [{ signal: combined, bits }];
+        }),
+      }));
     for (const [assignment, relation] of trace.assignments.entries()) {
       const {
         kind,
@@ -443,15 +481,6 @@ export function mergeStaticContinuationGraph(
         relation.wordRead ||
         relation.inputs.some((input) => input.readBits || input.interfaceRange)
       );
-      let bitDependencies = relation.bitDependencies;
-      if (!bitDependencies && loopBitBudget && relation.inputs.some(input => input.loopIndex)) {
-        descriptors ??= new Map(trace.signals.map(signal => [signal.id, signal]));
-        const result = loopBitDependencies(relation, descriptors, loopBitBudget);
-        if (result) {
-          loopBitBudget -= result.work;
-          bitDependencies = result.mappings;
-        }
-      }
       const dependencies = {
         kind,
         primitive: relation.primitive,
@@ -500,16 +529,26 @@ export function mergeStaticContinuationGraph(
           ...relation.targetField,
           signal: localSignals.get(relation.targetField.signal)!,
         },
-        bitDependencies: bitDependencies?.map(
-          ({ targetBit, reads }) => ({
-            targetBit,
-            reads: reads.flatMap(({ signal, bits }) => {
-              const combined = localSignals.get(signal);
-              return combined === undefined ? [] : [{ signal: combined, bits }];
-            }),
-          }),
-        ),
+        bitDependencies: remapBits(relation.bitDependencies),
       };
+      // Different frontier paths can reach the same loop with new local ids.
+      // Cache in merged ids, including the bounds and guards that decide
+      // which lanes execute. A duplicate must still hit after budget exhaustion.
+      if (!relation.bitDependencies && !relation.targetElementIndex && !targetRange &&
+          relation.inputs.some(input => input.loopIndex)) {
+        descriptors ??= new Map(trace.signals.map(signal => [signal.id, signal]));
+        const loopKey = JSON.stringify([dependencies, loopBinding(relation, localSignals, descriptors)]);
+        if (loopTables.has(loopKey)) {
+          dependencies.bitDependencies = loopTables.get(loopKey);
+        } else if (loopBitBudget) {
+          const result = loopBitDependencies(relation, descriptors, loopBitBudget);
+          if (result) {
+            loopBitBudget -= result.work;
+            dependencies.bitDependencies = remapBits(result.mappings);
+            loopTables.set(loopKey, dependencies.bitDependencies);
+          }
+        }
+      }
       const key = JSON.stringify(dependencies);
       let combined = relationIds.get(key);
       const bitExpression =
