@@ -328,12 +328,17 @@ async function run(workspace) {
     });
     assert(paths.paths.every(path => path.status === "found"));
     assert(paths.schematic.graph.nodes.some(node => node.signal === grant.sourceSignal));
+    // End the first report on Load, then reopen all three original cursors.
+    assert.deepEqual(await near(downstream.metadata.root, "consumers", downstream.graphCursor), staticLoads);
     const tclOverview = await call("wave_tcl", {
       waveform,
       script: `waveTool wave_trace_signal {${JSON.stringify({ signal, tick: "5", historyStart: "0", vcsWatch })}}`,
     });
     assert.deepEqual(JSON.parse(tclOverview.result).timing.summary, overview.timing.summary);
     assert.deepEqual(JSON.parse(tclOverview.result).vcsWatchPlan, overview.vcsWatchPlan);
+    assert.deepEqual(await call("wave_trace_graph_page", evidenceArgs), evidence);
+    assert.deepEqual(await near(upstream.metadata.root, "inputs", upstream.graphCursor), staticInputs);
+    assert.deepEqual(await near(downstream.metadata.root, "consumers", downstream.graphCursor), staticLoads);
     const first = await call("wave_trace_signal", {
       waveform, signal, tick: "5", historyStart: "0",
       maxDepth: 1, followContinuations: 0,

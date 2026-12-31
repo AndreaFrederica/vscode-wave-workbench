@@ -333,6 +333,7 @@ export function createAnalysisTools<V extends AnalysisView>(
     }
     if (name === "wave_trace_signal") {
       if (args.sessionId === undefined) await viewer?.ready;
+      if (progress) graphs.releaseIndexes();
       const storage = createTraceStorage({ linkSignals: true });
       const batch = createTraceGraphs(storage, workspace);
       const budget = progress?.continuationBudgetMs ?? Number(args.continuationBudgetMs ?? traceContinuationTimeout);

@@ -246,6 +246,7 @@ export function createTraceStorage(options?: { linkSignals: boolean }) {
     string,
     {
       sections: GraphSections;
+      reportCursors?: readonly string[];
       waveform?: string;
       temporal?: Parameters<typeof traceGraphPaths>[0];
       evidence?: ReturnType<typeof temporalEvidencePages>;
@@ -263,13 +264,32 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
   const { retained, graphs } = storage;
   const link = directory ? reportSourceLinks(directory) : undefined;
   function trim() {
-    while (graphs.size > 4) graphs.delete(graphs.keys().next().value!);
+    // Time nodes refer to sibling Driver/Load IDs. Keep the last four
+    // snapshots, plus any siblings at the eviction boundary (at most two).
+    while (graphs.size > 4) {
+      const [cursor, graph] = graphs.entries().next().value!;
+      const oldest = graph.reportCursors ?? [cursor];
+      if (graphs.size - oldest.length < 4) break;
+      for (const key of oldest) graphs.delete(key);
+    }
     if (retained.size <= 4) return;
     const idle = [...retained].filter(([, entry]) => !entry.busy);
     for (const [cursor] of idle.slice(0, -4)) retained.delete(cursor);
   }
+  function releaseIndexes() {
+    // Readers in flight hold their own index. New reads can rebuild it from
+    // the immutable graph without replaying any signal or changing its IDs.
+    for (const graph of graphs.values()) {
+      graph.evidence = undefined;
+      if (graph.staticTrace) graph.staticTrace.evidence = undefined;
+    }
+  }
   function publish(batch: ReturnType<typeof createTraceStorage>) {
-    for (const [cursor, graph] of batch.graphs) graphs.set(cursor, graph);
+    const reportCursors = [...batch.graphs.keys()];
+    for (const [cursor, graph] of batch.graphs) {
+      if (reportCursors.length > 1) graph.reportCursors = reportCursors;
+      graphs.set(cursor, graph);
+    }
     for (const [cursor, state] of batch.retained) retained.set(cursor, state);
     trim();
   }
@@ -454,8 +474,11 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
     const graph = graphs.get(graphCursor);
     if (!graph)
       throw Error("This trace graph cursor is unavailable. Start a new trace.");
-    graphs.delete(graphCursor);
-    graphs.set(graphCursor, graph);
+    for (const cursor of graph.reportCursors ?? [graphCursor]) {
+      const sibling = graphs.get(cursor)!;
+      graphs.delete(cursor);
+      graphs.set(cursor, sibling);
+    }
     return graph;
   }
 
@@ -1020,6 +1043,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
       );
     },
     timingEvidence,
+    releaseIndexes,
     publish,
     diagramPages: (graphCursor: string) => getGraph(graphCursor).mermaid(),
     reportParts: (graphCursor: string) => getGraph(graphCursor).reportParts(),

@@ -1164,6 +1164,58 @@ test("report search preserves time node IDs, callback order and evidence offsets
   await assert.rejects(read("pathCandidates", { tick: Number(tick) }), /decimal tick/);
 });
 
+test("paging the last static direction keeps a report's time and static cursors together across jobs", async () => {
+  const storage = createTraceStorage();
+  const session = createTraceGraphs(storage);
+  const operation = new AbortController().signal;
+  function publish(tick) {
+    const batch = createTraceStorage({ linkSignals: true });
+    const graphs = createTraceGraphs(batch);
+    const temporal = {
+      roots: [0], nodes: [{ signal: "tb.out", point: { tick, value: "1" }, sources: [] }],
+      edges: [], gaps: [], assignmentSources: [],
+    };
+    const options = { mermaid: () => [], report: () => [] };
+    const timing = graphs.saveGraph(temporalGraphSnapshot(temporal), { ...options, temporal }).graphCursor;
+    const save = direction => {
+      const graph = { root: 0, signals: [{ id: 0, name: "out", instance: "tb" }],
+        assignments: [], gaps: [], feedbackEdges: [] };
+      return graphs.saveGraph(staticGraphSnapshot(graph), {
+        ...options, staticTrace: { graph, direction },
+      }).graphCursor;
+    };
+    const cursors = [timing, save("drivers"), save("loads")];
+    session.publish(batch);
+    return cursors;
+  }
+  const read = (graphCursor, section, fields) =>
+    session.readGraph("wave_trace_graph_page", { graphCursor, section, ...fields }, operation);
+  const first = publish("11");
+  const before = await read(first[0], "evidencePaths");
+  for (const cursor of first.slice(1)) {
+    await read(cursor, "inputs", { nodeId: 0 });
+    await read(cursor, "pathCandidates", { signalFilter: "out" });
+  }
+  const current = session.timingEvidence(first[0], operation);
+  await read(first[2], "pathCandidates");
+  session.releaseIndexes();
+  assert.equal(storage.graphs.get(first[0]).evidence, undefined);
+  assert.equal(storage.graphs.get(first[1]).staticTrace.evidence, undefined);
+  const second = publish("12");
+  assert.deepEqual(await read(first[0], "evidencePaths"), before);
+  assert.notEqual(session.timingEvidence(first[0], operation), current);
+  assert.deepEqual((await read(first[1], "inputs", { nodeId: 0 })).items, []);
+  // Touching any sibling promotes the whole report.
+  const third = publish("13");
+  for (const cursor of second) await assert.rejects(read(cursor, "pathCandidates"), /unavailable/);
+  for (const cursor of [...first, ...third]) assert.equal((await read(cursor, "pathCandidates")).total, 1);
+  assert.equal(storage.graphs.size, 6);
+  for (let i = 0; i < 4; i++)
+    session.saveGraph({ kind: "static", metadata: {}, sections: {} }, { mermaid: () => [], report: () => [] });
+  assert.equal(storage.graphs.size, 4);
+  for (const cursor of third) await assert.rejects(read(cursor, "pathCandidates"), /unavailable/);
+});
+
 test("path export follows joined gaps and retains original evidence through cycles", () => {
   const assignment = { kind: "blocking", location: {
     uri: "file:///fixture.sv", range: { start: { line: 2, character: 1 } },
