@@ -285,7 +285,7 @@ test("live VCS, replay and offline X sources agree through MCP and Tcl", {
   });
 
   await t.test("VCS plans upstream watches and checks each nested FSDB member", async () => {
-    const project = build("watch_members", ["clk", "ready", "packet"]);
+    const project = build("watch_members", ["clk", "ready", "packet", "data"]);
     const { top, work, waveform, launch } = project;
     const header = JSON.parse(fs.readFileSync(project.executionLog, "utf8").split("\n")[0]);
     const packet = header.observationCoverage.signals.find(row => row.signal === "packet");
@@ -346,16 +346,19 @@ test("live VCS, replay and offline X sources agree through MCP and Tcl", {
       for (const source of [streamed, { ...streamed, executionLog: project.executionLog }, projection]) {
         const shallow = { ...source, tick: "1", maxDepth: 1 };
         const tool = source.liveSessionId ? "wave_live_trace" : "wave_trace_context";
-        const startup = await call(tool, { ...shallow, tick: "0" });
-        const { nodes, gaps } = startup.context.temporalTrace;
-        const first = gaps.filter(gap => gap.reason === "staticBudget");
-        assert.deepEqual(first.map(gap => gap.continuation?.changeOrder), [1, 2, 3]);
-        const last = first.at(-1);
-        assert.equal(nodes[last.anchor].valueChangeOrdinal, undefined);
-        const continued = await call(tool, { ...shallow, ...last.continuation });
-        const resumed = continued.context.temporalTrace.nodes.filter(node => node.signal === continued.root);
-        assert.deepEqual(resumed.map(node => node.orderAtTick), [3]);
-        assert.equal(resumed[0].value, nodes[last.anchor].value);
+        for (const [output, input] of [["ready", "packet"], ["packet", "data[7:0]"]]) {
+          const startup = await call(tool, { ...shallow, signal: `${top}.${output}`, tick: "0" });
+          const { nodes, gaps } = startup.context.temporalTrace;
+          const first = gaps.filter(gap => gap.reason === "staticBudget");
+          assert.deepEqual(first.map(gap => gap.continuation?.changeOrder), [1, 2, 3]);
+          const last = first.at(-1);
+          assert.equal(last.continuation.signal, `${top}.${input}`);
+          assert.equal(nodes[last.anchor].valueChangeOrdinal, undefined);
+          const continued = await call(tool, { ...shallow, ...last.continuation });
+          const resumed = continued.context.temporalTrace.nodes.filter(node => node.signal === continued.root);
+          assert.deepEqual(resumed.map(node => node.orderAtTick), [3]);
+          assert.equal(resumed[0].value, nodes[last.anchor].value);
+        }
         const result = await call(tool, shallow);
         const word = result.context.observations.find(row => row.waveformSignal === `${top}.packet`);
         assert(!result.context.unmapped.includes(word.signal));
@@ -364,10 +367,13 @@ test("live VCS, replay and offline X sources agree through MCP and Tcl", {
         assert.deepEqual(inputs.map(gap => gap.continuation), [1, 2, 3].map(changeOrder => ({
           signal: `${top}.packet`, tick: "1", changeOrder, ...(source.liveSessionId && { liveSessionId }),
         })));
-        const followed = await call("wave_trace_signal", { ...shallow, followContinuations: 8 });
+        const followed = await call("wave_trace_signal", { ...shallow, followAllContinuations: true });
         const timing = followed.timing.graphSnapshot;
         assert.equal(timing.sections.queryFailures, 0);
-        assert.equal(timing.metadata.gapSummary.byReason.staticBudget.joined, 4);
+        // Four links reach packet, then fifteen reads resume on data.
+        assert.deepEqual(timing.metadata.gapSummary.byReason.staticBudget, {
+          joined: 19, pending: 0, unmatched: 0, unresolved: 0,
+        });
         assert.equal(timing.metadata.gapSummary.unmatched, 0);
       }
       for (const result of [

@@ -1097,15 +1097,16 @@ export function createAnalysisObservations<V extends AnalysisView>(
           (!packed && !bindings.has(gap.signal) && !dumpedWords.has(gap.signal))
         )
           continue;
-        // A split dump resumes on the same sampled declaration. Its local
-        // change order survives even when startup lacks a callback ordinal.
-        // A bit projection can have fewer changes than its parent word.
+        // Local change order survives startup even without a global callback
+        // ordinal. A projection can have fewer changes than the whole word.
         const anchor = gap.anchor === undefined ? undefined : temporalTrace.nodes[gap.anchor];
         const sameWordOrder =
           historyCutoff === undefined &&
           gap.bit === undefined &&
           anchor !== undefined &&
-          (anchor.valueChangeOrdinal !== undefined || sampledPacked.has(gap.signal)) &&
+          anchor.bit === undefined &&
+          !anchor.initialSample &&
+          !anchor.unorderedMembers &&
           anchor.signal === gap.signal &&
           anchor.tick === gap.tick &&
           anchor.orderAtTick === gap.orderAtTick;
