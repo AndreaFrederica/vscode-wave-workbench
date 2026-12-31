@@ -16,6 +16,12 @@
 
 第 507、508 轮定位到被 FSDB 拆行的完整声明。在线图比回放多 37 组信号、时间和值，涉及 `mhpmevent_q`、`index_nodes`、`apu_read_regs` 等。以 VPI 整条声明为单位恢复历史后，第 524 轮的三种模式在前 96 次续查中均得到 2,047 个节点、2,893 条边。`x_watch_members_tb.sv` 在 tick 1 连续改变 `packet` 三次。槽末观察值为 `000100000`，三种时间图均标明 `orderAtTick=3`。旧筛选条件在同一用例中丢失该次序。 [操作步骤](RTL_TRACE_QUICKSTART.md#按在线会话的采样范围离线复查)
 
+### 前台采样与工作区恢复
+
+Linux x64 的 VS Code 1.151.0 中，分别打开 `x_watch_members_tb.ready @ 4` 和 `apu_en_o @ 445000` 的 FSDB 并绑定对应 KDB。前台 MCP 和 `waveTool` 对照 `wave_trace_context`、`wave_trace_signal`、`wave_trace_active_drivers`、`wave_driver_contributors`、`wave_present_trace`。归一化各次生成的查询游标和重复添加信号产生的可见状态后，两个样本的五组回复逐字段一致。3,302 路记录中 `apu_en` 的 #9628 先于 `apu_en_o` 的 #9629。菜单预览展示了打包总线在 tick 1 的第三次变化。证据位于 `live-x/ui/slots531` 和 `live-x/ui/slots532`。
+
+在「结合执行记录追踪 A 游标」中选择 VCS 在线采样并自动续查，`ready` 从 tick 4 的 0 刷新至 tick 1 的 1。关闭整个测试窗口再打开该工作区，复核「已恢复的追踪结果」、`provider.kind=recording`、游标和 JSONL 路径。该轮验证了保存结果的恢复。证据位于 `live-x/ui/refresh534`。类型检查、扩展构建和 29 项真实 VCS 专项回归通过。
+
 ### 打包结构体和块内信号的静态清单
 
 对第 478 轮排除的 9 个对象逐一运行 VCS。6 个打包结构体和两个命名 `always_comb` 块内的 `special_res` 向量可以采样。字符串 `image` 无法作为数字信号注册。新探针记录了 108 个打包结构体的实际位宽。用同一源码、实例和行号匹配 KDB 后，旧清单也能从结构体叶字段和块内声明恢复这些宽度。第 519、520 轮分别读取新旧构建记录，8,899 次静态续查均无查询失败，MCP、Tcl 与导出的 3,310 路清单顺序一致，仍有 `unresolvedRelations`。第 526 轮按清单执行并封存 54,279 条值回调、6,685 条语句进入记录。动态索引选择的存储器字需在观察到地址后补采。

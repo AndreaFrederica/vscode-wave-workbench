@@ -221,9 +221,9 @@ export function createTraceTool<V extends AnalysisView>(
     // A range scan uses the declaration's change ordinals, then filters lanes.
     // Focusing a [bit:bit] part here would renumber the callback sequence.
     const sampleSlots = live || (!staticQuery && limits.observationSource === "recording");
-    if (!preview && !contentionRange && (!sampleSlots ||
-        /\[\s*-?\d+\s*:\s*-?\d+\s*\]$/.test(signal) || result.trace.assignments.some(site => site.primitive)))
-      result = await focusWaveTrace(viewer, result, signal, direction, staticQuery ? "static" : "temporal");
+    if (!preview && !contentionRange)
+      result = await focusWaveTrace(viewer, result, signal, direction,
+        staticQuery ? "static" : sampleSlots ? "sampled" : "temporal");
     operation.throwIfAborted();
     const trace = preview ? result.trace : await bindStaticFrontier(viewer, result);
     operation.throwIfAborted();

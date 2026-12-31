@@ -506,9 +506,14 @@ export function createAnalysisBindings<V extends AnalysisView>(
     result: WaveTraceResult,
     fullname: string,
     direction: TraceDirection,
-    mode: "static" | "temporal" = "static",
+    mode: "static" | "temporal" | "sampled" = "static",
   ) {
     if (result.aggregateRoot) return result;
+    // A VPI watch samples the declaration as a whole. Keep its change
+    // ordinals intact unless the query selects a part or a primitive.
+    if (mode === "sampled" && !/\[\s*-?\d+\s*:\s*-?\d+\s*\]$/.test(fullname) &&
+        !result.trace.assignments.some(site => site.primitive))
+      return result;
     const { bit, range, projected } = tracePackedSelection(result.signal);
     const member = result.packedRoot?.member;
     const fragment = result.packedRoot && result.signal.width < result.packedRoot.width;
@@ -550,7 +555,7 @@ export function createAnalysisBindings<V extends AnalysisView>(
         selection,
         direction,
         bindings,
-        mode,
+        mode === "sampled" ? "temporal" : mode,
       ),
     };
   }

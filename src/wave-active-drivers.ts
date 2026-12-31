@@ -775,6 +775,7 @@ export function summarizeDrivers(
     requestedTick: context?.tick,
     timescale: context?.scale,
     ...(context && { cursorSampling: "settled" }),
+    ...(context?.provider?.kind === "recording" && { observationSource: "recording" as const }),
     ...(cursor && {
       cursorExecution: {
         status: cursor.tick === context?.tick ? "committed" : "held",

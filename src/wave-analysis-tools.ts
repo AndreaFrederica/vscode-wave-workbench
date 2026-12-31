@@ -458,7 +458,8 @@ export function createAnalysisTools<V extends AnalysisView>(
     }
     if ((name === "wave_driver_contributors" || name === "wave_trace_active_drivers") &&
       args.sessionId !== undefined) {
-      if (args.tick !== undefined || args.changeOrder !== undefined || args.executionLog !== undefined)
+      if (args.tick !== undefined || args.changeOrder !== undefined || args.executionLog !== undefined ||
+          args.observationSource !== undefined)
         throw Error("A static RTL session has no waveform time or execution recording.");
       const selector = name === "wave_driver_contributors" ? driverSelector(args) : undefined;
       const selection = args.file === undefined && args.path === undefined
@@ -491,7 +492,8 @@ export function createAnalysisTools<V extends AnalysisView>(
         throw Error("Specify a tick when selecting a change order.");
       const trace = await request(
         args.tick === undefined ? "wave_trace_drivers" : "wave_trace_context",
-        { historyStart: "auto", ...query, signal, output: "trace" }, operation, requestProject,
+        { historyStart: args.observationSource === "recording" ? "0" : "auto", ...query, signal, output: "trace" },
+        operation, requestProject,
       ) as UnknownTrace;
       if (!trace.signals || !trace.assignments)
         throw Error("A signal-level VIDE trace is required for driver analysis.");

@@ -331,6 +331,13 @@ test("live VCS, replay and offline X sources agree through MCP and Tcl", {
       });
       const context = await call("wave_trace_context", projection);
       assert.deepEqual(context.context.provider, { kind: "recording", sampling: "endOfSlot" });
+      const drivers = await call("wave_trace_active_drivers", projection);
+      assert.equal(drivers.observationSource, "recording");
+      const driver = drivers.drivers[0];
+      const contributors = await call("wave_driver_contributors", { ...projection, driverId: driver.driverId });
+      assert.equal(contributors.observationSource, "recording");
+      assert.deepEqual(contributors.driver, driver);
+      assert(driver.contributors.some(row => row.tick === "1" && row.changeOrder === 3));
       const streamed = args("ready", "4", { liveSessionId, historyStart: "0", maxDepth: 8 });
       for (const result of [
         context,
@@ -559,6 +566,9 @@ test("live VCS, replay and offline X sources agree through MCP and Tcl", {
       assert.match(streamed.title, /q @ 5 · callback #6/);
       const recorded = await call("wave_present_trace", { ...handoff, executionLog, apply: true });
       assert.deepEqual(streamed.schematic, recorded.schematic);
+      const sampled = await call("wave_present_trace", { ...handoff, executionLog, observationSource: "recording" });
+      assert.equal(sampled.observationSource, "recording");
+      assert.deepEqual(sampled.schematic, streamed.schematic);
       assert.deepEqual(recorded.signals.added, [handoff.signal, "x_held_driver_tb.second"]);
       assert.equal(recorded.cursor.tick, "5");
       assert.equal(recorded.schematic.locations.length, 4);

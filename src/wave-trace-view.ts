@@ -142,6 +142,7 @@ export function createWaveTraceView(
         backend: Viewer["backend"];
         tick: string;
         executionFile?: string;
+        observationSource?: "recording";
         refresh?: AbortController;
       }
     | undefined;
@@ -474,11 +475,13 @@ export function createWaveTraceView(
           viewer,
           session.result,
           requested,
-          "auto",
+          session.observationSource ? "0" : "auto",
           await verifyWaveTrace(viewer, session.result),
           session.bindings,
           refresh.signal,
           session.executionFile,
+          undefined,
+          { observationSource: session.observationSource },
         );
         if (current())
           await showWaveEvidence(
@@ -582,7 +585,7 @@ export function createWaveTraceView(
           await showSignalTrace(
             viewer,
             fullname,
-            liveSessionId ? "live" : "context",
+            liveSessionId ? "live" : snapshot?.evidence?.provider.kind === "recording" ? "watchContext" : "context",
             point.continuation?.tick ?? point.tick,
             liveSessionId ? liveTraceRecording : snapshot?.executionFile,
             point.continuation?.changeOrder,
@@ -926,7 +929,7 @@ export function createWaveTraceView(
   async function showSignalTrace(
     viewer: Viewer,
     fullname: string,
-    mode: SignalTraceMode | "live",
+    mode: SignalTraceMode | "live" | "watchContext",
     tick?: string,
     executionFile?: string,
     changeOrder?: number,
@@ -948,6 +951,18 @@ export function createWaveTraceView(
       )?.[0];
       if (!filename || viewer.disposed) return;
       executionFile = filename.fsPath;
+      if (mode === "recordedContext" && isFsdb(viewer.uri.fsPath)) {
+        const chinese = vscode.env.language.startsWith("zh");
+        const choice = await vscode.window.showQuickPick([
+          { mode, label: chinese ? "按 FSDB 波形追踪" : "Trace using FSDB values" },
+          { mode: "watchContext", label: chinese ? "按 VCS 在线采样追踪" : "Trace using VCS watch samples" },
+          { mode: "watchContext", follow: true,
+            label: chinese ? "按 VCS 在线采样追踪并自动续查" : "Trace using VCS watch samples and follow continuations" },
+        ] as const, { title: `${fullname} @ ${tick}` });
+        if (!choice || viewer.disposed) return;
+        mode = choice.mode;
+        followContinuations = "follow" in choice;
+      }
     }
     if (
       mode === "report" || mode === "recordedReport" || mode === "liveReport" ||
@@ -1068,7 +1083,9 @@ export function createWaveTraceView(
     const live = mode === "live" ? getLive() : undefined;
     if (mode === "live" && !live)
       throw Error("Start a live simulation harness first.");
-    const withContext = mode === "context" || mode === "recordedContext";
+    const observationSource = mode === "watchContext" ? "recording" : undefined;
+    const historyStart = observationSource ? "0" : "auto";
+    const withContext = mode === "context" || mode === "recordedContext" || mode === "watchContext";
     const followStatic =
       followContinuations && (mode === "drivers" || mode === "loads");
     const traceOptions = {
@@ -1110,12 +1127,9 @@ export function createWaveTraceView(
             traceOptions,
             token,
           );
-          if (
-            !token.isCancellationRequested &&
-            (!live || /\[\s*-?\d+\s*:\s*-?\d+\s*\]$/.test(fullname))
-          )
+          if (!token.isCancellationRequested)
             result = await focusWaveTrace(viewer, result, fullname, direction,
-              withContext ? "temporal" : "static");
+              live || observationSource ? "sampled" : withContext ? "temporal" : "static");
           if (
             request !== traceSelection ||
             token.isCancellationRequested ||
@@ -1152,7 +1166,7 @@ export function createWaveTraceView(
           let continuation: TraceContinuationState | undefined;
           let staticContinuation: StaticContinuationState | undefined;
           try {
-            const limits = changeOrder === undefined ? undefined : { changeOrder };
+            const limits = { changeOrder, observationSource } as const;
             if (live) {
               liveEvidence = await traceLiveContext(
                 viewer,
@@ -1176,7 +1190,7 @@ export function createWaveTraceView(
                 viewer,
                 result,
                 tick,
-                "auto",
+                historyStart,
                 verification,
                 bindings,
                 sampling.signal,
@@ -1233,6 +1247,7 @@ export function createWaveTraceView(
                 tick: context.tick,
                 changeOrder,
                 liveSessionId: live?.id,
+                historyStart: observationSource ? historyStart : undefined,
               };
               const { assertCurrent, checkpoint } =
                 await createContinuationGuard(
@@ -1249,6 +1264,7 @@ export function createWaveTraceView(
                 assertActive,
                 live,
                 executionFile,
+                observationSource,
               );
               const walk = await followTemporalFrontier(
                 root,
@@ -1259,7 +1275,7 @@ export function createWaveTraceView(
                 query,
                 {
                   assertCurrent,
-                  defaultHistoryStart: live ? undefined : "auto",
+                  defaultHistoryStart: live ? undefined : historyStart,
                 },
               );
               const initial = {
@@ -1305,6 +1321,7 @@ export function createWaveTraceView(
               backend,
               tick,
               executionFile,
+              observationSource,
             };
           traceViewer = viewer;
           liveTraceRecording = live ? executionFile : undefined;

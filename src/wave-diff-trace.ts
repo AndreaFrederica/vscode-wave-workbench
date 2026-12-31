@@ -91,6 +91,7 @@ export async function presentWaveTrace(
     verifySource();
     return {
       ...presentation, contention: occurrence,
+      ...(recordedSlots && { observationSource: "recording" as const }),
       complete: !presentation.diagnostics.length && !presentation.signals.omitted.length,
     };
   }

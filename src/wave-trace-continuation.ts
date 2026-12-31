@@ -17,6 +17,7 @@ import {
   continuationReport,
   followTemporalFrontier,
   mergeTemporalContinuationGraph,
+  temporalContinuationHistoryStart,
   temporalTraceReferences,
   temporalWaveformSignals,
   TraceContextChanged,
@@ -125,6 +126,7 @@ export function temporalQuery(
   assertActive: () => void,
   live?: LiveTraceSession,
   executionFile?: string,
+  observationSource?: "recording",
 ): TraceContinuationState["query"] {
   return async (point, abort) => {
     assertActive();
@@ -141,31 +143,31 @@ export function temporalQuery(
         cancellation.token,
       );
       abort.throwIfAborted();
-      if (!live)
-        next = await focusWaveTrace(viewer, next, point.signal, "drivers", "temporal");
+      next = await focusWaveTrace(viewer, next, point.signal, "drivers",
+        live || observationSource ? "sampled" : "temporal");
       const continued = live
         ? await traceLiveContext(
             viewer,
             next,
             live,
             abort,
-            undefined,
+            point.historyStart,
             executionFile,
             undefined,
-            undefined,
+            { changeOrder: point.changeOrder },
             point.tick,
           )
         : await traceWaveContext(
             viewer,
             next,
             point.tick,
-            "auto",
+            temporalContinuationHistoryStart(point, observationSource ? "0" : "auto"),
             await verifyWaveTrace(viewer, next),
             undefined,
             abort,
             executionFile,
             undefined,
-            { changeOrder: point.changeOrder },
+            { changeOrder: point.changeOrder, observationSource },
           );
       abort.throwIfAborted();
       return {
@@ -221,7 +223,9 @@ export async function restoreTraceBatch(
     saved.kind === "static" ? { ...continuationOptions, allowUndumped: true } : continuationOptions,
     token,
   );
-  result = await focusWaveTrace(viewer, result, fullname, snapshot.direction);
+  const observationSource = snapshot.evidence?.provider.kind === "recording" ? "recording" : undefined;
+  result = await focusWaveTrace(viewer, result, fullname, snapshot.direction,
+    saved.kind === "static" ? "static" : observationSource ? "sampled" : "temporal");
   const bindings =
     saved.kind === "temporal"
       ? await bindTraceObservations(viewer, result)
@@ -298,6 +302,7 @@ export async function restoreTraceBatch(
         assertActive,
         undefined,
         snapshot.executionFile,
+        observationSource,
       ),
       combined: snapshot.combined,
     };
@@ -349,7 +354,7 @@ export async function continueTraceBatch(
       {
         assertCurrent: state.assertCurrent,
         previous: state.walk.segments,
-        defaultHistoryStart: state.root.liveSessionId ? undefined : "auto",
+        defaultHistoryStart: state.root.liveSessionId ? undefined : state.root.historyStart ?? "auto",
         selected,
       },
     );
