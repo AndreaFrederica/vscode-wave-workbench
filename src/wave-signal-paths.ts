@@ -299,6 +299,8 @@ export function evidenceDiagram(
       step.continuation?.role ? `${step.continuation.role} continuation` : step.role,
       ...sites,
       callbackLabel(step),
+      step.rhsSample === "differs" && "RHS differs",
+      step.rhsSample === "matches" && !step.continuousCause && "RHS compatible",
     ]
       .filter(Boolean)
       .join(" ");

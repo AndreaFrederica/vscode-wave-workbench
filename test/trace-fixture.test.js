@@ -23,6 +23,7 @@ const { staticGraphSnapshot, temporalGraphSnapshot, traceGraphPage } = require("
 const { createTraceGraphs, createTraceStorage } = require("../dist/wave-analysis-graphs");
 const { createTraceJobs } = require("../dist/wave-trace-jobs");
 const { exportSignalReport } = require("../dist/wave-signal-export");
+const { evidenceDiagram } = require("../dist/wave-signal-paths");
 const { selectTracePathNodes, temporalEndpoints, temporalEvidencePaths, traceGraphPaths, tracePathReport } = require("../dist/rtl-trace-path");
 const { temporalFeedback } = require("../dist/rtl-trace-feedback");
 const { staticTracePaths, staticPathReport } = require("../dist/rtl-static-path");
@@ -2353,6 +2354,61 @@ test("a wide control branch leaves room for the ordered input and its matching i
   assert.equal(paths[1].steps.at(-1).continuousCause, undefined);
   graph.nodes[26].point.memorySources[0].word.comparison = "different";
   assert.equal(temporalEndpoints(graph)[0].nodeId, 23);
+});
+
+test("equal-length paths through a clocked transfer prefer the compatible sample in every view", () => {
+  const graph = {
+    roots: [0],
+    nodes: ["out", "id", "next", "sampled", "word", "image"].map((signal, id) => ({
+      signal,
+      point: { tick: id < 3 ? "445000" : "435000", value: id === 2 ? "0" : "1" },
+      sources: [{ segment: 0, node: id }],
+    })),
+    edges: [
+      { source: 1, target: 0 },
+      { source: 2, target: 1, callbackOrder: "sourceAfterTarget", rhsSample: "differs" },
+      { source: 3, target: 1, rhsSample: "matches", confidence: "possible" },
+      { source: 4, target: 2 },
+      { source: 4, target: 3 },
+      { source: 5, target: 4 },
+    ],
+    gaps: [],
+    assignmentSources: [],
+  };
+  const [path] = temporalEvidencePaths(graph, [5]);
+  assert.deepEqual(path.steps.map(step => step.source), [5, 4, 3, 1]);
+  assert.equal(path.steps[2].confidence, "possible");
+  assert.match(evidenceDiagram(graph, [path], "").pages[0], /RHS compatible/);
+  const selected = traceGraphPaths(graph, [4]);
+  assert.deepEqual(selected.graph.nodes.map(node => node.sourceNode), [0, 1, 3, 4]);
+  assert.equal(traceGraphPaths(graph, [5], undefined, "all").graph.edges.length, 6);
+  const [other] = temporalEvidencePaths(graph, [2]);
+  assert.match(evidenceDiagram(graph, [other], "").pages[0], /callback after target RHS differs/);
+
+  // A later callback alone can break a tie. A shorter path still wins.
+  delete graph.edges[1].rhsSample;
+  assert.deepEqual(temporalEvidencePaths(graph, [4])[0].steps.map(step => step.source), [4, 3, 1]);
+  graph.edges.push({ source: 5, target: 2 });
+  assert.deepEqual(temporalEvidencePaths(graph, [5])[0].steps.map(step => step.source), [5, 2, 1]);
+});
+
+test("the preview uses the latest compatible image consumer across continuation pages", () => {
+  const graph = {
+    roots: [0],
+    nodes: ["9007199254740994", "9007199254740994", "9007199254740994",
+      "9007199254740992", "9007199254740993", "0", "0", "0"].map((tick, i) => ({
+      signal: `tb.s${i}`,
+      point: { tick, memorySources: i < 5 ? undefined : [{ word: { comparison: "match" } }] },
+    })),
+    edges: [{ source: 1, target: 0 }, ...[2, 3, 4].map(source => ({ source, target: 1 }))],
+    gaps: [2, 3, 4].map(target => ({
+      source: target + 3, target, status: "joined",
+      evidence: { use: { evidence: { rhsSample: target === 2 ? "differs" : "matches" } } },
+    })),
+  };
+  assert.deepEqual(temporalEndpoints(graph).map(e => e.nodeId), [7, 5, 6]);
+  graph.gaps[0].evidence.use.evidence.rhsSample = "matches";
+  assert.deepEqual(temporalEndpoints(graph).map(e => e.nodeId), [5, 6, 7]);
 });
 
 test("a bounded evidence path identifies omitted hops to the nearest root", () => {

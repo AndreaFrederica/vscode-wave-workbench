@@ -110,6 +110,51 @@ type PathLink = {
   feedback: boolean;
 } & ({ edge: TimeGraph["edges"][number] } | { gap: TimeGraph["gaps"][number] });
 
+type Route<Link> = {
+  root: number;
+  input: number;
+  hops: number;
+  conflicts: number;
+  link?: Link;
+};
+
+// Map iteration visits nodes breadth first. Replacing a parent at the same
+// depth preserves insertion order, so every tie is settled before the next
+// layer inherits that route. Keep the original fan-in for "all" and feedback.
+function shortestRoutes<Link extends { source: number }>(
+  roots: readonly number[],
+  incoming: ReadonlyMap<number, readonly Link[]>,
+  operation?: AbortSignal,
+  conflictsWithSample?: (link: Link) => boolean,
+  requested?: readonly number[],
+) {
+  operation?.throwIfAborted();
+  const routes = new Map<number, Route<Link>>();
+  const searching = requested && new Set(requested);
+  for (const root of roots) {
+    routes.set(root, { root, input: root, hops: 0, conflicts: 0 });
+    searching?.delete(root);
+  }
+  let depthLimit = searching?.size === 0 ? 0 : Infinity;
+  for (const [node, route] of routes) {
+    if (route.hops >= depthLimit) break;
+    operation?.throwIfAborted();
+    const hops = route.hops + 1;
+    for (const link of incoming.get(node) ?? []) {
+      const { source } = link;
+      const previous = routes.get(source);
+      if (previous && (previous.hops < hops || !previous.conflicts)) continue;
+      const conflicts = route.conflicts + (conflictsWithSample?.(link) ? 1 : 0);
+      if (previous && previous.conflicts <= conflicts) continue;
+      routes.set(source, {
+        root: route.root, input: route.hops ? route.input : source, hops, conflicts, link,
+      });
+      if (searching?.delete(source) && !searching.size) depthLimit = hops;
+    }
+  }
+  return routes;
+}
+
 export function dependencyPaths<
   Link extends { source: number; target: number },
 >(
@@ -118,45 +163,29 @@ export function dependencyPaths<
   incoming: ReadonlyMap<number, readonly Link[]>,
   mode: TracePathMode,
   operation?: AbortSignal,
+  conflictsWithSample?: (link: Link) => boolean,
 ) {
-  const parent = new Map<number, Link | null>();
-  const queue = [...rootNodes];
-  for (const root of queue) parent.set(root, null);
-  const searching = new Set(requested.filter((id) => !parent.has(id)));
-  for (
-    let index = 0;
-    index < queue.length && (mode === "all" || searching.size);
-    index++
-  ) {
-    if (index % 128 === 0) operation?.throwIfAborted();
-    for (const link of incoming.get(queue[index]) ?? []) {
-      if (parent.has(link.source)) continue;
-      parent.set(link.source, link);
-      queue.push(link.source);
-      searching.delete(link.source);
-    }
-  }
-
+  const routes = shortestRoutes(
+    rootNodes, incoming, operation, conflictsWithSample, mode === "shortest" ? requested : undefined,
+  );
   const selected = new Set(requested);
   const links = new Set<Link>();
   const roots = new Set<number>();
   const paths = requested.map((node) => {
-    if (!parent.has(node)) return { node, status: "unreachable" as const };
-    let root = node;
-    let hops = 0;
-    for (let link = parent.get(root); link; link = parent.get(root)) {
+    const route = routes.get(node);
+    if (!route) return { node, status: "unreachable" as const };
+    for (let link = route.link; link; link = routes.get(link.target)?.link) {
       links.add(link);
-      root = link.target;
-      selected.add(root);
-      hops++;
+      selected.add(link.target);
     }
+    const { root, hops } = route;
     roots.add(root);
     return { node, status: "found" as const, root, hops };
   });
   if (mode === "all") {
     const outgoing = new Map<number, Link[]>();
     // Only links that can reach a root can belong to the focused graph.
-    for (const target of queue)
+    for (const target of routes.keys())
       for (const link of incoming.get(target) ?? []) {
         const list = outgoing.get(link.source);
         if (list) list.push(link);
@@ -217,37 +246,19 @@ function incomingDependencies(graph: TimeGraph, operation?: AbortSignal) {
   return incoming;
 }
 
-type Route = {
-  root: number;
-  input: number;
-  hops: number;
-  terminal: boolean;
-  link?: PathLink;
-};
+function conflictsWithSample(link: PathLink) {
+  const evidence = linkEvidence(link);
+  return evidence?.rhsSample === "differs" || evidence?.callbackOrder === "sourceAfterTarget";
+}
 
-// Keep one parent link per reachable node for shortest paths. The fan-in
-// lists retain the other branches, including parallel uses and feedback.
 function temporalRoutes(graph: TimeGraph, operation?: AbortSignal) {
   operation?.throwIfAborted();
   const incoming = incomingDependencies(graph, operation);
-  const routes = new Map<number, Route>();
-  for (const root of graph.roots)
-    routes.set(root, { root, hops: 0, input: root, terminal: !incoming.has(root) });
+  const routes = shortestRoutes(graph.roots, incoming, operation, conflictsWithSample);
   const orderedInputs = new Set<number>();
-  // Map iteration visits newly appended nodes in the same breadth-first
-  // order as dependencyPaths, including ties between two roots.
-  for (const [nodeId, { root, hops, input }] of routes) {
-    if (nodeId % 128 === 0) operation?.throwIfAborted();
-    for (const link of incoming.get(nodeId) ?? []) {
-      const { source } = link;
-      if (!hops && linkEvidence(link)?.continuousCause)
-        orderedInputs.add(source);
-      if (!routes.has(source))
-        routes.set(source, {
-          root, hops: hops + 1, input: hops ? input : source, link, terminal: !incoming.has(source),
-        });
-    }
-  }
+  for (const root of graph.roots)
+    for (const link of incoming.get(root) ?? [])
+      if (linkEvidence(link)?.continuousCause) orderedInputs.add(link.source);
   return { routes, orderedInputs, incoming };
 }
 
@@ -256,7 +267,7 @@ function temporalRoutes(graph: TimeGraph, operation?: AbortSignal) {
 export function temporalEndpoints(
   graph: TimeGraph,
   operation?: AbortSignal,
-  { routes, orderedInputs } = temporalRoutes(graph, operation),
+  { routes, orderedInputs, incoming } = temporalRoutes(graph, operation),
 ) {
   const gaps = new Map<number, Set<string>>();
   for (const gap of graph.gaps) {
@@ -269,8 +280,9 @@ export function temporalEndpoints(
     }
   }
   const endpoints = [];
-  for (const [nodeId, { hops, terminal }] of routes) {
+  for (const [nodeId, { hops }] of routes) {
     if (nodeId % 128 === 0) operation?.throwIfAborted();
+    const terminal = !incoming.has(nodeId);
     const reasons = gaps.get(nodeId);
     if (!terminal && !reasons) continue;
     const { signal, waveformSignal, point } = graph.nodes[nodeId];
@@ -310,10 +322,24 @@ export function temporalEndpoints(
   const samples: Endpoint[] = [];
   const constants: Endpoint[] = [];
   function rank(endpoint: Endpoint) {
-    if (endpoint.hops >= evidenceDiagramNodeLimit) return 3;
+    if (endpoint.hops >= evidenceDiagramNodeLimit) return 4;
+    if (routes.get(endpoint.nodeId)!.conflicts) return 3;
     if (endpoint.memorySources?.some(({ word }) => word.comparison === "match"))
       return 0;
     return endpoint.tick === "0" ? 2 : 1;
+  }
+  // Image words often all change at tick zero. For otherwise equal matches
+  // use the latest observed consumer of the word, not the image load time.
+  function consumerTick(endpoint: Endpoint) {
+    const link = routes.get(endpoint.nodeId)!.link;
+    return BigInt(link ? graph.nodes[link.target].point.tick : endpoint.tick);
+  }
+  function prefer(endpoint: Endpoint, current: Endpoint) {
+    const priority = rank(endpoint);
+    const previous = rank(current);
+    if (priority !== previous) return priority < previous;
+    return priority === 0 && endpoint.hops === current.hops &&
+      consumerTick(endpoint) > consumerTick(current);
   }
   for (const endpoint of endpoints) {
     if (
@@ -330,7 +356,7 @@ export function temporalEndpoints(
       observed.add(endpoint);
       const { input } = routes.get(endpoint.nodeId)!;
       const current = representatives.get(input);
-      if (!current || rank(endpoint) < rank(current))
+      if (!current || prefer(endpoint, current))
         representatives.set(input, endpoint);
     } else {
       samples.push(endpoint);
@@ -612,6 +638,7 @@ export function traceGraphPaths(
     incomingDependencies(graph, operation),
     mode,
     operation,
+    conflictsWithSample,
   );
   const originalNodes = [...selected].sort((a, b) => a - b);
   const local = new Map(originalNodes.map((id, index) => [id, index]));

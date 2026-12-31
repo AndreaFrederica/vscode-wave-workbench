@@ -84,6 +84,8 @@ verilator --cc --exe --build --trace-vcd --top-module trace_tb \
 
 ## 通过 MCP 导出图和报告
 
+升级扩展后，先在远端 VS Code 执行 `Developer: Reload Window`，再让 MCP 客户端重启前台和后台两个 stdio 服务。若客户端使用源码目录，先在该目录执行 `npm run build`。用 `tools/list` 确认两端都有 `wave_trace_signal`、`wave_trace_job`，并且 `wave_trace_context` 的输入包含 `observationSource`。旧进程可能仍能打开 FSDB，却在读取新构建清单时返回 `Unsupported trace build manifest`。
+
 在同一 VS Code 工作区启用 `waveWorkbench.mcpEnabled` 并重新加载。MCP 客户端的 stdio 命令为 `node`，参数依次为已安装 Wave Workbench 扩展中的 `dist/mcp.js` 绝对路径和工作区绝对路径。可直接在当前构建目录运行以下命令，先把 `mcp` 改为实际安装路径。命令使用 `jq` 提取响应正文。 [MCP 本地连接](COMMANDS.md#波形工程布局与-mcp090)
 
 ```sh
@@ -179,6 +181,8 @@ jq '.sections.endpoints | length' "$(dirname "$summary")/timing.json"
 ```
 
 `summary.json` 的 `endpoints` 最多列 16 个端点。概览会从根的不同输入分支各选一条有变化或执行证据的路径，优先展示有 `continuousCause` 的直接输入。沿途的候选边仍须逐条核对。`timing.json` 的 `sections.endpoints` 保存本次采集的全部端点。缺少历史值、同刻事件顺序未知或达到时间预算时，先看各图的 `metadata` 和 `sections`，再决定是否在原会话中用 `wave_trace_resume` 续查。
+
+同一节点有多条等长最短路径时，概览、路径页和 `wave_trace_graph_path` 优先选择沿途右值不符或源回调晚于目标的次数较少的一条。多个映像字在 tick 0 初始化时，同一分支上同等匹配、等长的路径优先展示消费时刻较晚的一条。`RHS compatible` 表示样本和右值相容，`RHS differs` 表示二者有差异。用 `mode: "all"` 展开其他候选，结合 `recordedCommit`、`operandValues` 与 `guardEntryValues` 核实实际采样。
 
 大报告从 `drivers.md`、`loads.md`、`timing.md` 进入分页索引。每页可以返回总览、前后翻页、查看对应 JSON 和跳转到另一页的续查段。编写自动化脚本时按 `summary.json` 中对应方向的 `markdownPages` 顺序读取，字段缺省时直接读取 `markdown` 指向的文件。`diagrams` 列出独立的 Mermaid 图页。
 
