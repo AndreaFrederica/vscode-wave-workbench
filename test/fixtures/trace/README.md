@@ -663,6 +663,13 @@ The same test also checks the following VCS build and stimulus inputs.
   `seal-vpi --reference-wave` must match each FSDB member by its full suffix,
   width and event history. Run with `+change_payload` to change only the
   payload of lane zero and require the reference check to reject the run.
+  With `maxDepth: 1`, continue through all three changes of `packet` at
+  tick 1 and the startup sample. Check the selected callback order in live,
+  replay and recorded-watch traces.
+- `x_indexed_members_tb.sv` splits a 45-bit word across 22 FSDB rows.
+  Read the word at ticks 0 through 3 through both KDB readers. Compare
+  FSDB and VPI values, including X and Z, across ascending, descending,
+  parameterized and multidimensional struct arrays and an enum array.
 - `x_enum_pipeline_tb.sv` instantiates a bypass and a one-stage pipeline.
   Check the different ascending ranges of `ready`, the active `lanes[0]`
   branch, and both instances of the packed enum `ops` in the live samples

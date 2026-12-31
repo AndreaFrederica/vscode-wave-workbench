@@ -2,7 +2,7 @@
 
 use super::{
     bounds, cast_width, definition, enum_signed, expression_tag, functions, integer, invalid,
-    lexical, operand_list, operands, packed_type, width, Environment, ParameterValue, View,
+    lexical, member_type, operand_list, operands, width, Environment, ParameterValue, View,
     TYPE_HEADER_MASK,
 };
 use num_bigint::BigUint;
@@ -70,8 +70,7 @@ pub(super) fn layout(
                 (size, header & 0x40000000 != 0)
             }
             15 => {
-                let ty = view.pointer_required(key + 48)?;
-                let (kind, size, shape) = packed_type(view, ty, 0, env)?;
+                let (ty, kind, size, shape) = member_type(view, key, 0, env)?;
                 let signed = if kind == "enum" {
                     let (target, key, _) = definition(view, ty, env.unit, env)?;
                     enum_signed(&target, key)?
@@ -108,6 +107,53 @@ pub(super) struct Leaf {
     pub enumeration: bool,
 }
 
+// Enumerate in declaration order. The rightmost index varies fastest.
+fn array_paths(prefix: String, axes: &[(i64, i64)], limit: usize) -> io::Result<Vec<String>> {
+    if width(axes)? > limit {
+        return Err(invalid("KDB packed structure array exceeds bounds"));
+    }
+    let mut prefixes = vec![prefix];
+    for &(left, right) in axes {
+        let count = left.abs_diff(right) + 1;
+        let step = if left < right { 1 } else { -1 };
+        let mut next = Vec::with_capacity(prefixes.len() * count as usize);
+        for prefix in prefixes {
+            for position in 0..count as i64 {
+                let index = left + position * step;
+                next.push(format!("{prefix}[{index}]"));
+            }
+        }
+        prefixes = next;
+    }
+    Ok(prefixes)
+}
+
+pub(super) fn array_leaves(
+    fields: Vec<Leaf>,
+    axes: &[(i64, i64)],
+    prefix: &str,
+) -> io::Result<Vec<Leaf>> {
+    if axes.is_empty() {
+        return Ok(fields);
+    }
+    let bits: usize = fields.iter().map(|field| field.width).sum();
+    if bits == 0 {
+        return Err(invalid("Empty KDB packed structure"));
+    }
+    let limit = (4096 / bits).min(256 / fields.len());
+    let prefixes = array_paths(prefix.to_owned(), axes, limit)?;
+    let mut result = Vec::with_capacity(prefixes.len() * fields.len());
+    for prefix in prefixes {
+        for field in &fields {
+            result.push(Leaf {
+                path: format!("{prefix}.{}", field.path),
+                ..field.clone()
+            });
+        }
+    }
+    Ok(result)
+}
+
 pub(super) fn leaves(
     view: &View, ty: u64, env: &mut Environment, prefix: &str, depth: usize,
     result: &mut Vec<Leaf>,
@@ -127,19 +173,34 @@ pub(super) fn leaves(
         }
         let path = format!("{prefix}{name}");
         let mut enumeration = false;
+        let mut axes = Vec::new();
+        let mut leaf_width = field.width;
         let range = if owner.uint(field.key + 2, 1)? == 15 {
-            let child = owner.pointer_required(field.key + 48)?;
-            let (kind, size, shape) = packed_type(&owner, child, 0, env)?;
-            if kind == "struct" && shape.is_empty() {
-                leaves(&owner, child, env, &(path + "."), depth + 1, result)?;
+            let (child, kind, size, shape) = member_type(&owner, field.key, 0, env)?;
+            if kind == "struct" {
+                if shape.is_empty() {
+                    leaves(&owner, child, env, &(path + "."), depth + 1, result)?;
+                } else {
+                    let mut fields = Vec::new();
+                    leaves(&owner, child, env, "", depth + 1, &mut fields)?;
+                    let elements = array_leaves(fields, &shape, &path)?;
+                    if elements.len() > 256 - result.len() {
+                        return Err(invalid("KDB packed structure has too many leaves"));
+                    }
+                    result.extend(elements);
+                }
                 continue;
             }
-            if matches!(kind, "struct" | "union") {
+            if kind == "union" {
                 return Err(invalid("Unsupported nested KDB aggregate member"));
             }
-            enumeration = kind == "enum";
             match (kind, shape.as_slice()) {
-                ("enum", []) => super::enum_storage(&owner, child, size, env).map(|s| s.bounds),
+                ("enum", _) => {
+                    enumeration = true;
+                    leaf_width = size;
+                    axes = shape;
+                    super::enum_storage(&owner, child, size, env).map(|s| s.bounds)
+                }
                 ("", [bounds]) if size == 1 => Some(*bounds),
                 _ => None,
             }
@@ -151,7 +212,15 @@ pub(super) fn leaves(
         let range = range.and_then(|(left, right)| {
             Some([i32::try_from(left).ok()?, i32::try_from(right).ok()?])
         });
-        result.push(Leaf { path, width: field.width, range, signed: field.signed, enumeration });
+        for path in array_paths(path, &axes, 256 - result.len())? {
+            result.push(Leaf {
+                path,
+                width: leaf_width,
+                range,
+                signed: field.signed,
+                enumeration,
+            });
+        }
     }
     env.unit = previous;
     Ok(())

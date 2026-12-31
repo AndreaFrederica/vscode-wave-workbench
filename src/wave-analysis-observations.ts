@@ -1060,6 +1060,17 @@ export function createAnalysisObservations<V extends AnalysisView>(
         ...rootBinding, width: wholeBus.width, bitOffset: undefined, sourceWidth: undefined,
       });
     }
+    // VPI watches a whole declaration even when FSDB only has its members.
+    // Only offer a continuation if the dump can resolve that declaration
+    // again and the sampled word agrees with its elaborated width.
+    const sampledPacked = new Set<number>();
+    if (slotSamples && packedBindings.size) {
+      for (const row of evidence.observations) {
+        const packed = packedBindings.get(row.signal);
+        if (packed?.pieces.length && row.status === "observed" && row.width === packed.width)
+          sampledPacked.add(row.signal);
+      }
+    }
     if (temporalTrace) {
       annotateVcsWordWatches(temporalTrace, unsampledWords);
       const observations = new Map(
@@ -1069,7 +1080,8 @@ export function createAnalysisObservations<V extends AnalysisView>(
       const dumpedWords = new Set(words?.map(({ id }) => id));
       const retainedStart = live ? live.retainedTraceStart() : viewer.meta.start;
       for (const gap of temporalTrace.gaps) {
-        const packed = !slotSamples && packedBindings.get(gap.signal);
+        const packed =
+          (!slotSamples || sampledPacked.has(gap.signal)) && packedBindings.get(gap.signal);
         const historyCutoff =
           retainedStart !== undefined &&
           gap.historyCutoff !== undefined &&
@@ -1085,6 +1097,16 @@ export function createAnalysisObservations<V extends AnalysisView>(
           (!packed && !bindings.has(gap.signal) && !dumpedWords.has(gap.signal))
         )
           continue;
+        // A whole word can change several times while a selected bit stays
+        // constant. Carry the callback's order only for the same word and tick.
+        const anchor = gap.anchor === undefined ? undefined : temporalTrace.nodes[gap.anchor];
+        const orderedCallback =
+          historyCutoff === undefined &&
+          gap.bit === undefined &&
+          anchor?.valueChangeOrdinal !== undefined &&
+          anchor.signal === gap.signal &&
+          anchor.tick === gap.tick &&
+          anchor.orderAtTick === gap.orderAtTick;
         const at = {
           tick: historyCutoff ?? gap.tick,
           ...(historyCutoff === undefined
@@ -1092,7 +1114,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
             : { historyStart: "auto" as const }),
           ...(live ? { liveSessionId: live.id } : {}),
           ...(gap.orderAtTick !== undefined &&
-          (!slotSamples || gap.use?.evidence?.waitResumeCause === "orderedCallbacks")
+          (!slotSamples || orderedCallback || gap.use?.evidence?.waitResumeCause === "orderedCallbacks")
             ? { changeOrder: gap.orderAtTick }
             : {}),
         };
@@ -1104,7 +1126,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
           const piece = evidence.packedFragments?.get(gap.signal)?.find(({ range }) =>
             range && bit >= range[1] && bit <= range[0]);
           const selection = packedBitBinding(packed, bit);
-          if (piece?.status === "observed" && selection)
+          if ((slotSamples || piece?.status === "observed") && selection)
             gap.continuation = { signal: selection.coordinate ?? selection.waveform, ...at };
           continue;
         }
@@ -1115,7 +1137,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
             ? binding.scope +
               "." +
               WaveSignal.label({ ...binding, displayName: undefined })
-            : observation.waveformSignal;
+            : slotSamples && packed ? packed.name : observation.waveformSignal;
         if (
           gap.bit === undefined ||
           observation.projected ||
@@ -1395,7 +1417,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
           .filter(
             ({ id, enumValue, enumValueUnavailable }) =>
               !enumValue && !enumValueUnavailable && !bindings.has(id) &&
-              (slotSamples || !packedBindings.get(id)?.pieces.length),
+              (slotSamples ? !sampledPacked.has(id) : !packedBindings.get(id)?.pieces.length),
           )
           .map(({ id }) => id),
       },

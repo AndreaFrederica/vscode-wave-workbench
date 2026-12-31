@@ -339,6 +339,26 @@ test("live VCS, replay and offline X sources agree through MCP and Tcl", {
       assert.deepEqual(contributors.driver, driver);
       assert(driver.contributors.some(row => row.tick === "1" && row.changeOrder === 3));
       const streamed = args("ready", "4", { liveSessionId, historyStart: "0", maxDepth: 8 });
+      const aggregate = await call("wave_trace_context", args("packet", "1", { historyStart: "0" }));
+      const root = aggregate.context.observations.find(row => row.signal === aggregate.root);
+      assert.equal(root.value, "000100000");
+      assert.equal(aggregate.context.waveformFragments[aggregate.root].length, 5);
+      for (const source of [streamed, { ...streamed, executionLog: project.executionLog }, projection]) {
+        const shallow = { ...source, tick: "1", maxDepth: 1 };
+        const result = await call(source.liveSessionId ? "wave_live_trace" : "wave_trace_context", shallow);
+        const word = result.context.observations.find(row => row.waveformSignal === `${top}.packet`);
+        assert(!result.context.unmapped.includes(word.signal));
+        const inputs = result.context.temporalTrace.gaps.filter(gap =>
+          gap.signal === word.signal && gap.tick === "1" && gap.reason === "staticBudget");
+        assert.deepEqual(inputs.map(gap => gap.continuation), [1, 2, 3].map(changeOrder => ({
+          signal: `${top}.packet`, tick: "1", changeOrder, ...(source.liveSessionId && { liveSessionId }),
+        })));
+        const followed = await call("wave_trace_signal", { ...shallow, followContinuations: 8 });
+        const timing = followed.timing.graphSnapshot;
+        assert.equal(timing.sections.queryFailures, 0);
+        assert.equal(timing.metadata.gapSummary.byReason.staticBudget.joined, 4);
+        assert.equal(timing.metadata.gapSummary.unmatched, 0);
+      }
       for (const result of [
         context,
         await call("wave_live_trace", streamed),
@@ -377,6 +397,28 @@ test("live VCS, replay and offline X sources agree through MCP and Tcl", {
         clock, `${top}.ready`, `${top}.data`, `${top}.fault`, `${top}.packet`,
       ].sort());
     });
+  });
+  await t.test("both KDB readers restore the order of nested struct and enum array members", async () => {
+    const { top, work, waveform, executionLog, design } = build("indexed_members", ["packet", "data", "ready"]);
+    const value = (word) => word.toString(2).padStart(45, "0");
+    const first = value(0x123456789abcn);
+    const expected = [value(0n), first, first.slice(0, 9) + "xz" + first.slice(11), value(0x0eacd49b3473n)];
+    for (const backend of ["verdi", "independent"]) {
+      await withTraceServer(work, async call => {
+        await call("wave_open", { path: waveform, backend });
+        await call("wave_design_attach", { waveform, path: design });
+        for (const options of [{}, { executionLog, observationSource: "recording" }]) {
+          const { context, root } = await call("wave_trace_context", {
+            waveform, signal: top + ".packet", tick: "3", historyStart: "0", maxDepth: 1, ...options,
+          });
+          assert.equal(context.waveformFragments[root].length, 22);
+          const packet = context.observations.find(row => row.signal === root);
+          assert.equal(packet.width, 45);
+          for (const [tick, bits] of expected.entries())
+            assert.equal(packet.history.findLast(sample => sample.tick === String(tick))?.value, bits);
+        }
+      });
+    }
   });
   await t.test("VCS instance parameters distinguish empty loops and packed enum arrays", async () => {
     const project = build("enum_pipeline", [

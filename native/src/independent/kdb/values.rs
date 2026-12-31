@@ -417,38 +417,12 @@ impl super::Session {
         {
             return None;
         }
-        if axes.is_empty() {
-            return Some(fields);
-        }
-        // Traverse in declaration order. The final dimension describes
-        // the structure's bits, not another array index in the dump.
-        let limit = (4096 / width as usize).min(256 / fields.len());
-        let mut prefixes = vec![String::new()];
-        for &[left, right] in axes {
-            let count = usize::try_from(left.abs_diff(right)).ok()?.checked_add(1)?;
-            if count > limit / prefixes.len() {
-                return None;
-            }
-            let step = if left < right { 1 } else { -1 };
-            let mut next = Vec::with_capacity(prefixes.len() * count);
-            for prefix in prefixes {
-                for position in 0..count as i32 {
-                    let index = left + position * step;
-                    next.push(format!("{prefix}[{index}]"));
-                }
-            }
-            prefixes = next;
-        }
-        let mut leaves = Vec::with_capacity(prefixes.len() * fields.len());
-        for prefix in prefixes {
-            for field in &fields {
-                leaves.push(aggregates::Leaf {
-                    path: format!("{prefix}.{}", field.path),
-                    ..field.clone()
-                });
-            }
-        }
-        Some(leaves)
+        // The final dimension describes the structure's bits.
+        let shape: Dimensions = axes
+            .iter()
+            .map(|&[left, right]| (i64::from(left), i64::from(right)))
+            .collect();
+        aggregates::array_leaves(fields, &shape, "").ok()
     }
 
     pub(super) fn port_struct_member(
@@ -590,11 +564,31 @@ fn dimensions(
 
 fn width(ranges: &[(i64, i64)]) -> io::Result<usize> {
     ranges.iter().try_fold(1usize, |width, (left, right)| {
-        width
-            .checked_mul((left.abs_diff(*right) + 1) as usize)
+        usize::try_from(left.abs_diff(*right))
+            .ok()
+            .and_then(|span| span.checked_add(1))
+            .and_then(|count| width.checked_mul(count))
             .filter(|&width| width <= 1 << 20)
             .ok_or_else(|| invalid("KDB dimension width exceeds bounds"))
     })
+}
+
+fn member_type(
+    view: &View,
+    field: u64,
+    depth: usize,
+    env: &mut Environment,
+) -> io::Result<(u64, &'static str, usize, Dimensions)> {
+    // A packed dimension on a named field precedes the type reference.
+    // The field's axes are outside any axes already present on the typedef.
+    let ranged = view.uint(field, 4)? & 0x0100_0000 != 0;
+    let ty = view.pointer_required(field + if ranged { 56 } else { 48 })?;
+    let (kind, size, mut shape) = packed_type(view, ty, depth, env)?;
+    if ranged {
+        let axes = dimensions(view, view.pointer_required(field + 48)?, field, 48, env)?;
+        shape.splice(0..0, axes);
+    }
+    Ok((ty, kind, size, shape))
 }
 
 fn packed_type(
@@ -669,8 +663,7 @@ fn packed_type(
                 }
                 let size = match field_header >> 16 & 255 {
                     15 => {
-                        let (_, width, shape) =
-                            packed_type(view, view.pointer_required(field + 48)?, depth + 1, env)?;
+                        let (_, _, width, shape) = member_type(view, field, depth + 1, env)?;
                         width * self::width(&shape)?
                     }
                     3 | 12 => 32,
@@ -1250,6 +1243,16 @@ fn integer(view: &View, key: u64, depth: usize, env: &mut Environment) -> io::Re
                     },
                     _ if header & 0xffff00ff == 0x4107003a => {
                         width(&[bounds(view, view.pointer_required(arg + 56)?, env)?])?
+                    }
+                    // $bits(variable) on a module variable of a named packed
+                    // type. The declaration points directly to its typedef.
+                    _ if header & 0xffff00ff == 0x010f0037
+                        && view.uint(arg + 28, 4)? == 0x1200 =>
+                    {
+                        let ty = view.pointer_required(arg + 56)?;
+                        let (_, size, axes) = packed_type(view, ty, depth + 1, env)?;
+                        size.checked_mul(width(&axes)?)
+                            .ok_or_else(|| invalid("KDB type width overflow"))?
                     }
                     _ => return Err(invalid("Unsupported KDB bits operand")),
                 };
