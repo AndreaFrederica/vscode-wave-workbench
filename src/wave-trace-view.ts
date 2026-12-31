@@ -12,6 +12,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import type { TraceJobStatus } from "./wave-trace-jobs";
 
 import { type TraceProjectSelection } from "./project";
+import { isFsdb } from "./backend-selection";
 import { findSignal } from "./signal-lookup";
 import { editWaveView } from "./wave-view-tools";
 import * as WaveSignal from "./shared/signals";
@@ -310,6 +311,7 @@ export function createWaveTraceView(
           evidence?.provider.kind === "live",
         ),
         traceSnapshot.fullname ?? traceSubject(trace),
+        evidence?.provider.kind === "recording" && "VCS 执行记录 · 时隙末采样",
         evidence?.provider.liveSessionId &&
           "在线仿真会话 " + evidence.provider.liveSessionId,
         traceSnapshot.waveform
@@ -854,14 +856,22 @@ export function createWaveTraceView(
     }
     const planWatches = mode === "vcsWatches";
     if (!planWatches && tick === undefined) throw Error("Set cursor A before tracing a signal.");
+    let recordedSlots = false;
     if (mode === "recordedReport" || mode === "liveReport") {
       const chinese = vscode.env.language.startsWith("zh");
       const choice = await vscode.window.showQuickPick([
         { mode: "report", label: chinese ? "预览追踪报告" : "Preview trace report" },
         { mode: "exportReport", label: chinese ? "导出详细报告…" : "Export detailed report…" },
         { mode: "exportReachable", label: chinese ? "追踪全部可达分支并导出…" : "Trace all reachable branches and export…" },
+        ...(mode === "recordedReport" && isFsdb(viewer.uri.fsPath) ? [
+          { mode: "report", recordedSlots: true,
+            label: chinese ? "按 VCS 在线采样预览" : "Preview using VCS watch samples" },
+          { mode: "exportReachable", recordedSlots: true,
+            label: chinese ? "按 VCS 在线采样追踪全部可达分支并导出…" : "Trace and export all reachable branches using VCS watch samples…" },
+        ] as const : []),
       ] as const, { title: `${fullname} @ ${tick}` });
       if (!choice || viewer.disposed) return;
+      recordedSlots = "recordedSlots" in choice;
       mode = choice.mode;
     }
     await viewer.ready;
@@ -897,6 +907,7 @@ export function createWaveTraceView(
           const result = await run("wave_trace_signal", {
             waveform: viewer.uri.fsPath, signal: fullname,
             ...(planWatches ? { mode: "static", includeLoads: false, vcsWatch: {} } : { tick, changeOrder }),
+            ...(recordedSlots && { observationSource: "recording" }),
             liveSessionId: live?.id,
             executionLog: executionFile, detail: "full", preview: true, reportDirectory,
             background,

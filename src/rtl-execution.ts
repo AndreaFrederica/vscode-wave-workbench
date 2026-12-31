@@ -1326,7 +1326,7 @@ export interface ExecutionHeader {
   scale: string;
   statements: Record<string, SourceStatement>;
   coverage?: ExecutionCoverage | ExecutionCoverage[];
-  observationCoverage?: { start: string; signals: ObservedExecutionSignal[] };
+  observationCoverage?: { start: string; signals: ObservedExecutionSignal[]; overrideEvents?: boolean };
   statementScopes?: string[];
   taskTransferProbes?: TaskTransferProbes;
 }
@@ -1344,7 +1344,12 @@ interface ReplayCheckpoint {
 }
 
 export type ExecutionSignal = { instance: string; signal: string };
-export type ObservedExecutionSignal = ExecutionSignal & { width?: number; driverChangeMask?: string };
+export type ObservedExecutionSignal = ExecutionSignal & {
+  width?: number;
+  driverChangeMask?: string;
+  /** Registration value before the first callback, including X and Z. */
+  initialValue?: string;
+};
 
 export type NativeStatementSite = { file: string; line: number; kind: WriteKind };
 type ReplayTarget = ExecutionSignal & {
@@ -1565,6 +1570,7 @@ export function isObservationCoverage(
     !!entry &&
     typeof entry.start === "string" &&
     tickPattern.test(entry.start) &&
+    (entry.overrideEvents === undefined || typeof entry.overrideEvents === "boolean") &&
     Array.isArray(entry.signals) &&
     entry.signals.length > 0 &&
     entry.signals.length <= maxVcsWatches &&
@@ -1577,6 +1583,9 @@ export function isObservationCoverage(
         !!signal.signal &&
         (signal.width === undefined ||
           Number.isInteger(signal.width) && signal.width >= 1 && signal.width <= 4096) &&
+        (signal.initialValue === undefined ||
+          (typeof signal.initialValue === "string" && signal.initialValue.length === signal.width &&
+            /^[01xz]+$/i.test(signal.initialValue))) &&
         (signal.driverChangeMask === undefined || (isDriverChangeMask(signal.driverChangeMask) &&
           (signal.width === undefined || signal.driverChangeMask.length === signal.width))),
     ) &&
@@ -2253,29 +2262,38 @@ async function* executionLines(
   digest?: Hash,
 ) {
   const stream = createReadStream(file, { start, signal: operation });
-  const maxLine = 4 * 1024 * 1024;
-  let pending: Buffer = Buffer.alloc(0);
+  const eventLimit = 4 * 1024 * 1024;
+  // A header can carry 4096 wide startup values and driver masks. Retain
+  // chunks until a line ends so a large header only needs one concatenation.
+  const headerLimit = 64 * 1024 * 1024;
+  let pending: Buffer[] = [];
+  let length = 0;
   let offset = start;
   for await (const bytes of stream) {
     operation?.throwIfAborted();
     digest?.update(bytes);
-    const block = pending.length
-      ? Buffer.concat([pending, bytes])
-      : (bytes as Buffer);
+    const block = bytes as Buffer;
     let from = 0;
     for (let end = block.indexOf(10); end >= 0; end = block.indexOf(10, from)) {
-      if (end - from > maxLine)
+      length += end - from;
+      if (length > (offset === 0 ? headerLimit : eventLimit))
         throw Error("Execution trace record is too large.");
-      offset += end - from + 1;
-      yield { line: block.toString("utf8", from, end), offset };
+      const line = pending.length
+        ? Buffer.concat([...pending, block.subarray(from, end)], length).toString("utf8")
+        : block.toString("utf8", from, end);
+      offset += length + 1;
+      yield { line, offset };
+      if (pending.length) pending = [];
+      length = 0;
       from = end + 1;
     }
-    pending = block.subarray(from);
-    if (pending.length > maxLine)
+    if (from < block.length) pending.push(block.subarray(from));
+    length += block.length - from;
+    if (length > (offset === 0 ? headerLimit : eventLimit))
       throw Error("Execution trace record is too large.");
   }
-  if (pending.length)
-    yield { line: pending.toString("utf8"), offset: offset + pending.length };
+  if (length)
+    yield { line: Buffer.concat(pending, length).toString("utf8"), offset: offset + length };
 }
 
 export function reconcileRecordedWordHistory(
@@ -3096,6 +3114,11 @@ export async function readExecutionEvidence(
   return evidence;
 }
 
+export type ExecutionSlotReader = {
+  register(observed: ReadonlyMap<string, ObservedExecutionSignal>): void;
+  change(instance: string, signal: string, tick: string, value: string): void;
+};
+
 export async function readExecutionEvidenceBatch(
   filename: string,
   waveform: string | undefined,
@@ -3106,6 +3129,7 @@ export async function readExecutionEvidenceBatch(
   limit = 256,
   operation?: AbortSignal,
   verifyOverridePrefix = false,
+  slots?: ExecutionSlotReader,
 ) {
   operation?.throwIfAborted();
   if (
@@ -3174,6 +3198,12 @@ export async function readExecutionEvidenceBatch(
       throw new ExecutionRecordingIdentityError(
         "Execution trace waveform hash mismatch.",
       );
+    if (slots) {
+      if (!waveform || data.observationCoverage?.start !== "0" || lower !== 0n)
+        throw Error("Recorded observations require a matching waveform and VPI watches from tick 0.");
+      slots.register(observedSignals!);
+      return;
+    }
     const entries = Array.isArray(data.coverage)
       ? data.coverage
       : data.coverage
@@ -3266,6 +3296,13 @@ export async function readExecutionEvidenceBatch(
     lastTick = tick;
     lastOrdinal = data.ordinal;
     if (prefix && !prefix.append(data, tick, line, offset)) prefix = undefined;
+    if (slots) {
+      // Slot projection consumes the validated prefix, independent of the
+      // per-target event cap used for the subsequent attribution query.
+      if (data.kind === "signal-value-changed")
+        slots.change(data.instance, data.signal!, data.tick, data.value!);
+      continue;
+    }
     // Keep the root stream and the outcomes or callbacks for reachable signals.
     const relevant = index.forEvent(data)?.filter(
       (signal) =>
@@ -3403,6 +3440,12 @@ export async function readExecutionEvidenceBatch(
   operation?.throwIfAborted();
   if (prefix && contiguous && checkedThrough !== undefined && checkedThrough >= upper)
     prefix.remember(source, fingerprint, checkedThrough);
+  if (slots) {
+    if (!contiguous) throw Error("Incomplete VPI history: missing event ordinals.");
+    if (checkedThrough === undefined || checkedThrough < upper)
+      throw Error("Incomplete VPI history: recording ends before the requested tick.");
+    return [];
+  }
   if (checkpoints.length) {
     const current = replayIndex.get(indexKey);
     const merged = new Map(
@@ -3458,10 +3501,9 @@ export async function readExecutionEvidenceBatch(
         gaps.push("unobservedCommit");
       const completeForCursor = coverage && !gaps.length;
       const observedKey = executionSignalKey(signal.target);
-      const driverChangeMask = observedSignals?.get(observedKey)?.driverChangeMask;
-      const observationStart = observedSignals?.has(observedKey)
-        ? header.observationCoverage.start
-        : undefined;
+      const observed = observedSignals?.get(observedKey);
+      const driverChangeMask = observed?.driverChangeMask;
+      const observationStart = observed ? header.observationCoverage.start : undefined;
       const observationGaps = gaps.filter(
         (gap) =>
           gap === "recordingEndsBeforeCursor" || gap === "missingEventOrdinals",
@@ -3525,6 +3567,9 @@ export async function readExecutionEvidenceBatch(
                   ? ("partial" as const)
                   : ("complete" as const),
                 start: observationStart,
+                ...(header.observationCoverage.overrideEvents !== undefined &&
+                  { overrideEvents: header.observationCoverage.overrideEvents }),
+                ...(observed?.initialValue !== undefined && { initialValue: observed.initialValue }),
                 ...(verifyOverridePrefix && signal === signals[0] && observationStart === "0" &&
                   !observationGaps.length && !priorOverride && { noPriorOverrides: true as const }),
                 ...(driverChangeMask && { driverChangeMask }),

@@ -145,9 +145,12 @@ async function checkSession(project, check, stopAtFirstLow = false) {
       const live = await call("wave_trace_x_causes", query);
       const recorded = await call("wave_trace_x_causes", { ...base, executionLog });
       const replay = await call("wave_trace_x_causes", { ...query, executionLog });
+      const slots = await call("wave_trace_x_causes", { ...base, executionLog, observationSource: "recording" });
+      assert.equal(slots.observationSource, "recording");
       for (const key of ["causes", "driverChanges", "gaps"]) {
         assert.deepEqual(recorded[key], live[key], `offline ${signal} @${tick} ${key}`);
         assert.deepEqual(replay[key], live[key], `replay ${signal} @${tick} ${key}`);
+        assert.deepEqual(slots[key], live[key], `recorded slots ${signal} @${tick} ${key}`);
       }
       return live;
     }
@@ -156,8 +159,10 @@ async function checkSession(project, check, stopAtFirstLow = false) {
       const live = await call("wave_trace_contention_range", request);
       const recorded = await call("wave_trace_contention_range", { ...query, executionLog });
       const replay = await call("wave_trace_contention_range", { ...request, executionLog });
+      const slots = await call("wave_trace_contention_range", { ...query, executionLog, observationSource: "recording" });
       assert.deepEqual(live, { ...recorded, liveSessionId });
       assert.deepEqual(replay, live);
+      assert.deepEqual(slots, { ...recorded, observationSource: "recording" });
       const script = `waveTool wave_trace_contention_range {${JSON.stringify(request)}}`;
       const tcl = await call("wave_tcl", { waveform, script });
       assert.deepEqual(JSON.parse(tcl.result), live);
@@ -261,7 +266,8 @@ test("live VCS, replay and offline X sources agree through MCP and Tcl", {
     assert.equal(byPath.get(`${top}.enable`).value, "0");
     assert.equal(byPath.get(`${top}.gen_regs.enable`).value, "1");
     await checkSession(project, async ({ args, call, liveSessionId }) => {
-      for (const mode of [{ liveSessionId }, { liveSessionId, executionLog }, { executionLog }]) {
+      for (const mode of [{ liveSessionId }, { liveSessionId, executionLog }, { executionLog },
+        { executionLog, observationSource: "recording" }]) {
         const result = await call("wave_trace_signal", args("q", "0", {
           ...mode, historyStart: "0", detail: "full", maxDepth: 5,
         }));
@@ -284,6 +290,11 @@ test("live VCS, replay and offline X sources agree through MCP and Tcl", {
     const header = JSON.parse(fs.readFileSync(project.executionLog, "utf8").split("\n")[0]);
     const packet = header.observationCoverage.signals.find(row => row.signal === "packet");
     assert.equal(packet.width, 9);
+    assert.match(packet.initialValue, /^[01xz]{9}$/i);
+    const manifest = JSON.parse(fs.readFileSync(waveform + ".wave-build.json", "utf8"));
+    const variable = manifest.runtime.vcsParameters.variables.find(([name]) => name === `${top}.packet`);
+    assert.deepEqual(variable.slice(3), [9, null, 0, "struct"]);
+    assert.equal(header.observationCoverage.overrideEvents, true);
     const changed = path.join(work, "changed");
     fs.mkdirSync(changed);
     execFileSync(launch.program, [...launch.plusargs, "+change_payload"], { cwd: changed });
@@ -315,6 +326,34 @@ test("live VCS, replay and offline X sources agree through MCP and Tcl", {
       }));
       assert.deepEqual(live.vcsWatchPlan.signals.slice(0, launch.signals.length), launch.signals);
       assert.deepEqual([...live.vcsWatchPlan.signals].sort(), [...signals].sort());
+      const projection = args("ready", "4", {
+        executionLog: project.executionLog, observationSource: "recording", historyStart: "0", maxDepth: 8,
+      });
+      const context = await call("wave_trace_context", projection);
+      assert.deepEqual(context.context.provider, { kind: "recording", sampling: "endOfSlot" });
+      const streamed = args("ready", "4", { liveSessionId, historyStart: "0", maxDepth: 8 });
+      for (const result of [
+        context,
+        await call("wave_live_trace", streamed),
+        await call("wave_live_trace", { ...streamed, executionLog: project.executionLog }),
+      ]) {
+        const row = result.context.observations.find(item => item.waveformSignal === `${top}.packet`);
+        assert.deepEqual(row.history.filter(item => item.tick === "1"), [{ tick: "1", value: "000100000" }]);
+        const point = result.context.temporalTrace.nodes.find(node => node.signal === row.signal && node.tick === "1");
+        assert.equal(point.orderAtTick, 3);
+        assert.equal(point.value, "000100000");
+      }
+      const sample = await call("wave_tcl", {
+        waveform, script: `waveTool wave_trace_context {${JSON.stringify(projection)}}`,
+      });
+      assert.deepEqual(JSON.parse(sample.result).context.observations, context.context.observations);
+      const fromLog = await call("wave_trace_signal", { ...projection, detail: "full", vcsWatch: {} });
+      assert.equal(fromLog.observationSource, "recording");
+      assert.match(fromLog.report, /VCS watch startup values/);
+      assert.deepEqual(fromLog.timing.graphSnapshot.sections, live.timing.graphSnapshot.sections);
+      assert.deepEqual(fromLog.vcsWatchPlan, live.vcsWatchPlan);
+      await assert.rejects(call("wave_trace_signal", { ...projection, liveSessionId }), /waveform mode/);
+      await assert.rejects(call("wave_trace_context", { ...projection, executionLog: undefined }), /executionLog/);
       await assert.rejects(call("wave_trace_signal", { ...query, vcsWatch: { signals: ["clk"] } }),
         /fully qualified/);
       const next = await call("wave_live_start", { ...launch, signals });
@@ -403,7 +442,8 @@ test("live VCS, replay and offline X sources agree through MCP and Tcl", {
     await checkSession(project, async ({ args, call, waveform, executionLog, liveSessionId }) => {
       const options = { maxDepth: 8, maxSignals: 96, detail: "full", historyStart: "0" };
       let expectedWord;
-      for (const mode of [{ executionLog }, { liveSessionId }, { liveSessionId, executionLog }]) {
+      for (const mode of [{ executionLog }, { liveSessionId }, { liveSessionId, executionLog },
+        { executionLog, observationSource: "recording" }]) {
         const tool = mode.liveSessionId ? "wave_live_trace" : "wave_trace_context";
         const query = (signal, tick) => args(signal, tick, { ...options, ...mode });
         const bit = await call(tool, query("mem[35][9]", "0"));
@@ -454,9 +494,10 @@ test("live VCS, replay and offline X sources agree through MCP and Tcl", {
         const unwatched = await call(tool, query("idata[2]", "3"));
         const other = unwatched.context.temporalTrace;
         assert.ok(other.wordReads.some(row => row.index === "36"));
+        const watchesOnly = !!mode.liveSessionId || mode.observationSource === "recording";
         assert.equal(other.nodes.some(node => node.memorySources?.some(item => item.word.index === 36)),
-          !mode.liveSessionId);
-        if (mode.liveSessionId) {
+          !watchesOnly);
+        if (watchesOnly) {
           const word36 = project.top + ".mem[36]";
           assert.ok(other.gaps.some(gap => gap.bindingIssue === "liveSignalUnavailable" &&
             gap.watchSignal === word36));

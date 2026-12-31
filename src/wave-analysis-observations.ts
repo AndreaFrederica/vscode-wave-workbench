@@ -11,6 +11,7 @@ import { KdbSession } from "./kdb";
 import { VerilatorDesign } from "./verilator";
 import { declaredSignalName, traceSignalScope } from "./rtl-trace";
 import { annotateVcsWordWatches } from "./rtl-vcs-watches";
+import { recordedTraceWindow } from "./rtl-recorded-samples";
 import { delayedReplaySignals } from "./rtl-trace-delay";
 import { matchDriverInputWrites, type DriverInputWrites } from "./trace-driver-writes";
 import { packedBitBinding, readTraceObservations } from "./rtl-trace-observations";
@@ -113,10 +114,12 @@ export function createAnalysisObservations<V extends AnalysisView>(
   ) {
     const { design, instance, signal } = result;
     const trace = withElaboratedPackedRanges(result.trace, packedRanges);
-    // The live sampler returns a row for every requested path, including
+    const recordedSlots = limits?.observationSource === "recording";
+    const slotSamples = !!live || recordedSlots;
+    // The slot sampler returns a row for every requested path, including
     // unwatched inputs. Keep those rows for callers inspecting coverage.
     // An empty row cannot provide history or override an RTL constant.
-    const missingLiveInputs = live && new Set<number>();
+    const missingLiveInputs = slotSamples && new Set<number>();
     if (missingLiveInputs) {
       for (const row of evidence.observations) {
         if (row.status !== "unavailable" || row.initial || row.history.length)
@@ -205,6 +208,13 @@ export function createAnalysisObservations<V extends AnalysisView>(
             undefined, undefined, archive,
           ).observations.filter(sample => sample.status === "observed");
         }
+      } else if (recordedSlots && executionFile && extra.words.length) {
+        const paths = new Map(extra.words.map(word => [word.id, word.instance + "." + word.name]));
+        const { readWindow } = await recordedTraceWindow(executionFile, viewer.uri.fsPath, evidence.scale,
+          evidence.historyEnd, { signals: paths, bindings: extra.bindings }, operation);
+        samples = readWindow(evidence.historyStart).observations.filter(row => row.status === "observed");
+        const watched = new Set(samples.map(row => row.signal));
+        unsampledWords.push(...extra.words.filter(word => !watched.has(word.id)));
       } else if (extra.words.length) {
         const sampledWords = await readTraceObservations(
           viewer.backend,
@@ -243,7 +253,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
     }
     let fields: RecordedTraceField[] | undefined;
     let waveformStructFields: number[] | undefined;
-    if (!live && temporalTrace) {
+    if (!slotSamples && temporalTrace) {
       const observedFields = await readTraceFields(
         viewer,
         trace,
@@ -360,7 +370,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
         );
       }
     }
-    if (!live && executionFile && temporalTrace && replayWords?.length) {
+    if (!slotSamples && executionFile && temporalTrace && replayWords?.length) {
       const recordings = await readExecutionEvidenceBatch(
         executionFile,
         viewer.uri.fsPath,
@@ -376,7 +386,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
     const sampled = new Set(
       readRecording || readLive
         ? evidence.observations.flatMap(({ signal, history, status }) =>
-            history.length || (readLive && status === "observed") ? [signal] : [],
+            history.length || (slotSamples && status === "observed") ? [signal] : [],
           )
         : [],
     );
@@ -430,7 +440,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
         : [];
     });
     let replayIdentityMismatch = false;
-    const delayedPins = readRecording && !live ? delayedReplaySignals(trace, evidence.observations) : undefined;
+    const delayedPins = readRecording && !slotSamples ? delayedReplaySignals(trace, evidence.observations) : undefined;
     const [execution, ...upstream] = readRecording
       ? await readExecutionEvidenceBatch(
           executionFile,
@@ -442,7 +452,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
           })),
           evidence.historyStart,
           evidence.tick,
-          live ? LIVE_EXECUTION_BUFFER_LIMIT : undefined,
+          slotSamples ? LIVE_EXECUTION_BUFFER_LIMIT : undefined,
           operation,
           !!evidence.focusedHistory,
         ).catch((error: unknown) => {
@@ -549,7 +559,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
         },
       ];
     });
-    if (execution && replayMatch?.status === "matched" && replayWords?.length && temporalTrace) {
+    if (execution && (recordedSlots || replayMatch?.status === "matched") && replayWords?.length && temporalTrace) {
       const verified = new Map(upstreamRecordings.flatMap(({ word, id, recording }) =>
         word ? [[id, recording] as const] : []));
       if (rootWord) verified.set(rootWord.id, execution);
@@ -765,8 +775,10 @@ export function createAnalysisObservations<V extends AnalysisView>(
       const restored = restoreRecordedSignalHistory(
         evidence,
         new Map(
+          // VPI samples the full declaration even when FSDB splits it into
+          // rows. In slot mode the sampled path supplies the whole history.
           [...recordings].filter(
-            ([id]) => bindings.has(id) && id !== rootWord?.id,
+            ([id]) => (slotSamples || bindings.has(id)) && id !== rootWord?.id,
           ),
         ),
       );
@@ -1057,7 +1069,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
       const dumpedWords = new Set(words?.map(({ id }) => id));
       const retainedStart = live ? live.retainedTraceStart() : viewer.meta.start;
       for (const gap of temporalTrace.gaps) {
-        const packed = !live && packedBindings.get(gap.signal);
+        const packed = !slotSamples && packedBindings.get(gap.signal);
         const historyCutoff =
           retainedStart !== undefined &&
           gap.historyCutoff !== undefined &&
@@ -1080,7 +1092,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
             : { historyStart: "auto" as const }),
           ...(live ? { liveSessionId: live.id } : {}),
           ...(gap.orderAtTick !== undefined &&
-          (!live || gap.use?.evidence?.waitResumeCause === "orderedCallbacks")
+          (!slotSamples || gap.use?.evidence?.waitResumeCause === "orderedCallbacks")
             ? { changeOrder: gap.orderAtTick }
             : {}),
         };
@@ -1099,7 +1111,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
         if (observation?.status !== "observed") continue;
         const binding = waveformBindings.get(gap.signal);
         const path =
-          live && binding
+          slotSamples && binding
             ? binding.scope +
               "." +
               WaveSignal.label({ ...binding, displayName: undefined })
@@ -1317,6 +1329,8 @@ export function createAnalysisObservations<V extends AnalysisView>(
               sampling: "endOfSlot" as const,
               liveSessionId: live.id,
             }
+          : recordedSlots
+          ? { kind: "recording" as const, sampling: "endOfSlot" as const }
           : {
               kind: "waveform" as const,
               sampling: viewer.meta.supportsOrderedHistory
@@ -1333,7 +1347,7 @@ export function createAnalysisObservations<V extends AnalysisView>(
         ...(driverInputWrites && { driverInputWrites }),
         ...(onsetOnlyDriverRecording && { onsetOnlyDriverRecording: true as const }),
         ...(selectedTransition ? { selectedTransition } : {}),
-        ...(!live && !mismatched && limits?.clockSample?.length && _wholeRoot && !_wholeRoot.historyTruncated &&
+        ...(!slotSamples && !mismatched && limits?.clockSample?.length && _wholeRoot && !_wholeRoot.historyTruncated &&
           design instanceof KdbSession && isFsdb(viewer.uri.fsPath) && viewer.meta.supportsOrderedHistory && { wholeClockDestination: {
             width: _wholeRoot.width, initial: _wholeRoot.initial, history: _wholeRoot.history,
           } }),
@@ -1381,11 +1395,20 @@ export function createAnalysisObservations<V extends AnalysisView>(
           .filter(
             ({ id, enumValue, enumValueUnavailable }) =>
               !enumValue && !enumValueUnavailable && !bindings.has(id) &&
-              (live || !packedBindings.get(id)?.pieces.length),
+              (slotSamples || !packedBindings.get(id)?.pieces.length),
           )
           .map(({ id }) => id),
       },
       execution,
+      recordedWatches: recordedSlots ? {
+        root: {
+          path: instance + "." + rootSignal,
+          observation: _wholeRoot ?? observations.observations.find(row => row.signal === trace.root),
+          packed: result.packedRoot,
+        },
+        bindings,
+        recordings,
+      } : undefined,
       liveWriteSites: liveWrites && new Map<number, ExecutionEvent["statementSite"]>(liveWrites.flatMap(({ ordinal, source }) =>
         source?.identity === "matched" && !dirtySources.has(source.file)
           ? [[ordinal, source] as const] : [])),

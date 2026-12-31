@@ -118,8 +118,9 @@ export async function bindVcsParameters(
     const instance = fullname.slice(0, fullname.lastIndexOf("."));
     const location = { fullname, file, line, instance, module: module.module,
       definitionFile: module.definitionFile, definitionLine: module.definitionLine };
+    const kinds = { net: "npiNet", enum: "npiEnumVar", reg: "npiReg", struct: "npiStructVar" };
     return name === fullname
-      ? { ...location, kind: kind === "net" ? "npiNet" : kind === "enum" ? "npiEnumVar" : "npiReg" }
+      ? { ...location, kind: kinds[kind] }
       : { ...location, kind: "npiGenScope", vcsScopeWitness: name };
   }
   async function resolve(fullname: string): Promise<Location | undefined> {
@@ -141,9 +142,11 @@ export async function bindVcsParameters(
     }
     if (!variable) return record ?? (witness && generated(fullname, witness));
     const target = record ?? await generated(fullname, variable);
-    if (!target || !["npiNet", "npiReg", "npiEnumVar", "npiEnumNet",
-      "npiPackedArrayVar", "npiPackedArrayNet"].includes(target.kind)) return record;
     const [, , , width, outerRange, , kind] = variable;
+    const allowed = kind === "struct"
+      ? ["npiStructVar", "npiStructNet"]
+      : ["npiNet", "npiReg", "npiEnumVar", "npiEnumNet", "npiPackedArrayVar", "npiPackedArrayNet"];
+    if (!target || !allowed.includes(target.kind)) return record;
     const range = outerRange && Math.abs(outerRange[0] - outerRange[1]) + 1 === width
       ? outerRange : undefined;
     const kdbRange = target.packedRange;

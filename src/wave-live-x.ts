@@ -5,6 +5,7 @@ import { LIVE_EXECUTION_BUFFER_LIMIT, type LiveTraceSession } from "./rtl-live-t
 import { declaredSignalName, type VideTrace } from "./rtl-trace";
 import { sliceTraceBits } from "./rtl-trace-values";
 import type { LiveContext } from "./wave-analysis-context";
+import type { ObservedContext } from "./wave-analysis-observations";
 import { unknownTraceCandidates } from "./wave-trace-unknown";
 import {
   isDriverOverride, needsXAnalysis, sampledXCauses, xEvidenceGaps, type XCausePage, type XEvidence,
@@ -14,10 +15,20 @@ type Observation = LiveContext["liveObservations"][number];
 type Change = { tick: string; ordinal: number; before: string; value: string };
 type History = { seed: { tick: string; value: string }; changes: Change[] };
 type Window = Pick<LiveContext["context"], "historyStart" | "tick">;
+type SlotContext = LiveContext["context"] | ObservedContext["context"];
+type SlotCallbacks = {
+  events: ExecutionEvent[];
+  coverage: {
+    overrideEvents?: boolean;
+    driverChangeSamples?: boolean;
+    driverChangeMask?: string;
+    noPriorOverrides?: boolean;
+  };
+};
 
 // Only live snapshots and callbacks can establish live values. The archived
 // waveform supplies declaration names and ranges for source navigation.
-function candidates(trace: VideTrace, { context }: LiveContext, gap: string): XEvidence {
+function candidates(trace: VideTrace, { context }: { context: SlotContext }, gap: string): XEvidence {
   const unique = new Map<string, XEvidence["causes"][number]>();
   for (const candidate of unknownTraceCandidates(trace, context.temporalTrace)) {
     if (!candidate.signal) continue;
@@ -112,27 +123,39 @@ export async function liveSlotChanges(session: LiveTraceSession, signal: string,
 
 // Reconcile the watched signals once. A range can contain multiple transitions
 // at one tick, and the tick preceding a carried X need not have a snapshot.
-function liveXWindow(trace: VideTrace, evidence: LiveContext, session: LiveTraceSession, operation: AbortSignal) {
+function liveXWindow(trace: VideTrace, evidence: LiveContext, session: LiveTraceSession,
+  operation: AbortSignal): ReturnType<typeof slotXWindow> {
   const { context, liveRoot, liveObservations, livePaths, liveBindings, buildVerification } = evidence;
-  const root = liveObservations.find(row => row.signal === trace.root);
   if (!buildVerification?.executionReplayEligible)
     return { gap: "The live build identity could not be verified." };
-  const recording = readCallbacks(session, liveRoot.path, context, !!context.focusedHistory);
+  return slotXWindow(trace, context, liveRoot, liveObservations, liveBindings, operation, id => {
+    const path = id === trace.root ? liveRoot.path : livePaths.get(id);
+    return path ? readCallbacks(session, path, context, id === trace.root && !!context.focusedHistory) : undefined;
+  });
+}
+
+function slotXWindow(
+  trace: VideTrace, context: SlotContext, liveRoot: LiveContext["liveRoot"],
+  liveObservations: Observation[], liveBindings: LiveContext["liveBindings"],
+  operation: AbortSignal, read: (id: number) => SlotCallbacks | undefined,
+) {
+  const root = liveObservations.find(row => row.signal === trace.root);
+  const recording = read(trace.root);
   if (!root || !recording || root.historyTruncated)
-    return { gap: "Live value-change callbacks do not cover the selected history." };
+    return { gap: "VPI value-change callbacks do not cover the selected history." };
   const { coverage, events } = recording;
   if (!coverage.overrideEvents)
-    return { gap: "Force and release callbacks were not enabled for this live capture." };
+    return { gap: "Force and release callbacks were not enabled for this VPI capture." };
   const whole = liveRoot.observation;
   const range = whole?.range ?? [(whole?.width ?? root.width) - 1, 0];
   if (!whole || Math.abs(range[0] - range[1]) + 1 !== whole.width ||
       root.projected && (!root.range || root.bit === undefined))
-    return { gap: "The live declaration range is unavailable." };
+    return { gap: "The watched declaration range is unavailable." };
   const declaration = capturedHistory(whole, events, context);
   const history = declaration && (root.projected || root.width === whole.width ? declaration :
     root.range && fragmentHistory(declaration, root.range));
   if (!history || !root.projected && history.seed.value.length !== root.width)
-    return { gap: "No aligned callback history for this live X." };
+    return { gap: "No aligned callback history for this X." };
   const index = root.projected ? Math.abs(root.bit - range[0]) : undefined;
   const slots = new Map<string, Change[]>();
   for (const change of history.changes) {
@@ -144,8 +167,7 @@ function liveXWindow(trace: VideTrace, evidence: LiveContext, session: LiveTrace
   const inputs = liveObservations.map(point => {
     operation.throwIfAborted();
     if (point.signal === trace.root) return { point, history };
-    const path = livePaths.get(point.signal);
-    const input = path && readCallbacks(session, path, context);
+    const input = read(point.signal);
     return {
       point,
       history: input?.coverage.overrideEvents && capturedHistory(point, input.events, context),
@@ -208,11 +230,44 @@ export async function liveXCauses(trace: VideTrace, evidence: LiveContext, sessi
   const mismatches = xEvidenceGaps(context, replayMatch);
   if (mismatches.length) return { causes: [], gaps: mismatches };
   const window = liveXWindow(trace, evidence, session, operation);
-  if (window.gap !== undefined) return candidates(trace, evidence, window.gap);
+  return explainSlotX(trace, context, window, operation, declarationView, sampling);
+}
+
+function recordedXWindow(trace: VideTrace, context: ObservedContext["context"],
+  recordedWatches: NonNullable<ObservedContext["recordedWatches"]>, operation: AbortSignal) {
+  return slotXWindow(trace, context, recordedWatches.root, context.observations,
+    recordedWatches.bindings, operation, id => {
+      const recording = recordedWatches.recordings.get(id);
+      const coverage = recording?.observationCoverage;
+      if (recording?.waveformMatch !== "verified" || coverage?.status !== "complete") return;
+      return {
+        events: recording.events,
+        coverage: {
+          ...coverage,
+          overrideEvents: coverage.overrideEvents ?? !!coverage.driverChangeMask,
+          driverChangeSamples: !!coverage.driverChangeMask,
+        },
+      };
+    });
+}
+
+export async function recordedXCauses(trace: VideTrace, evidence: ObservedContext, operation: AbortSignal,
+  declarationView = false, sampling?: XCausePage["sampling"]): Promise<XEvidence | undefined> {
+  const { context, recordedWatches } = evidence;
+  if (!recordedWatches || !needsXAnalysis({ ...trace, context })) return;
+  const mismatches = xEvidenceGaps(context);
+  if (mismatches.length) return { causes: [], gaps: mismatches };
+  const window = recordedXWindow(trace, context, recordedWatches, operation);
+  return explainSlotX(trace, context, window, operation, declarationView, sampling);
+}
+
+function explainSlotX(trace: VideTrace, context: SlotContext, window: ReturnType<typeof liveXWindow>,
+  operation: AbortSignal, declarationView: boolean, sampling?: XCausePage["sampling"]) {
+  if (window.gap !== undefined) return candidates(trace, { context }, window.gap);
   const selected = context.selectedTransition;
   const point = window.at(context.tick, selected?.orderAtTick);
   if (!point || selected && point.context.selectedTransition?.value !== selected.value)
-    return candidates(trace, evidence, "The selected change does not align with live value callbacks.");
+    return candidates(trace, { context }, "The selected change does not align with VPI value callbacks.");
   return sampledXCauses(trace, point.context, point.captured, operation, declarationView, sampling);
 }
 
@@ -222,13 +277,27 @@ export function liveContentionWindow(trace: VideTrace, evidence: LiveContext, se
   const mismatches = xEvidenceGaps(context, replayMatch);
   if (mismatches.length) throw Error(mismatches.join(" "));
   const window = liveXWindow(trace, evidence, session, operation);
+  return contentionWindow(trace, context, window, evidence.liveBindings, evidence.liveRoot.packed, operation, session.id);
+}
+
+export function recordedContentionWindow(trace: VideTrace, evidence: ObservedContext, operation: AbortSignal) {
+  const { context, recordedWatches } = evidence;
+  if (!recordedWatches) throw Error("Missing recorded VPI samples.");
+  const mismatches = xEvidenceGaps(context);
+  if (mismatches.length) throw Error(mismatches.join(" "));
+  const window = recordedXWindow(trace, context, recordedWatches, operation);
+  return contentionWindow(trace, context, window, recordedWatches.bindings, recordedWatches.root.packed, operation);
+}
+
+function contentionWindow(trace: VideTrace, context: SlotContext, window: ReturnType<typeof slotXWindow>,
+  bindings: LiveContext["liveBindings"], packed: LiveContext["liveRoot"]["packed"],
+  operation: AbortSignal, liveSessionId?: string) {
   if (window.gap !== undefined) throw Error(window.gap);
   // The simulator watches a packed declaration as one word. A reference
   // FSDB can bind the selected bit to a separately dumped row of that word.
   // Use row-local offsets only for scanning. Attribution needs the full word
   // to distinguish force/release callbacks on different rows.
-  const binding = evidence.liveBindings.get(trace.root);
-  const packed = evidence.liveRoot.packed;
+  const binding = bindings.get(trace.root);
   let history = window.history;
   if (packed && binding?.packedRange && history.seed.value.length !== (binding.sourceWidth ?? binding.width)) {
     const row = fragmentHistory(history, binding.packedRange);
@@ -237,7 +306,7 @@ export function liveContentionWindow(trace: VideTrace, evidence: LiveContext, se
   }
   const { seed, changes } = history;
   return {
-    ...window, history, packed, liveSessionId: session.id, start: context.historyStart, end: context.tick,
+    ...window, history, packed, liveSessionId, start: context.historyStart, end: context.tick,
     async *read(start: bigint, end: bigint): AsyncGenerator<[bigint, string]> {
       // Include the value immediately before the slot, just as waveform
       // window queries do. Keep every declaration change in callback order.

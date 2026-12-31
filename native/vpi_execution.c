@@ -4769,13 +4769,18 @@ static int write_recording_header(void) {
         fputc(',', recording);
     }
     if (fprintf(recording, "\"observationCoverage\":{\"start\":\"%" PRIu64
-                "\",\"signals\":[", tick()) < 0)
+                "\",\"overrideEvents\":%s,\"signals\":[", tick(), record_overrides ? "true" : "false") < 0)
         return 0;
     for (size_t index = 0; index < watch_count; ++index) {
         const struct Watch *watch = &watches[index];
         if (fprintf(recording, "%s{\"instance\":\"%.*s\",\"signal\":\"%s\",\"width\":%d",
                     index ? "," : "", (int)(watch->signal - watch->path - 1),
                     watch->path, watch->signal, watch->width) < 0)
+            return 0;
+        // A constant, or a net which stays X/Z, may never fire a callback.
+        // Capture the registration value separately so it has no event ordinal.
+        const char *initial = packed_value(watch);
+        if (!initial || fprintf(recording, ",\"initialValue\":\"%s\"", initial) < 0)
             return 0;
         if (record_drivers) {
             fputs(",\"driverChangeMask\":", recording);
@@ -4865,7 +4870,8 @@ static void write_generated_ports(FILE *stream, vpiHandle item) {
 static int write_instance_variable(FILE *stream, vpiHandle scope, vpiHandle item,
                                    int line, int width, unsigned *remaining) {
     const int type = vpi_get(vpiType, item);
-    if (type != vpiReg && type != vpiNet && type != vpiEnumVar) return 1;
+    const int packed_struct = type == vpiStructVar && vpi_get(vpiPacked, item) == 1;
+    if (type != vpiReg && type != vpiNet && type != vpiEnumVar && !packed_struct) return 1;
     const char *path = vpi_get_str(vpiFullName, item);
     if (!path || !*path || strlen(path) > 8192) return 1;
     char *name = strdup(path);
@@ -4878,11 +4884,12 @@ static int write_instance_variable(FILE *stream, vpiHandle scope, vpiHandle item
             if (*cursor == '.') ++nested;
     }
     struct PackedRange bounds;
-    const int64_t outer = vpi_get(vpiVector, item) ? read_packed_range(item, &bounds) : 0;
+    // A packed struct has a measured bit width but no declared vector range.
+    const int64_t outer = !packed_struct && vpi_get(vpiVector, item) ? read_packed_range(item, &bounds) : 0;
     // For an array of enums the range denotes elements, not individual bits.
     const int packed = outer && (outer == width || (type == vpiEnumVar && width % outer == 0));
     const char *file = vpi_get_str(vpiFile, item);
-    if ((nested || packed) && file && *file && strlen(file) <= 8192) {
+    if ((nested || packed || packed_struct) && file && *file && strlen(file) <= 8192) {
         fputc('[', stream);
         write_json_string(stream, name);
         fputc(',', stream);
@@ -4891,8 +4898,8 @@ static int write_instance_variable(FILE *stream, vpiHandle scope, vpiHandle item
         if (packed) fprintf(stream, "[%d,%d]", bounds.left, bounds.right);
         else fputs("null", stream);
         fprintf(stream, ",%u,\"%s\"", nested,
-                type == vpiEnumVar ? "enum" : type == vpiNet ? "net" : "reg");
-        if (nested && width == 1 && !packed && type != vpiEnumVar)
+                packed_struct ? "struct" : type == vpiEnumVar ? "enum" : type == vpiNet ? "net" : "reg");
+        if (nested && width == 1 && !packed && (type == vpiReg || type == vpiNet))
             write_generated_ports(stream, item);
         fputs("]\n", stream);
         --*remaining;

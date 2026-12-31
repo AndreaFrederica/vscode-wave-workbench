@@ -55,7 +55,7 @@ import type { AnalysisContext, LiveContext } from "./wave-analysis-context";
 import { continuationLimit, type TraceGraphs } from "./wave-analysis-graphs";
 import { signalDrivers, signalLoads } from "./wave-signal-report";
 import { contentionByTimeRange, type XEvidence } from "./wave-x-causes";
-import { liveContentionWindow, liveXCauses } from "./wave-live-x";
+import { liveContentionWindow, liveXCauses, recordedContentionWindow, recordedXCauses } from "./wave-live-x";
 import { traceableLiveSnapshot } from "./wave-live-tools";
 import { previewXCauses, xDiagrams, xExplanation, xPreviewClipped } from "./wave-x-report";
 import {
@@ -99,8 +99,10 @@ export function createTraceTool<V extends AnalysisView>(
     graphs: TraceGraphs,
   ): Promise<unknown> {
     const { pagedStatic, retain, continuationOutput, pagedTemporal } = graphs;
-    const liveRange = name === "wave_trace_contention_range";
-    const useLive = name === "wave_live_trace" || liveRange;
+    const contentionRange = name === "wave_trace_contention_range";
+    const useLive = name === "wave_live_trace" || (contentionRange && args.liveSessionId !== undefined);
+    if (useLive && args.observationSource !== undefined)
+      throw Error("Choose observationSource for an offline trace.");
     const live = useLive ? getLive() : undefined;
     if (useLive && !live)
       throw Error("Start a live simulation harness first.");
@@ -183,6 +185,7 @@ export function createTraceTool<V extends AnalysisView>(
       edges: args.maxTemporalEdges as number | undefined,
       gaps: args.maxTemporalGaps as number | undefined,
       changeOrder: args.changeOrder as number | undefined,
+      observationSource: args.observationSource as TemporalLimits["observationSource"],
       clockSample: args.clockSample as TemporalLimits["clockSample"],
     };
     const staticQuery =
@@ -197,7 +200,7 @@ export function createTraceTool<V extends AnalysisView>(
       direction,
       // Bind a part to the recorded declaration before [i:i] can become
       // a projected bit. The range scanner filters the original selection.
-      liveRange ? declaredSignalName(signal) : signal,
+      contentionRange ? declaredSignalName(signal) : signal,
       traceOptions,
       cancellation.token,
       override,
@@ -217,14 +220,15 @@ export function createTraceTool<V extends AnalysisView>(
     if (reportGuard) requestProject.assertSignalContext = reportGuard.assertCurrent;
     // A range scan uses the declaration's change ordinals, then filters lanes.
     // Focusing a [bit:bit] part here would renumber the callback sequence.
-    if (!preview && !liveRange && (!live ||
+    const sampleSlots = live || (!staticQuery && limits.observationSource === "recording");
+    if (!preview && !contentionRange && (!sampleSlots ||
         /\[\s*-?\d+\s*:\s*-?\d+\s*\]$/.test(signal) || result.trace.assignments.some(site => site.primitive)))
       result = await focusWaveTrace(viewer, result, signal, direction, staticQuery ? "static" : "temporal");
     operation.throwIfAborted();
     const trace = preview ? result.trace : await bindStaticFrontier(viewer, result);
     operation.throwIfAborted();
     result = { ...result, trace };
-    if (liveRange && live) {
+    if (contentionRange && live) {
       const snapshot = traceableLiveSnapshot(live);
       if (!snapshot) throw Error("Pause at the end of a simulation time slot to scan live contention.");
       const guard = await createContinuationGuard(viewer, result, live, recording);
@@ -237,6 +241,16 @@ export function createTraceTool<V extends AnalysisView>(
       if (traceableLiveSnapshot(live) !== snapshot)
         throw Error("The live simulation changed during the contention scan.");
       return page;
+    }
+    if (contentionRange) {
+      const guard = await createContinuationGuard(viewer, result, undefined, recording);
+      const evidence = await traceWaveContext(viewer, result, String(args.to), "0",
+        await verifyWaveTrace(viewer, result), undefined, operation, recording, expand, limits, String(args.from));
+      const window = recordedContentionWindow(trace, evidence, operation);
+      const page = await contentionByTimeRange(viewer, args, window, operation);
+      await guard.assertCurrent();
+      operation.throwIfAborted();
+      return { ...page, observationSource: "recording" };
     }
     const { instance } = result;
     const feedbackEdges = traceFeedback(trace);
@@ -826,10 +840,13 @@ export function createTraceTool<V extends AnalysisView>(
       executionTransitions,
       upstreamExecution,
     } = evidence ?? {};
-    const x = includeX && evidence
-      ? await traceWaveX(viewer, result, evidence, operation, verification, recording, expand, limits,
-          args.historyStart === "auto")
-      : undefined;
+    const x = evidence?.recordedWatches && (includeX || args.output === "trace")
+      ? await recordedXCauses(trace, evidence, operation, args.presentation === "declaration",
+          args.sampling === "transition" || args.sampling === "endOfTick" ? args.sampling : undefined)
+      : includeX && evidence
+        ? await traceWaveX(viewer, result, evidence, operation, verification, recording, expand, limits,
+            args.historyStart === "auto")
+        : undefined;
     const details = describeX(x);
     const report = (link?: TraceSourceLink) =>
       traceReport(trace, direction, signal, feedbackEdges, staticCoverage, link) +
@@ -850,6 +867,7 @@ export function createTraceTool<V extends AnalysisView>(
         direction,
         tick: context.tick,
         buildVerification: verification,
+        ...(overview && evidence?.watchNames && { recordedSignals: evidence.watchNames() }),
         ...(overview && { summary: signalDrivers(observed, evidence, details?.preview) }),
         ...continuations,
       };
@@ -863,6 +881,7 @@ export function createTraceTool<V extends AnalysisView>(
               feedbackEdges,
               context,
               execution,
+              ...(evidence?.recordedWatches && x && { xEvidence: x }),
               ...(executionAssignments?.length ? { executionAssignments } : {}),
               ...(executionTransitions?.length ? { executionTransitions } : {}),
               ...(upstreamExecution?.length ? { upstreamExecution } : {}),

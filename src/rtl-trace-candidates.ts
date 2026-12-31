@@ -1974,6 +1974,7 @@ export type TemporalLimits = {
   edges?: number;
   gaps?: number;
   changeOrder?: number;
+  observationSource?: "waveform" | "recording";
   clockSample?: readonly { clock: string; edge: "rising" | "falling" | "either" }[];
 };
 

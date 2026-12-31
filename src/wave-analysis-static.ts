@@ -771,6 +771,7 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
     const fieldLayouts = new Map<number, [string, number][]>();
     const parameterized = trace.signals.filter(signal => !signal.proceduralLoopVariable &&
       (fieldTargets.has(signal.id) || signal.namedPackedArray || signal.packedDimensionCount !== undefined ||
+       (design.kind === "kdb" && !signal.packedRange && signal.declaration && !signal.declarationOnly) ||
        measured?.has(traceSignalScope(signal, instance) + "." + signal.name)));
     const dimensions = new Map(trace.signals.flatMap(({ id, packedDimensions }) =>
       packedDimensions ? [[id, packedDimensions] as const] : []));
@@ -782,18 +783,21 @@ export function createStaticAnalysis<V extends AnalysisView>(host: TraceHost) {
         if (!object?.file || (object.instance !== owner && !isTraceBlockLocal(signal, owner, object)) ||
             !matchesSignalDeclaration(signal, sourceUri(object.file), object.line - 1)) continue;
         const variable = object.vcsVariable;
-        if (variable) {
-          signal.vcsVariable = variable;
-          if (!signal.packedRange && !object.interfaceRange && object.packedRange)
-            signal.packedRange = object.packedRange;
-        }
-        if (!fieldTargets.has(signal.id) && !signal.namedPackedArray && signal.packedDimensionCount === undefined) continue;
+        if (variable) signal.vcsVariable = variable;
+        // A named procedural block can have a parameterized local omitted from
+        // the VPI module inventory. KDB still knows the elaborated bit range.
+        const localVector = (object.kind === "npiReg" || object.kind === "npiNet") &&
+          isTraceBlockLocal(signal, owner, object);
+        if ((variable || localVector) && !signal.packedRange && !object.interfaceRange && object.packedRange)
+          signal.packedRange = object.packedRange;
+        const struct = (object.kind === "npiStructVar" || object.kind === "npiStructNet") &&
+          (fieldTargets.has(signal.id) || !signal.packedRange);
+        if (!struct && !signal.namedPackedArray && signal.packedDimensionCount === undefined) continue;
         const source = await host.workspace.openTextDocument(host.file(sourcePath(object.file)));
         if (source.isDirty) continue;
         // The generic module may leave a packed member width dependent on
         // instance constants. Use only the matched elaborated declaration.
-        if (fieldTargets.has(signal.id) && design.packedStruct &&
-            (object.kind === "npiStructVar" || object.kind === "npiStructNet")) {
+        if (struct && design.packedStruct) {
           const leaves = await design.packedStruct(object.fullname);
           const width = leaves?.reduce((total, [, size]) => total + size, 0);
           if (leaves && width && (!variable || width === variable.width) &&

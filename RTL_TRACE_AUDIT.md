@@ -8,7 +8,17 @@
 
 ### 2026-12-31 修改版 VIDE 重建复验
 
-一次真实 VCS 回归曾误用了旧的 `target/release/vide`，因此生成块作用域、嵌套成员采样和实例参数测试出现错误。重新执行 `cargo build --release --offline` 后，使用 `/home/user005/project/vide/target/release/vide` 重跑同一套 `live-x` 回归，在线、在线附回放和 FSDB 离线结果恢复一致。Trace 专项测试共 28 项，28 项通过，失败 0 项，覆盖命名 generate 启动回调、嵌套 FSDB 成员、空 generate 分支、实例参数、动态 memory 地址、暂停争用、延时门和位级强制。本次复验使用 Wave Workbench `59380a9` 和 VIDE `12fa34af`。该记录同时确认 Workbench 对旧 VIDE 不接受的 `external_system_calls` manifest 字段会自动回退到兼容 manifest，当前修改版 VIDE 仍保留该字段支持。
+上次把生成块、嵌套成员和实例参数回归失败归因于 `target/release/vide` 过旧。复查 `src/headless-vide.ts` 的路径选择和两份程序的 SHA-256 后，定位到 SSH 端 VS Code 安装目录中的 `server/vide`。此前指定 `WAVE_WORKBENCH_VIDE_PATH` 会绕过该文件。旧程序摘要以 `3cf5e660` 开头。安装由 VIDE `12fa34af` 构建的 Linux x64 VSIX 后，安装目录与本地 release 程序摘要均为 `d5d4308d57a11bf42ecb73aec85e0bf454e1bfc94eddb34ad95e6c181724edf7`。清除路径覆盖后通过 28 项真实 VCS 用例。另启用 Verilator 宽扇入用例通过 29 项，覆盖命名 generate 启动回调、嵌套成员、空 generate、实例参数、动态内存地址、暂停争用、延时门和位级强制。
+
+### 复现在线采样范围
+
+第 503 轮在启动快照中核对 3,302 路。431 路在 tick 0 没有值回调，348 路到 445000 ps 仍未改变。探针在注册监视点时记录 `initialValue`，随后按原始序号应用同刻回调。两个时刻的槽末值均与 3,302 路在线快照逐项相同。启动值没有回调序号。执行记录头上限为 64 MiB，单个事件上限为 4 MiB。缺少初值、时间覆盖不足、回调序号断裂、波形摘要变化等情况见 [采样投影测试](test/rtl-recorded-samples.test.js)。
+
+第 507、508 轮定位到被 FSDB 拆行的完整声明。在线图比回放多 37 组信号、时间和值，涉及 `mhpmevent_q`、`index_nodes`、`apu_read_regs` 等。以 VPI 整条声明为单位恢复历史后，第 524 轮的三种模式在前 96 次续查中均得到 2,047 个节点、2,893 条边。`x_watch_members_tb.sv` 在 tick 1 连续改变 `packet` 三次。槽末观察值为 `000100000`，三种时间图均标明 `orderAtTick=3`。旧筛选条件在同一用例中丢失该次序。 [操作步骤](RTL_TRACE_QUICKSTART.md#按在线会话的采样范围离线复查)
+
+### 打包结构体和块内信号的静态清单
+
+对第 478 轮排除的 9 个对象逐一运行 VCS。6 个打包结构体和两个命名 `always_comb` 块内的 `special_res` 向量可以采样。字符串 `image` 无法作为数字信号注册。新探针记录了 108 个打包结构体的实际位宽。用同一源码、实例和行号匹配 KDB 后，旧清单也能从结构体叶字段和块内声明恢复这些宽度。第 519、520 轮分别读取新旧构建记录，8,899 次静态续查均无查询失败，MCP、Tcl 与导出的 3,310 路清单顺序一致，仍有 `unresolvedRelations`。第 526 轮按清单执行并封存 54,279 条值回调、6,685 条语句进入记录。动态索引选择的存储器字需在观察到地址后补采。
 
 ### 静态规划和重新采样
 

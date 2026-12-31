@@ -48,6 +48,9 @@ export async function presentWaveTrace(
   const { apply, show, markerName, maxNodes, maxViewSignals, contentionCallback, ...traceArgs } = args;
   const { backend, meta } = view;
   const live = args.liveSessionId === undefined ? undefined : project.getLive();
+  const recordedSlots = args.observationSource === "recording";
+  if (live && args.observationSource !== undefined)
+    throw Error("Choose observationSource for an offline trace schematic.");
   if (args.liveSessionId !== undefined && (!live || live.id !== args.liveSessionId))
     throw Error("The live simulation session changed. Start a new trace.");
   const snapshot = live && traceableLiveSnapshot(live);
@@ -93,7 +96,7 @@ export async function presentWaveTrace(
   }
   let trace: DriverTrace | VhdlTraceReply | undefined;
   let traceError: string | undefined;
-  const historyStart = args.historyStart ?? "auto";
+  const historyStart = args.historyStart ?? (recordedSlots ? "0" : "auto");
   try {
     const result = (await query(
       live ? "wave_live_trace" : "wave_trace_context",
@@ -109,7 +112,7 @@ export async function presentWaveTrace(
     else traceError = "This trace provider has no signal-level VIDE graph.";
   } catch (error) {
     operation.throwIfAborted();
-    if (live) throw error;
+    if (live || recordedSlots) throw error;
     traceError = error instanceof Error ? error.message : String(error);
   }
   verifySource();
@@ -120,6 +123,7 @@ export async function presentWaveTrace(
   return {
     ...presentation,
     ...(live && { liveSessionId: live.id }),
+    ...(recordedSlots && { observationSource: "recording" as const }),
     drivers,
     complete: Boolean(
       drivers?.complete &&

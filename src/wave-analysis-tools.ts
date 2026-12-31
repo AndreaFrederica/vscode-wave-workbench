@@ -485,6 +485,8 @@ export function createAnalysisTools<V extends AnalysisView>(
         signal = split === -1 ? target : projects.dumpScope(viewer, target.slice(0, split)) + target.slice(split);
       }
       if (typeof signal !== "string") throw Error("Specify the full waveform signal path.");
+      if (args.observationSource !== undefined && args.tick === undefined)
+        throw Error("Specify a tick when choosing the driver observation source.");
       if (args.changeOrder !== undefined && args.tick === undefined)
         throw Error("Specify a tick when selecting a change order.");
       const trace = await request(
@@ -497,7 +499,8 @@ export function createAnalysisTools<V extends AnalysisView>(
         ? summarizeDriverContributors(trace, selector)
         : summarizeDrivers(trace, undefined, { maxDrivers: maxDrivers as number | undefined });
     }
-    if (name === "wave_trace_contention_range" && args.liveSessionId === undefined) {
+    if (name === "wave_trace_contention_range" && args.liveSessionId === undefined &&
+        args.observationSource !== "recording") {
       const { from, to, resumeFrom, maxOnsets, ...traceArgs } = args;
       return contentionByTimeRange(viewer, args, async (signal, position) =>
         await request("wave_trace_context", {
@@ -518,6 +521,9 @@ export function createAnalysisTools<V extends AnalysisView>(
       // cursor. Anchor waveform history at the last change, as in a signal report.
       const start = typeof traceArgs.executionLog === "string" ? String(viewer.meta.start) : "auto";
       const live = args.liveSessionId === undefined ? undefined : getLive();
+      const recordedSlots = args.observationSource === "recording";
+      if (live && args.observationSource !== undefined)
+        throw Error("Choose observationSource for offline X analysis.");
       if (args.liveSessionId !== undefined && (!live || live.id !== args.liveSessionId))
         throw Error("The live simulation session changed. Start a new X trace.");
       return xCausePages(viewer, args, async (tick) => await request(
@@ -528,16 +534,17 @@ export function createAnalysisTools<V extends AnalysisView>(
         requestProject,
       ) as VideTrace & {
         context?: ObservedContext["context"];
-      }, operation, live && {
-        id: live.id,
+      }, operation, (live || recordedSlots) ? {
+        id: live?.id,
         query: async () => {
-          const reply = await request("wave_live_trace", { ...traceArgs, presentation, sampling, output: "trace" },
+          const reply = await request(live ? "wave_live_trace" : "wave_trace_context",
+            { ...traceArgs, presentation, sampling, output: "trace" },
             operation, requestProject) as { xEvidence?: XEvidence; context?: LiveContext["context"] };
           const heldSample = reply.context?.heldSample;
           if (!heldSample) return reply.xEvidence;
           return { ...(reply.xEvidence ?? { causes: [], gaps: ["No X is observed at the selected point."] }), heldSample };
         },
-      });
+      } : undefined);
     }
     if (name === "wave_trace_x_fanin") {
       const { mode, faninDepth, ...traceArgs } = args;
@@ -790,6 +797,8 @@ export function createAnalysisTools<V extends AnalysisView>(
       const report = (await design.vhdlSourceTrace(viewer, [String(args.signal)], direction,
         operation, position && [position]))?.[0];
       if (report) {
+        if (position && args.observationSource === "recording")
+          throw Error("Recorded VPI observations require a SystemVerilog signal.");
         const { active, ...staticTrace } = report;
         return { staticTrace, ...(position && {
           activeTrace: active,

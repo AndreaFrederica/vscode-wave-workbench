@@ -135,7 +135,7 @@ export interface VcsVariableEvidence {
   width: number;
   outerRange?: [number, number];
   kdbRange?: [number, number];
-  kind: "reg" | "net" | "enum";
+  kind: "reg" | "net" | "enum" | "struct";
 }
 
 export interface Location {

@@ -54,6 +54,32 @@ verilator --cc --exe --build --trace-vcd --top-module trace_tb \
 
 例如 CV32 的 `apu_en_o` 在 445 ns 变为 1。报告中的 `blocking L1040` 对应上游 `apu_en` 的求值 #160 和提交 #161。随后输入回调 #164 使第 3023 行连续赋值的右式变为 1，输出回调 #165 记录了这次变化。若需要比较同一时刻发生的两次过程写入，选中 `apu_en` 再生成报告，查看 `Recorded write outcomes` 中第 226 行和第 1040 行各自的求值与提交。
 
+### 按在线会话的采样范围离线复查
+
+要复现在线会话看到的信号，使用本版 `native/vpi_execution.c` 重新编译探针，以 `+wave_watch=` 注册所需声明。保留同一次仿真的 FSDB、KDB、构建清单和经 `seal-vpi` 封存的 JSONL。打开 FSDB 并绑定 KDB 后，设置 A 游标，选择「追踪 → 用执行记录生成 A 游标追踪报告…」，选取 JSONL，再选「按 VCS 在线采样预览」或「按 VCS 在线采样追踪全部可达分支并导出…」。
+
+前台和静默 MCP 均可调用 `wave_trace_signal`。把示例路径替换成工作区的文件。`tick` 使用波形自身的时间单位，示例为 1 ps。
+
+```json
+{
+  "waveform": "reference/overlap.fsdb",
+  "signal": "cv32_apu_overlap_tb.dut.core_i.id_stage_i.decoder_i.apu_en_o",
+  "tick": "445000",
+  "mode": "waveform",
+  "observationSource": "recording",
+  "executionLog": "reference/measured.jsonl",
+  "historyStart": "0",
+  "vcsWatch": {},
+  "detail": "full",
+  "background": true,
+  "reportDirectory": "reports"
+}
+```
+
+将返回的 `jobId` 传给 `wave_trace_job`，完成后以 `action: "result"` 取得报告和图表路径。查看 `timing.summary` 的直接原因、`sourceMatch` 和回调顺序，再从 `reportFiles.index` 进入上游路径。未监视的输入会留下缺口，`vcsWatchPlan` 可供下次补采。Tcl 可用 `waveTool wave_trace_signal {…}` 传入同一份 JSON。
+
+`observationSource: "recording"` 从 tick 0 注册值开始，在每个时隙结束时取稳定值，时间图保留有回调证据的中间变化和序号。`wave_trace_context` 返回 `provider.kind: "recording"`。启动值缺失、记录未覆盖游标、序号缺失或波形身份不匹配时，按错误信息检查采样和封存步骤。旧记录可继续使用默认的 `observationSource: "waveform"`。默认模式读取波形中可见的变化，包含 VPI 监视集合之外的上游。
+
 ## 通过 MCP 导出图和报告
 
 在同一 VS Code 工作区启用 `waveWorkbench.mcpEnabled` 并重新加载。MCP 客户端的 stdio 命令为 `node`，参数依次为已安装 Wave Workbench 扩展中的 `dist/mcp.js` 绝对路径和工作区绝对路径。可直接在当前构建目录运行以下命令，先把 `mcp` 改为实际安装路径。命令使用 `jq` 提取响应正文。 [MCP 本地连接](COMMANDS.md#波形工程布局与-mcp090)

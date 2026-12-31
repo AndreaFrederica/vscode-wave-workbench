@@ -28,13 +28,10 @@ import {
   type NativeStatementSite,
   type readExecutionEvidence,
 } from "./rtl-execution";
-import {
-  tracePackedSelection,
-  type readTraceObservations,
-} from "./rtl-trace-observations";
+import type { readTraceObservations } from "./rtl-trace-observations";
+import { projectTraceSamples } from "./rtl-trace-samples";
 import type { Signal } from "./shared/protocol";
-import { project } from "./shared/signals";
-import { evaluateTraceValue, normalizeBits, sliceTraceBits, traceInteger, type TraceOperand } from "./rtl-trace-values";
+import { evaluateTraceValue, normalizeBits, traceInteger, type TraceOperand } from "./rtl-trace-values";
 import { parseAssertionExpression } from "./assertion-expression";
 import { associativeStringKey, constantLiveInteger, decodeLiveStringSample, liveStringKey, liveUnpackedOperands, sampledAssociativeMember,
   type LiveCollectionSamples } from "./live-unpacked-operands";
@@ -2636,96 +2633,16 @@ export class LiveTraceSession {
     const cursor = current;
     const end = position ?? BigInt(current.tick);
     const historyTruncated = requested < first && (archive ? archive.limited : this.discardedSnapshots > 0);
-    function observe(
-      signal: number,
-      watchedSignal: string,
-      binding?: Signal,
-      packedWidth?: number,
-    ): Awaited<
-      ReturnType<typeof readTraceObservations>
-    >["observations"][number] {
-      const selection = tracePackedSelection(binding);
-      const liveValue = (snapshot: TraceSample) => {
-        const raw = Object.hasOwn(snapshot.values, watchedSignal)
-          ? snapshot.values[watchedSignal]
-          : undefined;
-        if (packedWidth !== undefined && raw?.length !== packedWidth) return undefined;
-        if (!binding || binding.real) return raw;
-        if (packedWidth !== undefined && !selection.projected && binding.width !== packedWidth) {
-          if (!selection.range || Math.abs(selection.range[0] - selection.range[1]) + 1 !== binding.width)
-            return undefined;
-          return sliceTraceBits(raw, [packedWidth - 1, 0], ...selection.range);
+    const samples = projectTraceSamples(
+      { signals, signedness, bindings, root, packedRoot }, lower, historyTruncated,
+      (name, visit) => {
+        for (const snapshot of snapshots) {
+          if (BigInt(snapshot.tick) > end) break;
+          if (Object.hasOwn(snapshot.values, name)) visit(snapshot.tick, snapshot.values[name]);
         }
-        return project(
-          normalizeBits(raw, binding.sourceWidth ?? binding.width),
-          binding,
-        );
-      };
-      let previous: { tick: string; value: string } | undefined;
-      let initial: typeof previous;
-      const history: { tick: string; value: string }[] = [];
-      for (const snapshot of snapshots) {
-        if (BigInt(snapshot.tick) > end) break;
-        const value = liveValue(snapshot);
-        if (value === undefined || value === previous?.value) continue;
-        previous = { tick: snapshot.tick, value };
-        if (BigInt(snapshot.tick) < lower) initial = previous;
-        else history.push(previous);
-      }
-      const value = liveValue(cursor);
-      const rangeLabel =
-        !binding?.real && !selection.projected
-          ? /\[\s*-?\d+\s*:\s*-?\d+\s*\]$/.exec(binding?.name ?? "")?.[0]
-          : undefined;
-      const waveformSignal =
-        selection.bit === undefined
-          ? watchedSignal + (rangeLabel ?? "")
-          : watchedSignal + "[" + selection.bit + "]";
-      return {
-        signal,
-        waveformSignal,
-        recordedSignal: undefined,
-        width: binding?.width ?? value?.length ?? 0,
-        real: binding?.real || undefined,
-        signed: signedness?.get(signal),
-        ...selection,
-        value,
-        status: value === undefined ? "unavailable" : "observed",
-        initial,
-        history,
-        historyLimitedToTransition: undefined,
-        historyTruncated,
-        cursorSamples: undefined,
-      };
-    }
-    const archiveRoot = root === undefined ? undefined : bindings?.get(root);
-    // A reference dump can store a row separately while the simulator samples the entire declaration.
-    const rootBinding = packedRoot?.bit !== undefined && archiveRoot ? {
-      ...archiveRoot,
-      sourceWidth: packedRoot.width,
-      bitOffset: packedRoot.bit,
-      packedRange: [packedRoot.width - 1, 0] as [number, number],
-    } : archiveRoot;
-    const observations = Array.from(signals, ([signal, waveformSignal]) =>
-      observe(signal, waveformSignal,
-        signal === root ? rootBinding : bindings?.get(signal),
-        signal === root ? packedRoot?.width : undefined),
+        return Object.hasOwn(cursor.values, name) ? cursor.values[name] : undefined;
+      },
     );
-    const rootSignal = root === undefined ? undefined : signals.get(root);
-    const sourceWidth = packedRoot?.width ?? rootBinding?.sourceWidth;
-    const wholeRoot =
-      root !== undefined &&
-      rootSignal &&
-      rootBinding && sourceWidth &&
-      (rootBinding.bitOffset !== undefined || rootBinding.width !== sourceWidth)
-        ? observe(root, rootSignal, {
-            ...rootBinding,
-            width: sourceWidth,
-            ...(packedRoot && { packedRange: [sourceWidth - 1, 0] as [number, number] }),
-            bitOffset: undefined,
-            sourceWidth: undefined,
-          }, packedRoot?.width)
-        : undefined;
     return {
       tick: end.toString(),
       historyStart: lower.toString(),
@@ -2733,8 +2650,7 @@ export class LiveTraceSession {
       ...(held && { heldSample: { fromTick: current.tick, nextSnapshotTick: held.nextTick } }),
       scale: current.scale,
       automaticSearchLimited: automaticSearchLimited || undefined,
-      observations,
-      ...(wholeRoot ? { wholeRoot } : {}),
+      ...samples,
     };
   }
 

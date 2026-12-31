@@ -158,6 +158,7 @@ export type XCausePage = {
   signal: string;
   tick: string;
   liveSessionId?: string;
+  observationSource?: "recording";
   heldSample?: LiveContext["context"]["heldSample"];
   changeOrder?: number;
   sampling?: "transition" | "endOfTick";
@@ -740,7 +741,7 @@ function sampleSettled(trace: Trace, declarationView: boolean, sampling: XCauseP
   return declarationView && !trace.context?.selectedTransition && expressionEntry(trace, events);
 }
 
-export async function sampledXCauses(trace: VideTrace, context: LiveContext["context"],
+export async function sampledXCauses(trace: VideTrace, context: LiveContext["context"] | ObservedContext["context"],
   captured: CapturedWindow, operation: AbortSignal, declarationView: boolean,
   sampling?: XCausePage["sampling"]): Promise<XEvidence> {
   const observed = { ...trace, context };
@@ -2172,7 +2173,7 @@ export async function contentionByTimeRange(
   }
   return { signal: part ? `${base}[${part[0]}:${part[1]}]` : selection,
     from, to, ordered, incidents, unresolved, scannedOnsets, nextOnset,
-    ...(live && { liveSessionId: live.liveSessionId }),
+    ...(live?.liveSessionId && { liveSessionId: live.liveSessionId }),
     ...(driverChanges.length ? { driverChanges } : {}),
     ...(indeterminateSwitches.length ? { indeterminateSwitches } : {}), driverHistoryGap, driverInputGap };
 
@@ -2765,7 +2766,7 @@ export function createXCausePages() {
     args: Record<string, unknown>,
     trace: (tick?: string) => Promise<Trace>,
     operation: AbortSignal,
-    live?: { id: string; query: () => Promise<XEvidence | undefined> },
+    sampled?: { id?: string; query: () => Promise<XEvidence | undefined> },
   ): Promise<XCausePage> => {
     const limit = args.maxCauses ?? 8;
     operation.throwIfAborted();
@@ -2781,7 +2782,7 @@ export function createXCausePages() {
       const prior = retained.get(id);
       if (!prior || parts.length !== 2 || !Number.isSafeInteger(offset) || offset < 1 ||
           offset >= Math.max(prior.page.causes.length, prior.page.driverChanges?.length ?? 0) ||
-          prior.viewer !== viewer || prior.page.liveSessionId !== live?.id ||
+          prior.viewer !== viewer || prior.page.liveSessionId !== sampled?.id ||
           prior.backend !== viewer.backend || viewer.disposed)
         throw Error("This X cause continuation is unavailable. Start a new trace.");
       page = prior.page;
@@ -2799,12 +2800,13 @@ export function createXCausePages() {
         throw Error("Choose transition or end-of-tick sampling.");
       if (sampling === "endOfTick" && changeOrder !== undefined)
         throw Error("End-of-tick sampling uses the tick alone.");
-      const result = live
-        ? await live.query() ?? { causes: [], gaps: ["No X is observed at the selected point."] }
+      const result = sampled
+        ? await sampled.query() ?? { causes: [], gaps: ["No X is observed at the selected point."] }
         : await reportXCauses(viewer, await trace(), tick, operation, presentation === "declaration", sampling, trace,
             args.historyStart === "auto");
       page = { signal, tick, changeOrder: changeOrder as number | undefined,
-        sampling, ...(live && { liveSessionId: live.id }), ...result };
+        sampling, ...(sampled?.id && { liveSessionId: sampled.id }),
+        ...(args.observationSource === "recording" && { observationSource: "recording" as const }), ...result };
       operation.throwIfAborted();
       id = randomUUID();
       if (Math.max(page.causes.length, page.driverChanges?.length ?? 0) > limit) {

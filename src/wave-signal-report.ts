@@ -6,6 +6,7 @@ import { inline, sourceLink } from "./trace-markdown";
 import { callbackLabel, evidenceDiagram, observationLabel, observationNode } from "./wave-signal-paths";
 import { timeZeroGapNotes } from "./rtl-trace-gaps";
 import type { LiveTraceSession } from "./rtl-live-trace";
+import { maxVcsWatches } from "./shared/live-wave";
 import { planVcsWatches, vcsWatchRequest } from "./rtl-vcs-watches";
 import { delayedDriveLabel, formatFemtoseconds } from "./wave-time";
 import {
@@ -513,6 +514,7 @@ type LoadSummary = ReturnType<typeof signalLoads>;
 type Endpoint = ReturnType<typeof temporalEndpoints>[number];
 type Snapshot = ReturnType<TraceGraphs["saveGraph"]>;
 type TracePart<T> = {
+  recordedSignals?: string[];
   summary?: T;
   graphSnapshot?: Snapshot;
   continuation?: { queried: number; remaining: number; stopReasons: string[] };
@@ -1119,6 +1121,11 @@ export async function traceSignalReport(
     );
   if (mode !== "live" && args.liveSessionId !== undefined)
     throw Error("Use liveSessionId with live mode.");
+  if (mode !== "waveform" && args.observationSource !== undefined)
+    throw Error("Choose observationSource with waveform mode.");
+  const recordedSlots = args.observationSource === "recording";
+  if (recordedSlots && !args.executionLog)
+    throw Error("Recorded observations require a VCS executionLog.");
   if (
     mode === "waveform" &&
     args.changeOrder !== undefined &&
@@ -1131,7 +1138,7 @@ export async function traceSignalReport(
     throw Error("Open a waveform first.");
   if (args.vcsWatch !== undefined && mode === "live" && live?.backend !== "vcs")
     throw Error("Planning live VCS watches requires the VCS provider.");
-  const watches = vcsWatchRequest(args.vcsWatch, live?.vcsWatches(args.vcsWatch !== undefined));
+  let watches = vcsWatchRequest(args.vcsWatch, live?.vcsWatches(args.vcsWatch !== undefined));
   operation.throwIfAborted();
   const common = {
     ...args,
@@ -1159,12 +1166,16 @@ export async function traceSignalReport(
             ...common,
             ...(mode === "waveform" && {
               tick: args.tick ?? viewer.meta.end,
-              historyStart: args.historyStart ?? "auto",
+              historyStart: args.historyStart ?? (recordedSlots ? "0" : "auto"),
             }),
             ...(mode === "live" &&
               args.historyStart === "auto" && { historyStart: undefined }),
           },
         )) as TracePart<DriverSummary>);
+  if (timing?.recordedSignals) {
+    watches = vcsWatchRequest(args.vcsWatch, { signals: timing.recordedSignals, limit: maxVcsWatches });
+    delete timing.recordedSignals;
+  }
   if (timing) parts.push(["Timing", timing]);
   // A wide mux can exhaust a small signal budget on the root assignment.
   // Repeating that same root as a continuation cannot expose more inputs.
@@ -1270,6 +1281,8 @@ export async function traceSignalReport(
     const shortName = splitHdlPath(signal, ".").at(-1) ?? signal;
     markdown.push(`# Signal trace for ${inline(shortName)}`);
     if (shortName !== signal) markdown.push(inline(signal));
+    if (recordedSlots)
+      markdown.push("Timing uses VCS watch startup values and end-of-slot samples from the execution recording. Unwatched inputs appear as gaps.");
     if (root?.declarationOnly)
       markdown.push("The root is an RTL declaration without a recorded waveform value.");
     markdown.push(
@@ -1422,6 +1435,7 @@ export async function traceSignalReport(
   return {
     signal,
     mode,
+    ...(recordedSlots && { observationSource: "recording" as const }),
     ...(args.sessionId !== undefined
       ? { sessionId: args.sessionId }
       : { waveform: viewer.uri.fsPath }),

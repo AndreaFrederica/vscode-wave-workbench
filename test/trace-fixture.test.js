@@ -2703,6 +2703,21 @@ test("VCS instance values are local to a matching waveform, build and parameter 
   assert.equal((await bound.resolve(generated[0])).kind, "npiReg");
   assert.equal(await bound.resolve("top.pipe.lanes[1]"), undefined);
   await assert.rejects(bound.portLinks(scope.fullname, "enable"), /KDB scope not found/);
+  const packet = ["top.pipe.packet", source, 1, 38, null, 0, "struct"];
+  const localPacket = ["top.pipe.lanes[0].packet", source, 1, 32, null, 1, "struct"];
+  const packed = await read(manifestFor([parameter], [packet, localPacket]));
+  const struct = { fullname: packet[0], kind: "npiStructVar", file: source, line: 1 };
+  const withStruct = await bind(packed, [], {
+    ...incomplete, resolve: async name => name === packet[0] ? struct : incomplete.resolve(name),
+  });
+  assert.deepEqual(await withStruct.resolve(packet[0]), { ...struct, vcsVariable: { width: 38, kind: "struct" } });
+  const local = await withStruct.resolve(localPacket[0]);
+  assert.equal(local.kind, "npiStructVar");
+  assert.deepEqual(local.vcsVariable, { width: 32, kind: "struct" });
+  assert.equal(local.packedRange, undefined);
+  const scalar = { ...struct, kind: "npiReg" };
+  const mismatched = await bind(packed, [], { ...design, resolve: async () => scalar });
+  assert.equal(await mismatched.resolve(packet[0]), scalar);
   const internal = ["top.pipe.lanes[0].flag", source, 1, 1, null, 1, "reg", []];
   const direct = [...generated, [["top.sink.in", "input", source, 1]]];
   const withPorts = await read(manifestFor([parameter], [internal, direct]));
@@ -2745,6 +2760,8 @@ test("VCS instance values are local to a matching waveform, build and parameter 
   altered.runtime.vcsParameters.entries[0][3] = "10";
   for (const invalid of [
     alteredRange, manifestFor([parameter], [invalidWidth]),
+    manifestFor([parameter], [[...packet.slice(0, 4), [37, 0], 0, "struct"]]),
+    manifestFor([parameter], [[...localPacket, []]]),
     manifestFor([parameter], [ready, ready]),
     manifestFor([parameter], [], [buildLibraries[0], buildLibraries[0]]),
     ...["../bad.so", "/tmp/bad.so", "dir\\..\\bad.so", "file.txt"].map(file =>

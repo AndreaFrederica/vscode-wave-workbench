@@ -21,7 +21,11 @@ module x_watch_members_tb;
   initial begin
     $fsdbDumpfile("trace.fsdb");
     $fsdbDumpvars(0, x_watch_members_tb, "+all");
-    #1 data = 8'h10;
+    // FSDB stores the fields separately. The VPI watch sees all three
+    // changes to the packed declaration before the end of this time slot.
+    #1 data = 8'h20;
+    #0 data = 8'h00;
+    #0 data = 8'h10;
     #1 clk = 1;
     #1 data[2] = $test$plusargs("change_payload");
     #1 fault = 1;

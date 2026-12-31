@@ -155,6 +155,12 @@ const presentationProperties = {
   maxNodes: { type: "integer", minimum: 1, maximum: 512 },
   maxViewSignals: { type: "integer", minimum: 1, maximum: 64 },
 };
+const observationSource = {
+  type: "string",
+  enum: ["waveform", "recording"],
+  description: "Offline timing observations. The default uses the waveform. Use recording with a matching VCS executionLog, FSDB and KDB to replay only registered VPI watches at slot ends. Requires a probe with startup values.",
+};
+
 export const toolDefinitions = [
   ...waveMcpTools,
   tool(
@@ -352,6 +358,7 @@ export const toolDefinitions = [
     "Build a bounded upstream schematic with driver evidence and source links. Supply contentionCallback to display a specific recorded X cause or driver handoff.",
     {
       ...driverProperties, ...presentationProperties, markerName: { type: "string" },
+      observationSource,
       contentionCallback: {
         type: "integer", minimum: 0,
         description: "Use the callbackOrdinal, exact signal bit and tick from an X cause or driver change. Supply executionLog or liveSessionId. For a transient onset also pass the bit's changeOrder.",
@@ -393,6 +400,7 @@ export const toolDefinitions = [
     "Inspect direct RTL drivers and obtain stable driver IDs. With a waveform tick, include settled values and guards alongside evidence about the selected or preceding transition.",
     {
       ...driverProperties,
+      observationSource,
       maxDrivers: { type: "integer", minimum: 1, maximum: 4096 },
       sessionId: { type: "string", description: "Open static RTL session ID. Supply an elaborated path or source coordinates to list structural drivers." },
       path: { type: "string", description: "Elaborated signal path in a static RTL session." },
@@ -407,6 +415,7 @@ export const toolDefinitions = [
     "Inspect one driver assignment's data, control, trigger and index dependencies. Select an assignment from a matching driver trace.",
     {
       ...driverProperties,
+      observationSource,
       signal: { type: "string", description: "Full waveform path, or the local identifier on the source line in a static session." },
       assignment: { type: "integer", minimum: 0, maximum: 8191,
         description: "Zero-based assignment index in the matching wave_trace_active_drivers, wave_trace_drivers or wave_static_trace result." },
@@ -1079,6 +1088,7 @@ export const toolDefinitions = [
       },
       mode: { type: "string", enum: ["static", "waveform", "live"],
         description: "Defaults to waveform at its final tick, static with sessionId, or live with liveSessionId." },
+      observationSource,
       sessionId: { type: "string", description: "Elaborated wave_static_open session for static-only tracing." },
       vcsWatch: {
         type: "object",
@@ -1257,6 +1267,7 @@ export const toolDefinitions = [
     {
       ...traceProperties,
       ...temporalLimits,
+      observationSource,
       continueFrom: {
         type: "object",
         description:
@@ -1301,6 +1312,7 @@ export const toolDefinitions = [
     "Trace X at a waveform transition, end of tick or retained live snapshot. Supply signal and tick to start, or continuationCursor for the next page. Each page includes up to maxCauses sources and maxCauses driver changes while X persisted. driverDelta compares recorded drives. driverInputs and switchInputs link matching input transitions, fixed drive or switch delays and possible RTL writes.",
     {
       ...traceProperties,
+      observationSource,
       liveSessionId: { type: "string", description: "Use this live session's sampled values and VPI callbacks. Repeat the ID when paging." },
       tick: { type: "string" },
       changeOrder: temporalLimits.changeOrder,
@@ -1326,6 +1338,7 @@ export const toolDefinitions = [
     "Find contention at the range start, new X onsets and recorded driver changes during X. driverDelta, driverInputs and switchInputs identify changed drivers, matching transitions and fixed drive or switch delays when available. Pass nextOnset back as resumeFrom to continue.",
     {
       ...traceProperties,
+      observationSource,
       from: { type: "string", description: "First tick of the inclusive range. An X from earlier contention is marked with carriedIntoRangeAt." },
       to: { type: "string", description: "Last tick to scan." },
       liveSessionId: { type: "string", description: "Scan retained live samples and callbacks of a paused or finished simulation. Repeat the ID when paging. Supply executionLog to verify replay." },

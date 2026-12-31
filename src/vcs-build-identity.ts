@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import { waveformHash } from "./rtl-execution";
+import type { VcsVariableEvidence } from "./shared/protocol";
 
 export async function vcsBuildIdentity(program: string) {
   const executable = await realpath(program);
@@ -32,7 +33,7 @@ export type VcsScalarPort = [
 ];
 export type VcsVariableEntry = [
   fullname: string, file: string, line: number, width: number,
-  outerRange: [number, number] | null, scopeDepth: number, kind: "reg" | "net" | "enum",
+  outerRange: [number, number] | null, scopeDepth: number, kind: VcsVariableEvidence["kind"],
   scalarPorts?: VcsScalarPort[],
 ];
 export type VcsParameterSnapshot = {
@@ -68,7 +69,8 @@ function validVariable(entry: VcsVariableEntry, names: Set<string>) {
   if (!Number.isSafeInteger(width) || width < 1 || width > 4096 ||
       !Number.isSafeInteger(depth) || depth < 0 || depth > 128 ||
       (depth > 0 && (name.includes("\\") || name.split(".").length < depth + 2)) ||
-      !["reg", "net", "enum"].includes(kind)) return false;
+      !["reg", "net", "enum", "struct"].includes(kind)) return false;
+  if (kind === "struct") return range === null && entry.length === 7;
   if (entry.length === 8) {
     if (!depth || width !== 1 || range !== null || kind === "enum" ||
         !Array.isArray(ports) || ports.length > 64) return false;
