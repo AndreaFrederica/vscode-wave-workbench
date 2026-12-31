@@ -456,6 +456,10 @@ export async function vcsExecutionStatements(
           captureGuardEntry ||
           (expression !== undefined && expression !== null),
       );
+    // Imported opcode labels appear as control reads for every preceding
+    // case arm. Their resolved values are already part of the trace.
+    const fixedGuard = (input: VideTrace["signals"][number]) =>
+      input.parameterValue ?? input.packageParameterValue ?? input.enumValue;
     const guardNames =
       canCaptureGuards && (captureGuards || captureGuardEntry)
         ? [
@@ -466,7 +470,7 @@ export async function vcsExecutionStatements(
                   !hierarchical &&
                   input &&
                   input.instance === owner &&
-                  !input.parameterValue &&
+                  !fixedGuard(input) &&
                   /^[A-Za-z_][\w$]{0,63}$/.test(input.name)
                   ? [input.name]
                   : [];
@@ -605,9 +609,7 @@ export async function vcsExecutionStatements(
       }
       for (const {
         selector, body, defaultBranch, wrapBlock, moduleRead, localCaptureScope, localCaptureIfPredicates = [],
-      } of (kind === "nonblocking"
-        ? assignment.caseEntries
-        : undefined) ?? []) {
+      } of assignment.caseEntries ?? []) {
         if (
           selector.uri !== location.uri ||
           body.uri !== location.uri ||
@@ -677,7 +679,7 @@ export async function vcsExecutionStatements(
             const endIds = end ? caseEntryOperandIds(end) ?? [] : [];
             for (const id of [...labelIds, ...endIds]) {
               const signal = signals.get(id);
-              if (signal?.instance === owner && assignment.inputs.some(input =>
+              if (signal?.instance === owner && !fixedGuard(signal) && assignment.inputs.some(input =>
                 input.signal === id && input.kind === "control" &&
                 !input.hierarchical && input.location.uri === selector.uri))
                 names.add(signal.name);

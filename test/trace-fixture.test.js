@@ -2673,7 +2673,12 @@ test("evidence paths resolve packed writes in their original segment and bound t
   const uri = "file:///workspace/rtl/packed.sv";
   const write = {
     assignment: 0, commitOrdinal: 12, targetRange: [7, 4], contributingRanges: [[6, 5]],
-    evaluation: { tick: "4", ordinal: 0, value: "1x0z" },
+    evaluation: {
+      tick: "4", ordinal: 0, value: "1x0z",
+      guardEntryValues: { c7_3_instr: "00010010" },
+      guardEntryTicks: { c7_3_instr: "3" },
+      guardEntryNextOrdinals: { c7_3_instr: 0 },
+    },
   };
   const graph = {
     roots: [0],
@@ -2700,6 +2705,8 @@ test("evidence paths resolve packed writes in their original segment and bound t
   assert.deepEqual(row.contributingRanges, [[6, 5]]);
   const { writeTable } = evidenceDiagram(graph, paths, "/workspace");
   assert.match(writeTable, /packed\.sv#L10.*\[7:4\].*#0 @4 = `1x0z`.*#12.*#9/);
+  assert.equal(row.guardEntryNextOrdinals.c7_3_instr, 0);
+  assert.match(writeTable, /Case L7:3 · instr = 0x12 @ 3 · before event 0/);
   graph.nodes[0].point.recordedWriter = {
     assignment: 0, commitOrdinal: 19, evaluation: { tick: "5", ordinal: 16, value: "00001111" },
   };
@@ -2707,6 +2714,7 @@ test("evidence paths resolve packed writes in their original segment and bound t
   const pages = temporalEvidencePages(graph, signal);
   const report = [...evidencePathReport(pages, "/workspace", signal, () => "")].join("");
   assert.match(report, /packed\.sv#L10.*contributes \[6:5\].*evaluated #0 @4 = `1x0z` · commit #12/);
+  assert.match(report, /Case L7:3 · instr = 0x12 @ 3 · before event 0/);
   assert.match(report, /packed\.sv#L3.*evaluated #16 @5 = `0x0f` · commit #19/);
   for (let i = 0; i < 32; i++)
     graph.nodes[1].recordedWordEvidence[0].writers.push({ ...write, commitOrdinal: 13 + i });

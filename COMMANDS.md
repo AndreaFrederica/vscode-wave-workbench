@@ -612,7 +612,9 @@ VCS 的 `wave_execution_map` 可用 `signal: "mem[36]"` 选择 KDB 中的数组�
 
 VCS 反复写入同一整信号或固定范围时，可给 `wave_execution_map` 传 `captureNbaSchedule: true`，将返回的完整映射放入数组交给 `generate-vcs-nba`。每个匹配的赋值位置额外产生独立标记，记录 `nba-tag-observed` 回调顺序和回调时的目标读数。`wave_trace_signal` 的 `timing.summary.writes.outcomes[].scheduleTag` 包含 `ordinal`、`readback`、`matchesRhs`。`detail: "full"` 默认附 `writeMermaid` 写入图。标记可能早于或晚于共享目标探针，提交证据仍由目标探针核对。生成器要求至少一组可插桩的重复固定目标。[VCS 同范围示例](test/fixtures/trace/README.md#vcs-site-tags-for-coalesced-writes)
 
-`captureGuardEntry: true` 同时启用求值采集，并在可映射的 `if` 或 `else` 分支入口保存守卫操作数。支持显式块和直接的单语句 NBA。原始条件按仿真器语义求值，采样在选中分支入口执行，包含条件求值产生的副作用。图和报告将入口采样连到同一次 NBA 求值，并给出原始条件的行列。宏生成的条件以及无法绑定到局部信号的操作数仍受源码映射限制。
+`captureGuardEntry: true` 同时启用求值采集，并在可映射的 `if`、`else` 和 `case` 分支入口保存守卫操作数。支持阻塞赋值和 NBA，包括 `case` 分支中以 `if` 开始的显式块。已解析的包常量和枚举标签可直接使用静态值，局部动态标签仍需采样。原始条件按仿真器语义求值，采样在选中分支入口执行，包含条件求值产生的副作用。生成后检查 `statements[].guardEntries`。每个写入点最多记录 8 个入口操作数。宏生成的条件以及无法绑定到局部信号的操作数仍受源码映射限制。
+
+查询 `wave_trace_signal` 的 `timing.summary.drivers[].contributors[].branchEntry` 或 `evidencePaths[].steps[].branchEntry`，可读到分支位置 `line`、`column`、采样 `tick` 以及采样后的下一个事件序号 `nextOrdinal`。`recordedWrites` 在有入口证据时返回按入口和信号名索引的 `guardEntryValues`、`guardEntryTicks`、`guardEntryNextOrdinals`。同一输入可能参与多条条件，核对时还需匹配行列。 [指令解码示例](RTL_TRACE_QUICKSTART.md#核对解码器选中的分支)
 
 VCS 的 `generate-vcs-nba` 也支持 `q[index] <= data` 形式的动态单个位 NBA，其中下标是简单变量，RHS 无副作用。探针在求值阶段保存下标并在回放中使用实际写入的位。探针能确认选择完全越界或下标含 X/Z 时，记录 `assignment-no-target` 并关联求值和 RTL 位置。同一时间槽中的有效提交仍可归因。旧记录中的 `assignment-unobserved` 继续按观测缺口处理。 [VCS 动态选位复现步骤](test/fixtures/trace/README.md#vcs-dynamic-packed-writes) · [IEEE 1800-2017 非阻塞赋值规则](https://fpga.mit.edu/6205/_static/F25/documentation/1800-2017.pdf)
 

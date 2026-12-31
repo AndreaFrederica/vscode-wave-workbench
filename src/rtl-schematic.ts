@@ -377,6 +377,7 @@ export function traceTimeSchematic(
         ...guardEntryLabels(
           point.recordedWriter?.evaluation?.guardEntryValues,
           point.recordedWriter?.evaluation?.guardEntryTicks,
+          point.recordedWriter?.evaluation?.guardEntryNextOrdinals,
         ),
       ]
         .filter(Boolean)

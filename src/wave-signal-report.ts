@@ -19,6 +19,7 @@ import type { VhdlActiveTrace, VhdlTraceReport } from "./wave-vhdl-trace";
 import {
   cursorWriterExplanation,
   declaredSignalName,
+  recordedBranchEdgeLabel,
   temporalSignalName,
   traceAssignmentLabel,
   traceSignalPath,
@@ -837,7 +838,7 @@ function inputEvidence(input: Contributor) {
     reasons.push(
       {
         recordedEvaluation: "matches a recorded guard",
-        recordedBranchEntry: "matches a recorded branch entry",
+        recordedBranchEntry: recordedBranchEdgeLabel(input),
         recordedWaitResume: "matches a recorded wait resume",
       }[input.controlSampleEvidence],
     );

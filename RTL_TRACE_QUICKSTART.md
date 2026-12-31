@@ -241,6 +241,29 @@ jq '.evidencePaths[0].recordedWrites[]? |
 
 `wave_trace_graph_page` 使用 `section: "evidencePaths"` 可继续按端点和跳数读写入表。`recordedWritesTruncated` 表示本页超过 32 次写入。以 `nodeId` 为 `offset`，查询 `section: "nodes"`、`limit: 1`，检查 `point.recordedWriter` 和 `recordedWordEvidence`。没有写入探针的路径可继续核对波形、回调和 RTL 候选。
 
+### 核对解码器选中的分支
+
+在绑定 KDB 的工作区运行 `wave_execution_map`。选择写入内部使能 `apu_en` 的过程，保留 `apu_en_o` 为最终追踪目标。
+
+```sh
+call_trace_tool wave_execution_map "$(jq -cn --arg w "$waveform" \
+  '{waveform:$w,instance:"cv32_apu_overlap_tb.dut.core_i.id_stage_i.decoder_i",
+    signal:"apu_en",captureOperands:true,captureGuardEntry:true}')" > decoder-map.json
+jq '.statements[] | {line:.source.line, sampleGuards, guardEntries}' decoder-map.json
+```
+
+将该映射和所需的其他映射一起交给 [VCS 插桩构建流程](test/fixtures/trace/README.md#vcs-nba-commit-probes)。重新仿真后，用本次 KDB、波形和执行记录追踪 `apu_en_o`，从 `detail: "full"` 的结果中读取控制输入。
+
+```sh
+jq '.evidencePaths[0] |
+    {inputs:[.steps[] | select(.branchEntry) |
+      {sourceSignal,sourceCallbackOrdinal,branchEntry,confidence}],
+     writes:[.recordedWrites[]? | select(.guardEntryValues) |
+      {signal,commitOrdinal,guardEntryValues,guardEntryNextOrdinals}]}' signal.json
+```
+
+这次插桩额外采集了分支入口，事件编号随本次记录重新分配。在 445000 ps，`instr_rdata_i` 回调 #11369 的值是 `0x18c58553`。第 296 行 `case` 在事件 #11496 前采到相同的指令，低 7 位为 `0x53`。第 1036 行 `if` 在事件 #11505 前采到 `FPU=1`、`ZFINX=1`、`fs_off_i=0`。第 1040 行求值 #11512、提交 #11513，随后 `apu_en` 和 `apu_en_o` 的回调依次为 #11548 和 #11549。分支采样能核实实际进入的条件，单个输入的必要性仍按边上的 `confidence` 判断。
+
 ### 追踪带延时的输出
 
 在 [延时门样本](test/fixtures/trace/x_delayed_outputs_tb.sv) 中选中 `x_delayed_outputs_tb.combined`，把 A 游标设在 tick 21，选择「追踪 → 分析 A 游标的变化原因与上下游」。第 8 行的与门有 4 ns 下降延时。`enable` 在 17 变为 0，此时 `data` 保持 tick 11 的 1。`data` 在 18 才下降，这次变化没有改变已经为 0 的表达式。报告用实线标出 `enable @17` 到 `combined @21`，并列出 `data` 在求值时的取值。

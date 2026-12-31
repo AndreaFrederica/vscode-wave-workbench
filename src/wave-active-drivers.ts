@@ -539,6 +539,7 @@ export function summarizeDrivers(
         rhsSample: edge.rhsSample,
         rhsSampleEvidence: edge.rhsSampleEvidence,
         controlSampleEvidence: edge.controlSampleEvidence,
+        branchEntry: edge.branchEntry,
       }),
       ...(cursorValue !== undefined && { cursorValue }),
       ...(constant !== undefined && { constant }),

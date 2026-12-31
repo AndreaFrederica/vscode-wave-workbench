@@ -7,6 +7,7 @@ import { inputDelayLabel } from "./wave-time";
 import { memorySourceLabel, memoryWordLocation } from "./rtl-runtime-inputs";
 import {
   assignmentReference,
+  guardEntryLabels,
   loopIndexLabel,
   staticDriverLabel,
   temporalEdgeLabel,
@@ -33,11 +34,21 @@ function writeEvaluation({ evaluationOrdinal, evaluationTick, evaluationValue }:
   if (evaluationOrdinal === undefined) return;
   const event = `#${evaluationOrdinal} @${evaluationTick}`;
   if (!evaluationValue || evaluationValue.length > 64) return event;
-  const hex = /^[01]{8,64}$/.test(evaluationValue) && evaluationValue.length % 4 === 0;
-  const value = hex
-    ? "0x" + BigInt("0b" + evaluationValue).toString(16).padStart(evaluationValue.length / 4, "0")
-    : evaluationValue;
-  return `${event} = ${inline(value)}`;
+  return `${event} = ${inline(displayBits(evaluationValue))}`;
+}
+
+function displayBits(bits: string) {
+  return /^[01]{8,64}$/.test(bits) && bits.length % 4 === 0
+    ? "0x" + BigInt("0b" + bits).toString(16).padStart(bits.length / 4, "0")
+    : bits;
+}
+
+function branchSamples(write: PathWrite) {
+  if (!write.guardEntryValues) return [];
+  const values = Object.fromEntries(
+    Object.entries<string>(write.guardEntryValues).map(([key, bits]) => [key, displayBits(bits)]),
+  );
+  return guardEntryLabels(values, write.guardEntryTicks, write.guardEntryNextOrdinals);
 }
 
 type Sample = {
@@ -188,6 +199,7 @@ export function* evidencePathReport(
       const rhs = writeEvaluation(write);
       const evaluation = rhs ? `evaluated ${rhs} · ` : "";
       lines.push(`${writeSite(write, directory)} · ${evaluation}commit #${write.commitOrdinal}`, "");
+      for (const sample of branchSamples(write)) lines.push(inline(sample), "");
     }
     if (entry.recordedWritesTruncated)
       lines.push("More writes in the [timing graph](timing.json) at this node.", "");
@@ -273,6 +285,12 @@ function pathWriteTable(path: EvidencePath, workspace: string) {
   }
   if (path.recordedWritesTruncated)
     rows.push("", "Showing the first 32 writes. See the timing graph nodes for the remaining writers.");
+  for (const write of path.recordedWrites) {
+    const samples = branchSamples(write);
+    if (samples.length)
+      rows.push("", `Branch samples for commit #${write.commitOrdinal}`, "",
+        ...samples.map(sample => `- ${inline(sample)}`));
+  }
   return rows.join("\n");
 }
 

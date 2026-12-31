@@ -1158,7 +1158,7 @@ export function temporalEdgeLabel(edge: TemporalEdgeEvidence) {
   );
 }
 
-export function recordedBranchEdgeLabel(edge: TemporalEdgeEvidence) {
+export function recordedBranchEdgeLabel(edge: Pick<TemporalEdgeEvidence, "branchEntry">) {
   const entry = edge.branchEntry;
   return (
     "matches recorded branch entry" +
@@ -1167,7 +1167,8 @@ export function recordedBranchEdgeLabel(edge: TemporalEdgeEvidence) {
         entry.line +
         ":" +
         entry.column +
-        (entry.tick === undefined ? "" : ", tick " + entry.tick)
+        (entry.tick === undefined ? "" : ", tick " + entry.tick) +
+        (entry.nextOrdinal === undefined ? "" : ", before event " + entry.nextOrdinal)
       : "")
   );
 }
@@ -1191,6 +1192,7 @@ function addTemporalExternalEvidence(
     for (const [sample, label] of guardEntryLabels(
       node.recordedWriter?.evaluation?.guardEntryValues,
       node.recordedWriter?.evaluation?.guardEntryTicks,
+      node.recordedWriter?.evaluation?.guardEntryNextOrdinals,
     ).entries()) {
       const guard = "branch" + index + "_" + sample;
       graph.node(guard, label);
@@ -1384,6 +1386,7 @@ export function temporalMermaidPages(
       for (const [sample, label] of guardEntryLabels(
         write.evaluation?.guardEntryValues,
         write.evaluation?.guardEntryTicks,
+        write.evaluation?.guardEntryNextOrdinals,
       ).entries()) {
         const guard = id + "_guard" + sample;
         graph.node(guard, label);
@@ -1542,7 +1545,8 @@ export function guardEntryLabels(
 ) {
   return Object.entries(values ?? {}).map(([key, value]) => {
     const sampled =
-      ticks?.[key] === undefined ? value : value + " @ " + ticks[key];
+      (ticks?.[key] === undefined ? value : value + " @ " + ticks[key]) +
+      (nextOrdinals?.[key] === undefined ? "" : " · before event " + nextOrdinals[key]);
     const wait = /^[wp](\d+)_(\d+)_(.+)$/.exec(key);
     if (wait)
       return (
@@ -1553,10 +1557,7 @@ export function guardEntryLabels(
         " · " +
         wait[3] +
         " = " +
-        sampled +
-        (nextOrdinals?.[key] === undefined
-          ? ""
-          : " · before event " + nextOrdinals[key])
+        sampled
       );
     const arm = /^c(\d+)_(\d+)(d?)_(.+)$/.exec(key);
     if (arm)
@@ -2558,6 +2559,7 @@ export function* combinedTemporalMermaidPages(
           for (const [sample, label] of guardEntryLabels(
             writer.evaluation?.guardEntryValues,
             writer.evaluation?.guardEntryTicks,
+            writer.evaluation?.guardEntryNextOrdinals,
           ).entries()) {
             const guard = write + "_guard" + sample;
             graph.node(guard, label);
@@ -3484,6 +3486,7 @@ export function observationReport(
           for (const label of guardEntryLabels(
             writer.evaluation?.guardEntryValues,
             writer.evaluation?.guardEntryTicks,
+            writer.evaluation?.guardEntryNextOrdinals,
           ))
             lines.push("    - Branch entry · " + inlineCode(label));
         }

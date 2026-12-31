@@ -336,8 +336,7 @@ async function generate(mapsFile, output, externalFile, { nbaSimulator, liveScal
             (entry) =>
               !Array.isArray(entry?.names) ||
               !entry.names.length ||
-              (kind === "blocking" &&
-                (entry.wait !== undefined || entry.caseBody !== undefined)) ||
+              (kind === "blocking" && entry.wait !== undefined) ||
               (entry.takenWhenTrue !== undefined &&
                 typeof entry.takenWhenTrue !== "boolean") ||
               (entry.caseBody !== undefined &&

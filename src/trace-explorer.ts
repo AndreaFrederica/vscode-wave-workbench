@@ -597,6 +597,7 @@ export function createTraceExplorer(
         for (const label of guardEntryLabels(
           writer.evaluation?.guardEntryValues,
           writer.evaluation?.guardEntryTicks,
+          writer.evaluation?.guardEntryNextOrdinals,
         ))
           assignments.push({
             kind: "notice",

@@ -278,14 +278,16 @@ export function vcsGuardEntry(
   const begin = beginPattern.exec(code.slice(branch, assignment));
   if (!begin) return;
   const entry = branch + begin[0].length;
+  if (insideBlock(code.slice(entry, assignment))) return { at: entry, bare: false };
+}
+
+function insideBlock(beforeAssignment: string) {
   let depth = 1;
-  for (const token of code
-    .slice(entry, assignment)
-    .matchAll(/\b(begin|end)\b/g)) {
+  for (const token of beforeAssignment.matchAll(/\b(begin|end)\b/g)) {
     depth += token[1] === "begin" ? 1 : -1;
-    if (!depth) return;
+    if (!depth) return false;
   }
-  return { at: entry, bare: false };
+  return true;
 }
 
 const caseHeader = /^\s*(?:(?:unique0?|priority)\s+)?case[xz]?\s*\(/;
@@ -438,6 +440,9 @@ export function vcsCaseEntry(
   const wait = /^\s*wait\s*\(([\s\S]*)\)\s*$/.exec(remaining);
   if (
     !remaining.trim() ||
+    // Capture before the arm's first conditional, outside any nested
+    // declarations that could shadow the selector.
+    (/^\s*if\s*\(/.test(remaining) && insideBlock(remaining)) ||
     (caseDepth(remaining) ?? 0) > 0 ||
     (wait &&
       vcsWaitOperands(

@@ -1210,7 +1210,7 @@ export const toolDefinitions = [
       captureGuardEntry: {
         type: "boolean",
         description:
-          "For tagged probes, capture local operands at eligible if, else or case entries and wait resumptions for fixed-target or array-word NBAs.",
+          "Capture local operands at eligible if, else and case entries for tagged blocking and nonblocking writes. Also supports wait resumptions for fixed-target and array-word NBAs. Read guardEntries in the generated map to check coverage.",
       },
       captureProcessEntries: {
         type: "boolean",

@@ -504,6 +504,9 @@ function recordedPathWrites(graph: TimeGraph, ids: number[]) {
           evaluationOrdinal: evaluation?.ordinal,
           evaluationTick: evaluation?.tick,
           evaluationValue: evaluation?.value,
+          guardEntryValues: evaluation?.guardEntryValues,
+          guardEntryTicks: evaluation?.guardEntryTicks,
+          guardEntryNextOrdinals: evaluation?.guardEntryNextOrdinals,
           targetRange, contributingRanges,
         });
       }

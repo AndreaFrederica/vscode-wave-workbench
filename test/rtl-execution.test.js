@@ -1531,6 +1531,75 @@ test("VCS guard entry mapping preserves bare branches and dangling else ownershi
   assert.equal(locate("if (enable) if (ready) q <= data; else mem[idx] <= data;", false), undefined);
 });
 
+test("a blocking decoder records the selected case and nested if without spending probe slots on package labels", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "wave-case-decoder-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "decode.sv");
+  const labels = Array.from({ length: 9 }, (_, id) => `OP${id}`);
+  const lines = [
+    "module decode import opcodes::*; (input logic [3:0] instr, input logic enable, output logic q);",
+    "  always_comb begin",
+    "    q = 0;",
+    "    unique case (instr)",
+    ...labels.slice(0, -1).map(label => `      ${label}: ;`),
+    "      OP8: begin",
+    "        if (enable) begin",
+    "          q = 1'b1;",
+    "        end",
+    "      end",
+    "      default: ;",
+    "    endcase",
+    "  end",
+    "endmodule",
+  ];
+  await fs.writeFile(file, lines.join("\n"));
+  const at = (line, token, lastLine = line) => {
+    const character = lines[line].indexOf(token);
+    assert.notEqual(character, -1);
+    const end = lastLine === line ? character + token.length : lines[lastLine].length;
+    return { uri: pathToFileURL(file).href, range: { start: { line, character }, end: { line: lastLine, character: end } } };
+  };
+  const selector = at(3, "instr");
+  const enable = at(13, "enable");
+  const signals = ["q", "instr", "enable", ...labels].map((name, id) => ({
+    id, name, instance: "decode",
+    ...(id >= 3 && { packageParameterValue: { bits: (id - 3).toString(2).padStart(4, "0"), signed: false } }),
+  }));
+  const control = (signal, location) => ({ signal, kind: "control", location });
+  const operand = args => ({ op: "signal", args });
+  const arms = labels.map((_, i) => [operand(i + 3)]);
+  const assignment = {
+    instance: "decode", kind: "blocking", location: at(14, "q"), process: at(1, "always_comb"),
+    targets: [0], value: { op: "literal", args: ["1", false] },
+    inputs: [control(1, selector), control(2, enable), ...labels.map((label, i) => control(i + 3, at(i + 4, label)))],
+    guards: [
+      ...labels.map((label, i) => ({
+        location: at(i + 4, label), caseSelector: selector, takenWhenTrue: i === 8,
+        expression: { op: "value", args: { op: "caseMatch", args: [operand(1), arms, [i, i + 1]] } },
+      })),
+      { location: enable, takenWhenTrue: true, expression: { op: "value", args: operand(2) } },
+    ],
+    caseEntries: [{ selector, body: at(12, "begin", 16), defaultBranch: false }],
+  };
+  const trace = { root: 0, signals, assignments: [assignment] };
+  const capture = () => vcsExecutionStatements(trace, "decode", "q", new Set(), true, false, true);
+  const statements = await capture();
+  assert.deepEqual(statements[0].sampleGuards, ["instr", "enable"]);
+  assert.deepEqual(statements[0].guardEntries.map(g => g.names), [["enable"], ["instr"]]);
+  const map = path.join(dir, "maps.json");
+  await fs.writeFile(map, JSON.stringify([{ schemaVersion: 1, instance: "decode", signal: "q", statements }]));
+  execFileSync(process.execPath, [
+    path.resolve(__dirname, "../scripts/verilator-execution.mjs"), "generate-vcs-nba", map, path.join(dir, "generated"),
+  ], { stdio: "pipe" });
+  const generated = await fs.readFile(path.join(dir, "generated", "decode.sv"), "utf8");
+  assert.equal(generated.split("\n").length, lines.length);
+  assert.match(generated, /wave_workbench_blocking_evaluate_guarded.*g14_13_enable=.*c4_18_instr=/);
+  // A label that is a variable must still be captured at arm entry.
+  delete signals[3].packageParameterValue;
+  const [dynamic] = await capture();
+  assert.deepEqual(dynamic.guardEntries.find(e => e.caseBody).names, ["instr", "OP0"]);
+});
+
 test("VCS case entry capture keeps a simple procedural delay", () => {
   const locate = (source, body) => {
     const first = source.indexOf("selector");
@@ -1545,6 +1614,7 @@ test("VCS case entry capture keeps a simple procedural delay", () => {
   assert.deepEqual(locate(delay, "begin"), { at: delay.indexOf("begin") + 5, bare: false });
   assert.equal(locate("case (selector) default: begin #DELAY q <= b; end endcase", "begin"), undefined);
   assert.equal(locate("case (selector) default: begin int selector; q <= b; end endcase", "begin"), undefined);
+  assert.equal(locate("case (selector) 1: begin if (a) b = 1; end default: q <= b; endcase", "begin"), undefined);
   const shadowed = "case (selector) default: begin int selector; q <= b; end endcase";
   const startOfSelector = shadowed.indexOf("selector");
   const blockStart = shadowed.indexOf("begin");
