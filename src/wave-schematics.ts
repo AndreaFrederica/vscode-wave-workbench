@@ -42,6 +42,7 @@ import type {
 } from "./wave-extension-types";
 import type { createWaveFiles } from "./wave-files";
 import type { createWaveTraceView } from "./wave-trace-view";
+import { pickTracePath } from "./wave-trace-path-picker";
 
 type VSCodeApi = typeof vscode;
 
@@ -56,6 +57,7 @@ export function createWaveSchematics(
     restoreWaveformViewer,
     traceProjectSelection,
     getTraceSnapshot,
+    getReportPaths,
     traceSubject,
     bindTraceObservations,
     queryWaveSchematic,
@@ -76,6 +78,7 @@ export function createWaveSchematics(
     getTraceSnapshot: ReturnType<
       typeof createWaveTraceView
     >["getTraceSnapshot"];
+    getReportPaths: ReturnType<typeof createWaveTraceView>["getReportPaths"];
     traceSubject: ReturnType<typeof createWaveTraceView>["traceSubject"];
     bindTraceObservations: WaveAnalysis["bindTraceObservations"];
     queryWaveSchematic: WaveAnalysis["queryWaveSchematic"];
@@ -197,14 +200,21 @@ export function createWaveSchematics(
     openSignalSchematic(viewer, fullname, tick, direction, diagram);
   }
 
-  function showTracePresentation(viewer: Viewer, schematic: TracePresentationSchematic) {
-    if (viewer.disposed) return;
-    openSignalSchematic(viewer, schematic.title, schematic.tick, "drivers", {
+  function showTracePresentation(viewer: Viewer | undefined, schematic: TracePresentationSchematic) {
+    if (viewer?.disposed) return;
+    openSignalSchematic(viewer, schematic.title, schematic.tick, schematic.direction ?? "drivers", {
       graph: schematic.graph,
       locations: new Map(schematic.locations),
       signalNodes: new Map(),
       mapped: new Map(),
-    }, true);
+    }, true, undefined, schematic.waveform);
+  }
+
+  async function showReportPath(viewer = getCurrent()) {
+    const path = await pickTracePath(vscode, getReportPaths());
+    if (!path) return;
+    const owner = viewer?.uri.fsPath === path.waveform && !viewer?.disposed ? viewer : undefined;
+    showTracePresentation(owner, path);
   }
 
   function showContentionSchematic(viewer: Viewer, occurrence: Parameters<typeof contentionSchematic>[0], recording?: string) {
@@ -887,6 +897,13 @@ export function createWaveSchematics(
   );
 
   context.subscriptions.push(
+    vscode.commands.registerCommand("waveWorkbench.openTraceReportPath", async () => {
+      try {
+        await showReportPath();
+      } catch (error) {
+        report(error);
+      }
+    }),
     vscode.commands.registerCommand(
       "waveWorkbench.openTraceSchematic",
       async () => {
@@ -958,6 +975,7 @@ export function createWaveSchematics(
 
   return {
     showCurrentTraceSchematic,
+    showReportPath,
     showContentionSchematic,
     showWaveSchematic,
     showTracePresentation,

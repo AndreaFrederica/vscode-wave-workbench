@@ -52,17 +52,20 @@ function heapFraction() {
 }
 
 function monitor(info: TraceJobStatus): TraceJobProgress & { dispose(): void } {
-  // A static walk can temporarily hold both the previous report's garbage
-  // and a large local cone. Check for pressure after a major collection
-  // without forcing GC on the extension host.
+  // A new walk can still have several earlier reports in the heap. Only
+  // allow a timing walk above half the heap after observing a major GC in
+  // this phase. Never force a collection on the extension host.
+  let majorObserved = false;
   let highAfterCollection = false;
   const types = "supportedEntryTypes" in PerformanceObserver && PerformanceObserver.supportedEntryTypes;
   const observer = Array.isArray(types) && types.includes("gc")
     ? new PerformanceObserver((entries) => {
         for (const entry of entries.getEntriesByType("gc")) {
           const detail = "detail" in entry ? entry.detail as { kind?: number } : undefined;
-          if (detail?.kind === constants.NODE_PERFORMANCE_GC_MAJOR)
+          if (detail?.kind === constants.NODE_PERFORMANCE_GC_MAJOR) {
+            majorObserved = true;
             highAfterCollection = heapFraction() > 0.5;
+          }
         }
       })
     : undefined;
@@ -72,7 +75,11 @@ function monitor(info: TraceJobStatus): TraceJobProgress & { dispose(): void } {
     continuationBudgetMs: info.continuationBudgetMs,
     begin(direction) {
       info.phase = direction;
+      majorObserved = false;
       highAfterCollection = false;
+      // Merging the time graph and indexing its endpoints needs more
+      // headroom than a static merge, even if GC notifications are delayed.
+      const ceiling = direction === "timing" ? 0.6 : 2 / 3;
       return {
         limit: direction === "timing"
           ? info.maxContinuations
@@ -80,12 +87,10 @@ function monitor(info: TraceJobStatus): TraceJobProgress & { dispose(): void } {
         update(queried, remaining) {
           info.progress[direction] = { queried, remaining };
           if (queried % 16 !== 0) return;
-          // Reserve half the heap for the time graph and endpoint index.
-          // Static merges always keep at least a third free, even if GC
-          // notifications are delayed during a long synchronous query.
           const used = heapFraction();
           if (used <= 0.5) highAfterCollection = false;
-          else if (direction === "timing" || !observer || highAfterCollection || used > 2 / 3)
+          else if (!observer || highAfterCollection || used > ceiling ||
+            (direction === "timing" && !majorObserved))
             return "memoryBudget";
         },
       };

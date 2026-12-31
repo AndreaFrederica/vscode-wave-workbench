@@ -188,6 +188,7 @@ export function activate(context: vscode.ExtensionContext) {
     traceProjectSelection,
     restoreWaveformViewer: files.restoreWaveformViewer,
     getTraceSnapshot: trace.getTraceSnapshot,
+    getReportPaths: trace.getReportPaths,
     traceSubject: trace.traceSubject,
     bindTraceObservations: analyses.bindTraceObservations,
     queryWaveSchematic: analyses.queryWaveSchematic,
@@ -292,6 +293,7 @@ export function activate(context: vscode.ExtensionContext) {
     showWaveSchematic: schematics.showWaveSchematic,
     showWaveModuleSchematic: schematics.showWaveModuleSchematic,
     showCurrentTraceSchematic: schematics.showCurrentTraceSchematic,
+    showReportPath: schematics.showReportPath,
     sidebarTree: sidebar.sidebarTree,
   });
   const waveCommands = registerWaveCommands(vscode, {

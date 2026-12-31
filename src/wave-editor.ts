@@ -33,6 +33,7 @@ interface EditorActions
       | "showWaveSchematic"
       | "showWaveModuleSchematic"
       | "showCurrentTraceSchematic"
+      | "showReportPath"
     > {
   trackTask: TrackTask;
   liveCaptureFor?(filename: string): LiveCapture | undefined;
@@ -139,6 +140,7 @@ function createWaveEditor(
     showWaveSchematic,
     showWaveModuleSchematic,
     showCurrentTraceSchematic,
+    showReportPath,
     sidebarTree,
   } = actions;
   return async function resolveCustomEditor(
@@ -439,6 +441,8 @@ function createWaveEditor(
           });
         } else if (msg.type === "rtlTraceSchematic") {
           await showCurrentTraceSchematic(viewer);
+        } else if (msg.type === "rtlReportPath") {
+          await showReportPath(viewer);
         } else if (msg.type === "rtlModuleSchematic") {
           if (msg.signal === undefined || typeof msg.signal === "string")
             await showWaveModuleSchematic(viewer, msg.signal);

@@ -12,13 +12,16 @@ import {
   temporalEdgeLabel,
   temporalGapLabel,
   traceAssignmentLabel,
+  isTraceWaveformTarget,
   traceSignalName,
+  traceSignalPath,
   traceSignalScope,
   wordWriteLabel,
   type mergeTemporalContinuationGraph,
   type StaticTraceDiagram,
   type VideTrace,
 } from "./rtl-trace";
+import type { staticBitPaths } from "./rtl-static-bit-path";
 import type { SchematicGraph } from "./shared/schematic";
 import { driveLabel, inputDelayLabel, type DriverDelta, type DriverInput, type SwitchInput } from "./trace-driver-changes";
 
@@ -256,7 +259,7 @@ export function traceSchematic(
       detail: signal.declarationOnly
         ? [signal.instance, "RTL 声明"].filter(Boolean).join(" · ")
         : signal.instance ?? "",
-      ...(signal.declarationOnly && { wave: false }),
+      ...(!isTraceWaveformTarget(signal) && { wave: false }),
       instance: signal.instance,
       signal: signal.instance
         ? [traceSignalScope(signal), traceSignalName(signal)].join(".")
@@ -264,7 +267,7 @@ export function traceSchematic(
       source: !!signal.declaration,
     });
     signalNodes.set(id, signal.id);
-    locations.set(id, signal.declaration);
+    if (signal.declaration) locations.set(id, signal.declaration);
   }
   trace.assignments.forEach((assignment, index) => {
     const id = "assignment-" + index;
@@ -308,8 +311,63 @@ export function traceSchematic(
   return { graph, locations, signalNodes };
 }
 
+// A bus assignment can have distinct paths for each destination bit. Share a
+// writer only across reads contributing to the same bit of that assignment.
+export function traceBitSchematic(selection: ReturnType<typeof staticBitPaths>) {
+  const { graph: trace, chosen, edges } = selection;
+  const signals = new Map(trace.signals.map((signal) => [signal.id, signal]));
+  const assignments = new Map(trace.assignments.map((site) => [site.id, site]));
+  const id = (point: (typeof chosen)[number]) => `bit-${point.signal}-${point.bit}`;
+  const roots = [...selection.roots].map(id);
+  const graph: SchematicGraph = {
+    root: roots[0],
+    roots,
+    nodes: [],
+    edges: [],
+    partial: trace.status !== "resolvedWithinScope" ||
+      trace.gaps.length > 0 || selection.assignmentsWithoutBitMappings > 0,
+  };
+  const locations = new Map<string, VideTrace["signals"][number]["declaration"]>();
+  for (const point of chosen) {
+    const signal = signals.get(point.signal)!;
+    graph.nodes.push({
+      id: id(point),
+      label: `${traceSignalName(signal)}[${point.bit}]`,
+      detail: signal.instance ?? "",
+      kind: "signal",
+      instance: signal.instance,
+      signal: traceSignalPath(signal),
+      source: !!signal.declaration,
+      ...(!isTraceWaveformTarget(signal) && { wave: false }),
+    });
+    if (signal.declaration) locations.set(id(point), signal.declaration);
+  }
+  for (const { input, output, assignment, fromPort, fromExpression } of edges) {
+    const writer = `assignment-${assignment}-${id(output)}`;
+    if (!locations.has(writer)) {
+      const site = assignments.get(assignment)!;
+      graph.nodes.push({
+        id: writer,
+        label: traceAssignmentLabel(site),
+        detail: `L${site.location.range.start.line + 1}`,
+        kind: "logic",
+        instance: site.instance ?? signals.get(output.signal)?.instance,
+        source: true,
+      });
+      locations.set(writer, site.location);
+      graph.edges.push({ from: writer, to: id(output) });
+    }
+    graph.edges.push({
+      from: id(input),
+      to: writer,
+      label: fromPort ? "port" : fromExpression ? "RTL" : undefined,
+    });
+  }
+  return { graph, locations };
+}
+
 export function traceTimeSchematic(
-  trace: VideTrace,
+  trace: VideTrace | undefined,
   time: ReturnType<typeof mergeTemporalContinuationGraph>,
 ) {
   const pointId = (index: number) => "event-" + index;
@@ -325,7 +383,7 @@ export function traceTimeSchematic(
     VideTrace["signals"][number]["declaration"]
   >();
   const signalNodes = new Map<string, number>();
-  const signals = new Map(trace.signals.map((signal) => [signal.id, signal]));
+  const signals = new Map(trace?.signals.map((signal) => [signal.id, signal]));
   for (const [index, event] of time.nodes.entries()) {
     const { signal, point, sources, waveformSignal } = event;
     const id = pointId(index);

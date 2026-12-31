@@ -16,6 +16,7 @@ import {
   recordedBranchEdgeLabel,
   staticTraceCoverage,
   traceAssignmentLabel,
+  isTraceWaveformTarget,
   traceSignalName,
   wordWriteLabel,
   type mergeTemporalContinuationGraph,
@@ -850,12 +851,7 @@ export function createTraceExplorer(
   function waveformTargets(node: Node): WaveformTarget[] {
     const target = (id: number, bit?: number) => {
       const signal = signals.get(id);
-      return signal?.instance &&
-        !signal.declarationOnly &&
-        !signal.parameterValue &&
-        !signal.instanceParameter &&
-        !signal.packageParameterValue &&
-        !signal.packageParameterValueUnavailable
+      return signal && isTraceWaveformTarget(signal)
         ? [{ signal, bit }]
         : [];
     };

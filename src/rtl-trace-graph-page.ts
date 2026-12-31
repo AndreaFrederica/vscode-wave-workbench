@@ -106,8 +106,8 @@ export function temporalGraphSnapshot(graph: TimeGraph) {
   };
 }
 
-export function traceGraphPage(
-  section: Pick<readonly unknown[], "length" | "at">,
+export function traceGraphPage<T>(
+  section: Pick<readonly T[], "length" | "at">,
   offset: number,
   limit: number,
 ) {
@@ -121,7 +121,7 @@ export function traceGraphPage(
   )
     throw Error("Invalid graph page bounds.");
 
-  const items: unknown[] = [];
+  const items: T[] = [];
   let bytes = 2;
   const maximumBytes = 2 * 1024 * 1024;
   for (
@@ -129,7 +129,7 @@ export function traceGraphPage(
     index < Math.min(offset + limit, section.length);
     index++
   ) {
-    const item = section.at(index);
+    const item = section.at(index)!;
     const itemBytes = Buffer.byteLength(JSON.stringify(item)) + 1;
     if (items.length && bytes + itemBytes > maximumBytes) break;
     items.push(item);

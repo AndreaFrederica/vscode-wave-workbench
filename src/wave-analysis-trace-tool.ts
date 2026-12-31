@@ -318,6 +318,7 @@ export function createTraceTool<V extends AnalysisView>(
           link => traceReport(trace, direction, signal, feedbackEdges, staticCoverage, link),
           args,
           staticWalk,
+          viewer.uri.fsPath,
         ),
         ...(staticWalk
           ? {
@@ -539,6 +540,8 @@ export function createTraceTool<V extends AnalysisView>(
               args.format,
               fullReport,
               rootReport,
+              undefined,
+              viewer.uri.fsPath,
             ),
             walkReport: undefined,
           };
@@ -664,6 +667,7 @@ export function createTraceTool<V extends AnalysisView>(
             fullReport,
             rootReport,
             { root, walk },
+            viewer.uri.fsPath,
           ),
           continuationCursor: retain({
             kind: "temporal",

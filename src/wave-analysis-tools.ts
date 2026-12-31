@@ -390,7 +390,14 @@ export function createAnalysisTools<V extends AnalysisView>(
         const recording = typeof args.executionLog === "string" ? resolve(workspace, args.executionLog) : undefined;
         await presentSignalTrace(args.sessionId === undefined ? viewer : undefined, report,
           requestProject.signalPreview, preview, recording, args.preview === true,
-          reportFiles?.index);
+          reportFiles?.index, {
+            signal: report.signal,
+            tick: report.timing?.tick,
+            timing: report.timing?.graphSnapshot?.graphCursor,
+            upstream: report.upstream.graphSnapshot?.graphCursor,
+            downstream: report.downstream?.graphSnapshot?.graphCursor,
+            graphs,
+          });
       }
       return reportFiles ? { ...report, reportFiles } : report;
     }

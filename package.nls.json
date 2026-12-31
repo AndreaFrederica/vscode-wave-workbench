@@ -13,6 +13,7 @@
   "command.exportReachableTrace": "Wave Workbench: Trace all reachable branches at Cursor A and export…",
   "command.exportVcsWatches": "Wave Workbench: Export upstream VCS watches…",
   "command.openTraceSchematic": "Open current trace schematic",
+  "command.openTraceReportPath": "Wave Workbench: Open a path from the last trace report…",
   "command.showLiveWave": "Wave Workbench: Show Live Waveforms",
   "command.traceAddSignal": "Add to Waveform",
   "command.traceOpenNodeSource": "Go to RTL Source",

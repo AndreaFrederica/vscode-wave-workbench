@@ -199,6 +199,7 @@ waveTool wave_trace_graph_page {{"graphCursor":"TIMING_CURSOR","section":"gaps",
 waveTool wave_trace_graph_page {{"graphCursor":"DRIVER_CURSOR","section":"inputs","nodeId":0}}
 waveTool wave_trace_graph_page {{"graphCursor":"LOAD_CURSOR","section":"consumers","nodeId":0}}
 waveTool wave_trace_graph_path {{"graphCursor":"TIMING_CURSOR","nodeIds":[2],"mode":"all","format":"mermaid","detail":"full"}}
+waveTool wave_trace_graph_path {{"graphCursor":"TIMING_CURSOR","nodeIds":[2],"show":true}}
 ```
 
 - 选择「追踪 → 导出 A 游标追踪报告…」或在 MCP、Tcl 中传 `reportDirectory`。指定一个已有目录，支持绝对路径和工作区相对路径。每次在新的 `wave-trace-*` 子目录写出详细报告。`reportFiles.directory`、`reportFiles.index` 和 `reportFiles.summary` 分别给出目录、Markdown 入口和 JSON 索引的绝对路径。
@@ -222,6 +223,7 @@ waveTool wave_trace_graph_path {{"graphCursor":"TIMING_CURSOR","nodeIds":[2],"mo
 - VCS 在线会话调用 `wave_trace_signal` 时，`timing.graphSnapshot.metadata.gapSummary.byBindingIssue.liveSignalUnavailable` 统计未采到的输入。`wave_live_status` 的 `capabilities.watchLimit` 给出当前容量。重新构建的 VPI 探针支持 4,096 路，旧探针按实际版本支持 256 或 64 路。`vcsWatchPlan.signals` 可直接用于下一次 `wave_live_start`，其中 `added` 是本次新增路数。超过 `limit` 后，`omitted` 统计余下的去重信号，`pending` 最多列出 64 个。时间缺口 `evidence.watchSignal` 指向可监视的完整声明。 [MCP 和 Tcl 操作示例](RTL_TRACE_QUICKSTART.md#从在线缺口补采输入)
 - `wave_trace_graph_page` 查询时间图的 `gaps` 时，缺失的过程局部变量可带 `evidence.loopReductions`。`driverIndex` 是 `evidence.staticDrivers.assignments` 的下标。每条归约给出计数范围、操作符和候选输入位。`priorValue` 取时间槽前的值，`endValue` 取槽末值。`wave_present_trace` 在静态驱动旁显示这些输入，可右键跳转到声明或添加波形。 [字段名与位号示例](RTL_TRACE_QUICKSTART.md#查看未转储的过程局部变量)
 - `wave_trace_graph_path` 的 `callbackOrdinal` 可以匹配初始采样 `point.initialCallbackOrdinal` 或变化 `point.valueChangeOrdinal`。时间路径的 `sourceInitialSample`、`targetInitialSample` 标出相应端点。回调编号只在本次记录内有效。
+- `wave_trace_graph_path` 传 `schematic: true` 可取得所选时间路径、静态 Driver / Load 路径或位路径的 `schematic.graph` 和 `schematic.locations`。`show: true` 同时在前台打开原理图，后台返回相同图数据。超出交互图预算或未连通时读取 `schematicOmitted`，继续通过 `graphSnapshot.graphCursor` 查询。 [从图游标打开路径](RTL_TRACE_QUICKSTART.md#只打开选中的路径)
 - `mode: "static"` 查询静态关系，可用 `allowUndumped: true` 指定未采集的 RTL 信号。也可以从 `wave_static_open` 的展开工程传入 `sessionId`，使用 RTL 实例路径。`includeLoads: false` 略去下游。`format: "json"` 略去内联图。
 - `timing.summary` 区分游标值、所选变化和实际写入。`attribution` 为 `recordedCommit` 时可查提交序号，`consistentWithObservations` 表示与波形一致的候选，`observedAccess` 表示观测到相关访问。`runtime` 记录接口实例绑定、实际读写、外部步骤及与回调的先后。`multipleChanges` 可指定 `changeOrder` 重查。`sourceMismatch`、`noObservedChange` 和 `unresolved` 分别提示源码不匹配、窗口内缺少目标变化或证据不足。
 - `orderedContinuousCause` 表示无延迟连续赋值或门的输入、输出回调与波形逐次吻合，并能按回调顺序重算输入对右值的影响。`timing.summary.drivers[].contributors[]` 给出输入变化的 `tick`、`value` 和可核对的 `callbackOrdinal`。仅有回调时，写入语句可能仍为 `unresolved`。

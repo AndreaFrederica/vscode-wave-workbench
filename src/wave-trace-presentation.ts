@@ -4,9 +4,13 @@ import {
   mergeTemporalContinuationGraph,
   temporalTraceReferences,
   temporalWaveformSignals,
+  type TraceDirection,
   type VideTrace,
 } from "./rtl-trace";
-import { contentionTitle, traceSchematic, traceTimeSchematic } from "./rtl-schematic";
+import { contentionTitle, traceBitSchematic, traceSchematic, traceTimeSchematic } from "./rtl-schematic";
+import type { staticBitPaths } from "./rtl-static-bit-path";
+import type { staticTracePaths } from "./rtl-static-path";
+import type { traceGraphPaths } from "./rtl-trace-path";
 import { findSignal } from "./signal-lookup";
 import { key } from "./shared/signals";
 import { parseWaveTick, waveTick } from "./shared/wave-tick";
@@ -39,9 +43,71 @@ export interface TracePresentationSchematic {
   graph: SchematicGraph;
   locations: Array<[string, VideTrace["signals"][number]["declaration"]]>;
   title: string;
-  waveform: string;
-  tick: string;
+  waveform?: string;
+  tick?: string;
+  direction?: TraceDirection;
   kind: "temporal" | "static" | "signal" | "contention";
+}
+
+type PathSelection =
+  | { kind: "temporal"; result: ReturnType<typeof traceGraphPaths> }
+  | { kind: "static"; result: ReturnType<typeof staticTracePaths>; direction: TraceDirection }
+  | { kind: "bits"; result: ReturnType<typeof staticBitPaths>; direction: TraceDirection };
+
+// A focused graph must keep the entire route. Never cut off its upstream end
+// to fit the Webview, or turn an unrelated gap into another input on the route.
+export function presentTracePath(selection: PathSelection, waveform?: string) {
+  const limit = 512;
+  const oversized = {
+    schematicOmitted: `Path exceeds the ${limit}-node or ${2 * limit}-edge diagram budget. Use fewer endpoints or shortest mode.`,
+  };
+  if (!selection.result.paths.some((path) => path.status === "found"))
+    return { schematicOmitted: "No selected path reaches a trace root." };
+
+  let diagram: Pick<TraceDiagram, "graph" | "locations">;
+  let tick: string | undefined;
+  if (selection.kind === "temporal") {
+    const time = selection.result.graph;
+    if (time.nodes.length > limit || time.edges.length > 2 * limit) return oversized;
+    // A continuation can join its own anchor thousands of times. The
+    // report keeps every reference, but those joins draw no connection.
+    const gaps = time.gaps.filter((gap) => gap.status === "joined" &&
+      (gap.target !== undefined || (gap.anchor !== undefined && gap.anchor !== gap.source)));
+    if (time.edges.length + gaps.length > 2 * limit) return oversized;
+    diagram = traceTimeSchematic(undefined, { ...time, gaps });
+    diagram.graph.partial ||= time.gaps.some((gap) => gap.status !== "joined");
+    tick = time.nodes[time.roots[0]].point.tick;
+  } else {
+    const trace = selection.result.graph;
+    if (trace.signals.length + trace.assignments.length > limit) return oversized;
+    if (selection.kind === "bits") {
+      if (selection.result.chosen.length > limit || selection.result.edges.length > 2 * limit)
+        return oversized;
+      diagram = traceBitSchematic(selection.result);
+    } else {
+      diagram = traceSchematic(trace);
+    }
+    for (const node of diagram.graph.nodes) {
+      if (node.kind === "signal" && node.wave === undefined)
+        node.wave = !!(waveform && node.instance);
+    }
+  }
+  const { graph, locations } = diagram;
+  if (graph.nodes.length > limit || graph.edges.length > 2 * limit) return oversized;
+  graph.partial ||= selection.result.paths.some((path) => path.status !== "found");
+  const root = graph.nodes.find((node) => node.id === graph.root)!;
+  const direction = selection.kind === "temporal" ? "drivers" : selection.direction;
+  const subject = selection.kind === "bits"
+    ? `${root.signal}[${selection.result.roots.values().next().value!.bit}]`
+    : root.signal ?? root.label;
+  const title = tick === undefined
+    ? `${direction === "loads" ? "Load" : "Driver"} path · ${subject}`
+    : `Trace path · ${subject} @ ${tick}`;
+  const schematic: TracePresentationSchematic = {
+    graph, locations: [...locations], title, waveform, tick, direction,
+    kind: selection.kind === "temporal" ? "temporal" : "static",
+  };
+  return { schematic };
 }
 
 function traceReply(value: unknown): TraceReply | undefined {

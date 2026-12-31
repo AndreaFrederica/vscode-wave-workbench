@@ -489,6 +489,19 @@ export function traceSignalPath(signal: VideTrace["signals"][number]) {
   return [traceSignalScope(signal), traceSignalName(signal)].filter(Boolean).join(".");
 }
 
+export function isTraceWaveformTarget(signal: VideTrace["signals"][number]) {
+  return !!signal.instance &&
+    !signal.declarationOnly &&
+    !signal.proceduralLoopVariable &&
+    !signal.parameterValue &&
+    !signal.instanceParameter &&
+    !signal.instanceParameterValue &&
+    !signal.packageParameterValue &&
+    !signal.packageParameterValueUnavailable &&
+    !signal.enumValue &&
+    !signal.enumValueUnavailable;
+}
+
 // KDB can report the enclosing module as the instance of a variable inside
 // a procedural block. Require both the exact object path (including generate
 // indices) and matching named RTL scopes before using that block as owner.

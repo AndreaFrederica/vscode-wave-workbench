@@ -44,6 +44,26 @@ verilator --cc --exe --build --trace-vcd --top-module trace_tb \
 
 两个请求在 tick 2 同时拉高。在 tick 3 的时钟沿，`TRACE_PREFER_HART_1` 使 `owner_q` 更新为 1。tick 5 有请求但未接收，`owner_q` 保持。使用另一目录构建省略该宏的版本，tick 3 的 `owner_q` 为 0。 [样例预期与回归](test/fixtures/trace/README.md#rtl-trace-fixture)
 
+### 从最近报告选择路径并打开原理图
+
+完成报告后可从「原理图 → 从上次报告打开路径…」按信号片段和十进制 tick 过滤端点。搜索 `MEM[36][6] @ 445000` 会返回候选路径，使用「上一页」「下一页」浏览分页结果，选中后可打开对应的模块边界原理图。节点右键支持跳转 RTL 声明、加入当前波形和查看该节点的写入证据。选择「回到报告」不会重新创建图游标，因此不会淘汰同一报告的其他方向。
+
+MCP/Tcl 等价查询使用 `wave_trace_graph_page` 的 `section: "pathCandidates"`。
+
+```json
+{
+  "graphCursor": "<timing graph cursor>",
+  "section": "pathCandidates",
+  "signalFilter": "MEM[36][6]",
+  "tick": "445000",
+  "endpointsOnly": true,
+  "offset": 0,
+  "limit": 32
+}
+```
+
+返回项带有 `nodeId`、`hops` 和 `evidenceOffset`。将 `evidenceOffset` 传给 `section: "evidencePaths"` 且 `limit: 1`，再按返回的 `nextStepOffset` 读取整条路径。
+
 ### 从执行记录或在线仿真生成报告
 
 在参考波形旁保留同次构建的 `<波形文件名>.wave-build.json`。插件会用其中的编译根、顶层、宏、包含目录和时标配置 VIDE。手动指定 filelist 时，需要包含命令行传入的顶层和默认时标。首页出现 `sourceMismatch` 时，先核对 `Build differences` 列出的构建差异。
@@ -218,6 +238,26 @@ fi
 jq '.timing.summary.drivers[].contributors[] |
     select(.continuousCause) | {signal, tick, value, continuousCause, sourceWrite}' signal.json
 ```
+
+### 只打开选中的路径
+
+`wave_trace_signal` 可以遍历很大的图。在同一 MCP 服务中，用刚才的 `signal.json` 选择首个上游端点。后台任务先从 `wave_trace_job` 的 `action: "result"` 返回值中取 `.result` 保存为 `signal.json`。
+
+```sh
+jq -e '.evidencePaths[0].nodeId != null' signal.json
+call_trace_tool wave_trace_graph_path \
+  "$(jq -c '{graphCursor:.timing.graphSnapshot.graphCursor,
+    nodeIds:[.evidencePaths[0].nodeId],show:true,detail:"full",format:"mermaid"}' signal.json)" \
+  > selected-path.json
+jq '{paths, title:.schematic.title, nodes:(.schematic.graph.nodes | length),
+     locations:(.schematic.locations | length), schematicOmitted}' selected-path.json
+```
+
+前台 `show: true` 直接打开这条路径的原理图。图游标决定原始波形和本次分析的数据，切换到别的波形后也能回看原路径。长路径首次打开时对准目标，左下角「定位信号」可跳到另一个节点。右键单元查看源码，右键信号加入波形。「适应视图」可查看全图。
+
+后台使用 `schematic: true` 读取同一份节点、连线和源码位置。静态 Driver 和 Load 分别使用 `.upstream.graphSnapshot.graphCursor` 和 `.downstream.graphSnapshot.graphCursor`，节点编号来自对应图的 `signals` 分区。按位筛选时传 `nodeSelectors: [{signal: "tb.bus", bit: 3}]`，图中每条线对应实际的位映射。
+
+默认 `mode: "shortest"`，`mode: "all"` 取通往根的所有已记录分支。路径未连通，或图超过 512 个节点、1,024 条边时，`schematicOmitted` 说明原因。`graphSnapshot.graphCursor` 仍可用于分页查询。选择更少的端点后可再次打开。
 
 ### 核对路径上的实际写入
 

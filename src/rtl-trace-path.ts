@@ -164,8 +164,10 @@ export function dependencyPaths<
   mode: TracePathMode,
   operation?: AbortSignal,
   conflictsWithSample?: (link: Link) => boolean,
+  indexedRoutes?: ReadonlyMap<number, Route<Link>>,
 ) {
-  const routes = shortestRoutes(
+  operation?.throwIfAborted();
+  const routes = indexedRoutes ?? shortestRoutes(
     rootNodes, incoming, operation, conflictsWithSample, mode === "shortest" ? requested : undefined,
   );
   const selected = new Set(requested);
@@ -595,6 +597,9 @@ export function temporalEvidencePages(graph: TimeGraph, operation?: AbortSignal,
   return {
     roots: graph.roots,
     endpoints,
+    selectPaths(nodeIds: readonly number[], signal: AbortSignal, mode: TracePathMode = "shortest") {
+      return traceGraphPaths(graph, nodeIds, signal, mode, tree);
+    },
     adjacent(node: number, section: "inputs" | "consumers" | "gaps", signal: AbortSignal) {
       signal.throwIfAborted();
       if (!Number.isSafeInteger(node) || !graph.nodes[node])
@@ -679,6 +684,7 @@ export function traceGraphPaths(
   nodeIds: readonly number[],
   operation?: AbortSignal,
   mode: TracePathMode = "shortest",
+  tree?: ReturnType<typeof temporalRoutes>,
 ) {
   const requested = [...new Set(nodeIds)];
   if (requested.some((id) => !Number.isSafeInteger(id) || !graph.nodes[id]))
@@ -687,10 +693,11 @@ export function traceGraphPaths(
   const { paths, selected, links, roots } = dependencyPaths(
     graph.roots,
     requested,
-    incomingDependencies(graph, operation),
+    tree?.incoming ?? incomingDependencies(graph, operation),
     mode,
     operation,
     conflictsWithSample,
+    tree?.routes,
   );
   const originalNodes = [...selected].sort((a, b) => a - b);
   const local = new Map(originalNodes.map((id, index) => [id, index]));

@@ -29,6 +29,7 @@ const { temporalFeedback } = require("../dist/rtl-trace-feedback");
 const { staticTracePaths, staticPathReport } = require("../dist/rtl-static-path");
 const { createSignalLinks } = require("../dist/rtl-static-evidence");
 const { staticBitPaths, staticBitReport } = require("../dist/rtl-static-bit-path");
+const { presentTracePath } = require("../dist/wave-trace-presentation");
 const {
   followStaticFrontier,
   mergeStaticContinuationGraph,
@@ -161,7 +162,7 @@ test("case guards use later declarations for type and share the correct four-sta
   assert.equal(compare("inside", literal("1x01"), label), "x");
 });
 
-test("a transient static allocation does not discard the rest of the trace", async (t) => {
+test("trace jobs distinguish temporary heap growth from sustained pressure in each phase", async (t) => {
   const perf = require("node:perf_hooks");
   let used = 51;
   let collect;
@@ -176,6 +177,23 @@ test("a transient static allocation does not discard the rest of the trace", asy
   });
   const jobs = createTraceJobs((_, __, run) => run(), new AbortController().signal);
   const job = jobs.start({ signal: "tb.q" }, async (_, progress) => {
+    const timing = progress.begin("timing");
+    assert.equal(timing.update(16, 20), "memoryBudget");
+    collect(perf.constants.NODE_PERFORMANCE_GC_MINOR);
+    assert.equal(timing.update(32, 20), "memoryBudget");
+    used = 33;
+    collect(perf.constants.NODE_PERFORMANCE_GC_MAJOR);
+    used = 58;
+    assert.equal(timing.update(48, 20), undefined);
+    used = 61;
+    assert.equal(timing.update(64, 20), "memoryBudget");
+    used = 58;
+    collect(perf.constants.NODE_PERFORMANCE_GC_MAJOR);
+    assert.equal(timing.update(80, 20), "memoryBudget");
+    used = 29;
+    assert.equal(timing.update(96, 20), undefined);
+    used = 51;
+    assert.equal(timing.update(112, 20), undefined);
     assert.equal(progress.begin("timing").update(16, 20), "memoryBudget");
     const drivers = progress.begin("upstream");
     assert.equal(drivers.update(16, 20), undefined);
@@ -590,12 +608,21 @@ test("static adjacency pages preserve RTL direction, assignment offsets, and sel
     gaps: [{ signal: 7, reason: "depth" }, { signal: 30, reason: "signals" }],
   };
   const save = (direction, root) => graphs.saveGraph(staticGraphSnapshot({ ...graph, root }), {
+    waveform: "/tb.vcd",
     staticTrace: { graph: { ...graph, root }, direction }, mermaid: () => [], report: () => ["Static"],
   }).graphCursor;
   const read = (graphCursor, section, nodeId, options = {}) =>
     graphs.readGraph("wave_trace_graph_page", { graphCursor, section, nodeId, ...options }, signal);
   const drivers = save("drivers", 30);
   const loads = save("loads", 7);
+  const candidates = await read(drivers, "pathCandidates", undefined, { signalFilter: "TB.N3" });
+  assert.deepEqual(candidates.items, [{ nodeId: 30, signal: "tb.n30" }]);
+  await assert.rejects(read(loads, "pathCandidates", undefined, { tick: "0" }), /timing graph/);
+  await assert.rejects(read(loads, "signals", undefined, { signalFilter: "tb.n" }), /pathCandidates/);
+  for (let i = 0; i < 6; i++) {
+    const preview = graphs.previewPath(loads, 30, signal);
+    assert.equal(preview.schematic.direction, "loads");
+  }
   const first = await read(drivers, "inputs", 30, { limit: 2 });
   assert.equal(first.total, 6);
   assert.equal(first.items[0].edge, "rising");
@@ -616,8 +643,18 @@ test("static adjacency pages preserve RTL direction, assignment offsets, and sel
   await assert.rejects(read(drivers, "consumers", 1), /nodeId/);
   for (const [graphCursor, endpoint, bit] of [[drivers, 7, 2], [loads, 30, 3]]) {
     const path = await graphs.readGraph("wave_trace_graph_path", {
-      graphCursor, nodeSelectors: [{ signal: "tb.n" + endpoint, bit }],
+      graphCursor, nodeSelectors: [{ signal: "tb.n" + endpoint, bit }], schematic: true,
     }, signal);
+    const diagram = path.schematic;
+    assert.equal(diagram.direction, graphCursor === drivers ? "drivers" : "loads");
+    assert.equal(diagram.waveform, "/tb.vcd");
+    assert.equal(diagram.graph.root, graphCursor === drivers ? "bit-30-3" : "bit-7-2");
+    assert.equal(diagram.title, graphCursor === drivers ? "Driver path · tb.n30[3]" : "Load path · tb.n7[2]");
+    assert.deepEqual(diagram.graph.nodes.filter(n => n.wave).map(n => n.label).sort(), ["n30[3]", "n7[2]"]);
+    assert.deepEqual(diagram.graph.edges.map(e => [e.from, e.to]), [
+      ["assignment-83-bit-30-3", "bit-30-3"], ["bit-7-2", "assignment-83-bit-30-3"],
+    ]);
+    assert.deepEqual(new Map(diagram.locations).get("assignment-83-bit-30-3"), location);
     const focused = path.graphSnapshot.graphCursor;
     const page = await read(focused, "inputs", 30);
     assert.equal(page.total, 1);
@@ -632,6 +669,45 @@ test("static adjacency pages preserve RTL direction, assignment offsets, and sel
     assert.deepEqual((await read(focused, "consumers", 7)).items, [edge]);
     await assert.rejects(read(focused, "consumers", 11), /nodeId/);
   }
+  const declaration = await graphs.readGraph("wave_trace_graph_path", {
+    graphCursor: loads, nodeIds: [30], show: true,
+  }, signal);
+  assert.equal(declaration.schematic.direction, "loads");
+  assert.equal(declaration.schematic.graph.root, "signal-7");
+  assert.deepEqual(declaration.schematic.graph.nodes.filter(n => n.wave).map(n => n.signal), ["tb.n7", "tb.n30"]);
+  assert(declaration.schematic.locations.every(([, site]) => site?.uri === location.uri));
+});
+
+test("path diagrams omit unreachable and oversized routes while keeping the selected graph pageable", async () => {
+  const graphs = createTraceGraphs();
+  const operation = new AbortController().signal;
+  const location = { uri: "file:///chain.sv", range: { start: { line: 0, character: 0 } } };
+  const graph = {
+    root: 0, status: "resolvedWithinScope", gaps: [], feedbackEdges: [],
+    signals: Array.from({ length: 258 }, (_, id) => ({ id, name: "n" + id, instance: "tb" })),
+    assignments: Array.from({ length: 256 }, (_, id) => ({
+      id, location, kind: "continuous", inputs: [{ signal: id + 1, kind: "data" }], targets: [id],
+    })),
+  };
+  const { graphCursor } = graphs.saveGraph(staticGraphSnapshot(graph), {
+    staticTrace: { graph, direction: "drivers" }, mermaid: () => [], report: () => [],
+  });
+  const select = id => graphs.readGraph("wave_trace_graph_path", {
+    graphCursor, nodeIds: [id], schematic: true,
+  }, operation);
+  const missing = await select(257);
+  assert.equal(missing.paths[0].status, "unreachable");
+  assert.match(missing.schematicOmitted, /No selected path/);
+  const large = await select(256);
+  assert.equal(large.schematic, undefined);
+  assert.match(large.schematicOmitted, /512-node/);
+  const page = await graphs.readGraph("wave_trace_graph_page", {
+    graphCursor: large.graphSnapshot.graphCursor, section: "signals", offset: 256, limit: 1,
+  }, operation);
+  assert.equal(page.items[0].name, "n256");
+  const fitting = await select(255);
+  assert.equal(fitting.schematic.graph.nodes.length, 511);
+  assert.equal(fitting.schematic.graph.nodes.some(node => node.wave), false);
 });
 
 test("static bit paths follow elaborated direct ports by packed position", () => {
@@ -1004,6 +1080,20 @@ test("static bit paths keep separate lanes of the same packed declaration", () =
     { node: { signal: 0, bit: 1 }, status: "unreachable" },
   ]);
   assert.deepEqual(drivers.edges.map(({ assignment }) => assignment), [0, 2]);
+  const mixed = staticBitPaths(graph, "drivers", [
+    { signal: "tb.n2", bit: 2 }, { signal: "tb.n0", bit: 0 },
+  ], "all");
+  const { schematic } = presentTracePath({ kind: "bits", result: mixed, direction: "drivers" }, "/tb.vcd");
+  assert.deepEqual(schematic.graph.roots, ["bit-2-3"]);
+  assert.equal(schematic.graph.root, "bit-2-3");
+  assert.equal(schematic.graph.partial, true);
+  assert(!schematic.graph.edges.some(({ from, to }) => [from, to].includes("bit-2-2")));
+  const scoped = staticBitPaths({
+    ...graph, signals: graph.signals.map(n => n.id === 0 ? { ...n, enumValue: { bits: "0000", signed: false } } : n),
+  }, "drivers", [{ signal: "tb.n0", bit: 0 }], "all");
+  const scopedGraph = presentTracePath({ kind: "bits", result: scoped, direction: "drivers" }, "/tb.vcd").schematic.graph;
+  assert.equal(scopedGraph.partial, true);
+  assert.equal(scopedGraph.nodes.find(node => node.id === "bit-0-0").wave, false);
   assert.match(staticBitReport(drivers, []), /\x60tb.n1\[0\]\x60 → \x60tb.n2\[3\]\x60/);
   const loads = staticBitPaths({ ...graph, root: 0, bitSelection: { bit: 0 } }, "loads",
     [{ signal: "tb.n2", bit: 3 }, { signal: "tb.n2", bit: 2 }], "shortest");
@@ -1029,6 +1119,49 @@ test("temporal feedback marks a cycle completed by a joined continuation", () =>
     temporalFeedback(3, [...edges, { source: 2, target: 2 }]),
     [{ source: 2, target: 2, edge: 3 }],
   );
+});
+
+test("report search preserves time node IDs, callback order and evidence offsets through filtering", async () => {
+  const graphs = createTraceGraphs();
+  const operation = new AbortController().signal;
+  const tick = "18446744073709551615";
+  const graph = {
+    roots: [0], scale: "1ps", coverage: { status: "resolvedWithinWindow" },
+    nodes: ["out", "a", "b", "a"].map((name, node) => ({
+      signal: "rtl." + name, waveformSignal: "wave." + name,
+      sources: [{ segment: 0, node }], point: { tick, value: "1", valueChangeOrdinal: 40 - node },
+    })),
+    edges: [1, 2, 3].map(source => ({
+      source, target: 0, segment: 0, assignment: 0, kind: "data", confidence: "possible",
+    })),
+    gaps: [], feedbackEdges: [], assignmentSources: [{ 0: { kind: "continuous",
+      location: { uri: "file:///sample.sv", range: { start: { line: 8, character: 0 } } } } }],
+  };
+  const { graphCursor } = graphs.saveGraph(temporalGraphSnapshot(graph), {
+    temporal: graph, waveform: "/tb.vcd", mermaid: () => [], report: () => [],
+  });
+  const read = (section, fields) => graphs.readGraph("wave_trace_graph_page",
+    { graphCursor, section, limit: 1, ...fields }, operation);
+  const filter = { endpointsOnly: true, tick, signalFilter: "WAVE.A" };
+  const first = await read("pathCandidates", filter);
+  assert.equal(first.total, 2);
+  const last = await read("pathCandidates", { ...filter, offset: first.nextOffset });
+  const hits = [...first.items, ...last.items];
+  assert.deepEqual(hits.map(item => item.nodeId).sort(), [1, 3]);
+  for (const { nodeId, evidenceOffset, callbackOrdinal } of hits) {
+    assert.equal(callbackOrdinal, 40 - nodeId);
+    const evidence = await read("evidencePaths", { offset: evidenceOffset });
+    assert.equal(evidence.items[0].nodeId, nodeId);
+    const preview = graphs.previewPath(graphCursor, nodeId, operation);
+    const path = await graphs.readGraph("wave_trace_graph_path", {
+      graphCursor, nodeIds: [nodeId], schematic: true,
+    }, operation);
+    assert.deepEqual(preview.schematic, path.schematic);
+    assert.equal(preview.schematic.tick, tick);
+  }
+  assert.equal((await read("pathCandidates", { signalFilter: "rtl.out" })).items[0].nodeId, 0);
+  assert.equal((await read("pathCandidates", { tick: "0" })).total, 0);
+  await assert.rejects(read("pathCandidates", { tick: Number(tick) }), /decimal tick/);
 });
 
 test("path export follows joined gaps and retains original evidence through cycles", () => {
@@ -1124,6 +1257,12 @@ test("path export follows joined gaps and retains original evidence through cycl
   assert.deepEqual(mergedAgain.graph.gaps[1], { ...merged, source: 1, anchor: 1 });
   assert.deepEqual(mergedAgain.graph.assignmentSources[0][2], assignment);
   assert.match(tracePathReport(mergedAgain, []), /t1 · Joined continuation S0 → S1/);
+  const repeated = traceGraphPaths({
+    ...graph, gaps: [...graph.gaps, ...Array.from({ length: 3000 }, () => ({ ...merged }))],
+  }, [3]);
+  assert.equal(repeated.graph.gaps.length, narrowed.graph.gaps.length + 3000);
+  assert.deepEqual(presentTracePath({ kind: "temporal", result: repeated }).schematic.graph,
+    presentTracePath({ kind: "temporal", result: narrowed }).schematic.graph);
 
   const extraEdge = (source, target) => ({
     ...graph.edges[0], source, target, assignment: 2,
@@ -1141,6 +1280,11 @@ test("path export follows joined gaps and retains original evidence through cycl
     gaps: [{ ...graph.gaps[0], anchor: 1 }, ...graph.gaps.slice(1)],
   };
   const all = traceGraphPaths(branched, [3, 4], undefined, "all");
+  const indexed = temporalEvidencePages(branched);
+  const operation = new AbortController().signal;
+  assert.deepEqual(indexed.selectPaths([3, 4], operation, "all"), all);
+  assert.deepEqual(indexed.selectPaths([3, 4], operation), traceGraphPaths(branched, [3, 4]));
+  assert.throws(() => indexed.selectPaths([3], AbortSignal.abort()), /abort/i);
   assert(all.graph.feedbackEdges?.length);
   assert.match(tracePathReport(all, []), /Feedback in the time graph/);
   assert.deepEqual(all.paths, result.paths);
@@ -1442,7 +1586,7 @@ test("combined time graphs join only the same transition and retain both edge so
     };
     const expected = mergeTemporalContinuationGraph(initial, repeated);
     const graphs = createTraceGraphs();
-    const { graphCursor } = graphs.pagedTemporal(initial, undefined, false, () => "", { root: request, walk: repeated });
+    const { graphCursor } = graphs.pagedTemporal(initial, undefined, false, () => "", { root: request, walk: repeated }, "/tb.fsdb");
     const operation = new AbortController().signal;
     const page = (cursor, section) => graphs.queryGraph("wave_trace_graph_page",
       { graphCursor: cursor, section, limit: 128 }, operation).items;
@@ -1452,6 +1596,15 @@ test("combined time graphs join only the same transition and retain both edge so
       assert.deepEqual(structuredClone(page(graphCursor, section)), expected[section]);
     }
     const path = graphs.queryGraph("wave_trace_graph_path", { graphCursor, nodeIds: [1] }, operation);
+    assert.equal(path.schematic, undefined);
+    const second = graphs.queryGraph("wave_trace_graph_path", {
+      graphCursor: path.graphSnapshot.graphCursor, nodeIds: [1], show: true,
+    }, operation);
+    assert.equal(second.schematic.kind, "temporal");
+    assert.equal(second.schematic.waveform, "/tb.fsdb");
+    assert.equal(second.schematic.tick, expected.nodes[0].point.tick);
+    assert(second.schematic.graph.nodes.some(node => node.id === second.schematic.graph.root));
+    assert(second.schematic.locations.length > 0);
     const sites = page(path.graphSnapshot.graphCursor, "assignmentSources");
     assert(sites.some(site => site.segment === 32 && site.assignment === last + 1));
   }

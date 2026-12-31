@@ -37,8 +37,10 @@ import {
   mergeTemporalContinuationGraph,
   followTemporalFrontier,
   TraceContextChanged,
+  traceCallbackOrdinal,
   traceContinuationTimeout,
   traceReport,
+  traceSignalPath,
   type TraceSourceLink,
   type TraceDirection,
   type VideTrace,
@@ -62,6 +64,7 @@ import {
   traceGraphPage,
 } from "./rtl-trace-graph-page";
 import { mermaidOutput } from "./trace-mermaid";
+import { presentTracePath } from "./wave-trace-presentation";
 
 import type { AnalysisView } from "./wave-analysis-types";
 import type { TraceRequestProject } from "./wave-analysis-projects";
@@ -243,6 +246,7 @@ export function createTraceStorage(options?: { linkSignals: boolean }) {
     string,
     {
       sections: GraphSections;
+      waveform?: string;
       temporal?: Parameters<typeof traceGraphPaths>[0];
       evidence?: ReturnType<typeof temporalEvidencePages>;
       staticLinks?: StaticSignalLookup;
@@ -276,6 +280,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
     options: {
       format: unknown;
       fullReport: boolean;
+      waveform?: string;
       xEvidence?: XEvidence;
       temporal?: Parameters<typeof traceGraphPaths>[0];
       staticTrace?: StaticSnapshot;
@@ -310,6 +315,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
     const graphCursor = process.pid + "." + randomUUID();
     graphs.set(graphCursor, {
       sections,
+      waveform: options.waveform,
       mermaid,
       reportParts,
       temporal: options.temporal,
@@ -373,6 +379,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
     rootReport: (link?: TraceSourceLink) => string,
     args: Record<string, unknown>,
     walk?: StaticWalk,
+    waveform?: string,
   ) {
     const bitExpressions = new Map();
     const graph = mergeStaticContinuationGraph(initial, walk, bitExpressions);
@@ -381,6 +388,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
       {
         format: args.format,
         fullReport: args.detail === "full",
+        waveform,
         staticTrace: { graph, direction, bitExpressions },
         mermaid: () => mergedStaticMermaid(graph),
         *report(pages) {
@@ -405,6 +413,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
     fullReport: boolean,
     rootReport: (link?: TraceSourceLink) => string,
     continuation?: { root: TemporalContinuation; walk: ContinuationWalk },
+    waveform?: string,
   ) {
     const walk = continuation?.walk ?? {
       segments: [],
@@ -419,6 +428,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
       {
         format,
         fullReport,
+        waveform,
         xEvidence: initial.xEvidence,
         temporal: graph,
         mermaid: () => combinedTemporalMermaidPages(graph),
@@ -478,6 +488,12 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
       throw Error("stepOffset applies only to the evidencePaths section.");
     if (args.nodeId !== undefined && section !== "inputs" && section !== "consumers" && section !== "gaps")
       throw Error("nodeId applies only to the inputs, consumers and gaps sections.");
+    if (name === "wave_trace_graph_page") {
+      if (section === "pathCandidates")
+        return pathCandidates(String(args.graphCursor), args, operation);
+      if (args.signalFilter !== undefined || args.tick !== undefined || args.endpointsOnly !== undefined)
+        throw Error("signalFilter, tick and endpointsOnly apply only to pathCandidates.");
+    }
     if (name !== "wave_trace_graph_page" || (section !== "report" && section !== "mermaid"))
       return queryGraph(name, args, operation);
     operation.throwIfAborted();
@@ -504,6 +520,74 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
     return graph.evidence ??= temporalEvidencePages(graph.temporal, operation, graph.staticLinks);
   }
 
+  // Keep IDs relative to the source graph, even on a filtered page. A large
+  // report can have more than 100k events. Materialize only the requested rows.
+  async function pathCandidates(graphCursor: string, args: Record<string, unknown>, operation: AbortSignal) {
+    operation.throwIfAborted();
+    const graph = getGraph(graphCursor);
+    if (graph.staticTrace?.bitEdges)
+      throw Error("Use the parent static graph to select another bit path.");
+    const signals = graph.staticTrace?.graph.signals;
+    const events = graph.temporal?.nodes;
+    if (!signals && !events) throw Error("Select a paged RTL trace graph snapshot.");
+    if (!events && (args.tick !== undefined || args.endpointsOnly === true))
+      throw Error("tick and endpointsOnly require a timing graph.");
+    if (args.tick !== undefined && (typeof args.tick !== "string" || !/^\d{1,20}$/.test(args.tick)))
+      throw Error("Use a decimal tick for the path search.");
+    const tick = typeof args.tick === "string" ? BigInt(args.tick).toString() : undefined;
+    const filter = String(args.signalFilter ?? "").trim().toLowerCase();
+    const endpoints = args.endpointsOnly === true ? timingEvidence(graphCursor, operation).endpoints : undefined;
+    const count = endpoints?.length ?? events?.length ?? signals!.length;
+    const matches: number[] = [];
+    const filtered = !!filter || tick !== undefined;
+    if (filtered) {
+      for (let i = 0; i < count; i++) {
+        if (i && i % 8192 === 0) await setImmediate(undefined, { signal: operation });
+        const event = events?.[endpoints?.[i].nodeId ?? i];
+        if (tick !== undefined && tick !== event?.point.tick) continue;
+        const name = event?.signal ?? traceSignalPath(signals![i]);
+        if (filter && !name.toLowerCase().includes(filter) &&
+            !event?.waveformSignal?.toLowerCase().includes(filter)) continue;
+        matches.push(i);
+      }
+    }
+    const page = traceGraphPage({
+      length: filtered ? matches.length : count,
+      at(offset) {
+        const index = filtered ? matches[offset] : offset;
+        if (signals) {
+          const signal = signals[index];
+          return { nodeId: signal.id, signal: traceSignalPath(signal) };
+        }
+        const endpoint = endpoints?.[index];
+        const nodeId = endpoint?.nodeId ?? index;
+        const { signal, waveformSignal, point } = events![nodeId];
+        return {
+          nodeId, signal, waveformSignal, tick: point.tick, value: point.value,
+          bit: point.bit, changeOrder: point.orderAtTick, callbackOrdinal: traceCallbackOrdinal(point),
+          ...(endpoint && { evidenceOffset: index, hops: endpoint.hops }),
+        };
+      },
+    }, Number(args.offset ?? 0), Number(args.limit ?? 64));
+    return { graphCursor, section: "pathCandidates", ...page };
+  }
+
+  // Interactive inspection must not evict the other directions of the report
+  // by inserting a new snapshot on every click.
+  function previewPath(graphCursor: string, nodeId: number, operation: AbortSignal) {
+    operation.throwIfAborted();
+    const { staticTrace, temporal, waveform, evidence } = getGraph(graphCursor);
+    if (temporal) {
+      const result = evidence?.selectPaths([nodeId], operation) ??
+        traceGraphPaths(temporal, [nodeId], operation);
+      return presentTracePath({ kind: "temporal", result }, waveform);
+    }
+    if (!staticTrace || staticTrace.bitEdges) throw Error("Select a static or timing report graph.");
+    const { graph, direction } = staticTrace;
+    const result = staticTracePaths(graph, direction, [nodeId], [], "shortest", operation);
+    return presentTracePath({ kind: "static", direction, result }, waveform);
+  }
+
   function queryGraph(
     name: string,
     args: Record<string, unknown>,
@@ -514,6 +598,8 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
     const graph = getGraph(graphCursor);
     if (name === "wave_trace_graph_path") {
       const mode = args.mode === "all" ? "all" : "shortest";
+      const { waveform } = graph;
+      const schematic = args.schematic === true || args.show === true;
       const ids = (args.nodeIds as number[] | undefined) ?? [];
       const selectors = (args.nodeSelectors as unknown[] | undefined) ?? [];
       if (graph.staticTrace) {
@@ -539,6 +625,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
           const graphSnapshot = saveGraph(bitSnapshot, {
             format: args.format,
             fullReport: args.detail === "full",
+            waveform,
             staticTrace: { graph: result.graph, direction, bitEdges: result.edges },
             mermaid: () => staticBitMermaid(result),
             report: (pages) => staticBitReport(result, pages(), directory),
@@ -550,6 +637,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
             assignmentsWithoutBitMappings: result.assignmentsWithoutBitMappings,
             mode,
             direction,
+            ...(schematic && presentTracePath({ kind: "bits", result, direction }, waveform)),
           };
         }
         const selection = staticTracePaths(
@@ -564,6 +652,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
         const graphSnapshot = saveGraph(staticGraphSnapshot(focused), {
           format: args.format,
           fullReport: args.detail === "full",
+          waveform,
           staticTrace: { graph: focused, direction, bitExpressions },
           mermaid: () => mergedStaticMermaid(focused),
           report: (pages) => staticPathReport(selection, direction, pages(), directory),
@@ -574,6 +663,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
           mode,
           direction,
           pathScope: "declaration",
+          ...(schematic && presentTracePath({ kind: "static", result: selection, direction }, waveform)),
           ...(selection.matches.length ? { matches: selection.matches } : {}),
         };
       }
@@ -589,16 +679,13 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
         selectors,
         operation,
       );
-      const selection = traceGraphPaths(
-        graph.temporal,
-        nodeIds,
-        operation,
-        mode,
-      );
+      const selection = graph.evidence?.selectPaths(nodeIds, operation, mode) ??
+        traceGraphPaths(graph.temporal, nodeIds, operation, mode);
       const { paths, graph: focused } = selection;
       const graphSnapshot = saveGraph(temporalGraphSnapshot(focused), {
         format: args.format,
         fullReport: args.detail === "full",
+        waveform,
         temporal: focused,
         mermaid: () => combinedTemporalMermaidPages(focused),
         report: (pages) => tracePathReport(selection, pages(), directory),
@@ -607,6 +694,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
         graphSnapshot,
         paths,
         mode: selection.mode,
+        ...(schematic && presentTracePath({ kind: "temporal", result: selection }, waveform)),
         ...(matches.length ? { matches } : {}),
       };
     }
@@ -754,6 +842,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
             rootReport,
             args,
             walk,
+            state.waveform,
           );
           retained.delete(cursor);
           return {
@@ -849,6 +938,7 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
           args.detail === "full",
           state.rootReport,
           { root: state.root, walk },
+          state.waveform,
         );
         retained.delete(cursor);
         return {
@@ -944,6 +1034,8 @@ export function createTraceGraphs(storage = createTraceStorage(), directory?: st
     continuationOutput,
     pagedStatic,
     pagedTemporal,
+    pathCandidates,
+    previewPath,
     queryGraph,
     readGraph,
     resume,

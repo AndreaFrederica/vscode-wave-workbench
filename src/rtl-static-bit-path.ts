@@ -277,13 +277,12 @@ export function staticBitPaths(
       ? [id]
       : [],
   );
-  const { paths, selected, links } = dependencyPaths(
-    roots,
-    [...requested],
-    incoming,
-    mode,
-    operation,
-  );
+  const {
+    paths,
+    selected,
+    links,
+    roots: reached,
+  } = dependencyPaths(roots, [...requested], incoming, mode, operation);
   const edges = [...links].map(
     ({ source, target, assignment, ...evidence }) => ({
       // Keep data flow in the RTL direction for both Driver and Load.
@@ -312,6 +311,7 @@ export function staticBitPaths(
     names,
     edges,
     chosen,
+    roots: new Set([...reached].map((index) => states[index])),
     assignmentsWithoutBitMappings,
     paths: paths.map((path) =>
       path.status === "found"
@@ -340,7 +340,7 @@ export function staticBitMermaid(result: Result) {
       id(point),
       result.names.get(point.signal) + "[" + point.bit + "]",
       {
-        style: point.signal === result.graph.root ? "root" : undefined,
+        style: result.roots.has(point) ? "root" : undefined,
       },
     );
   for (const {

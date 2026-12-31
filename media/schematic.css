@@ -1,7 +1,8 @@
 body{margin:0;display:flex;flex-direction:column;height:100vh;background:var(--vscode-editor-background);color:var(--vscode-editor-foreground);font-family:var(--vscode-font-family,sans-serif)}
 header,footer{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--vscode-panel-border)}
 footer{border-bottom:0;border-top:1px solid var(--vscode-panel-border)}
-output{flex:1;overflow-wrap:anywhere}
+output{flex:1;min-width:0;max-height:7em;overflow:auto;overflow-wrap:anywhere}
+#locate{width:9em;max-width:24vw;font:inherit;color:var(--vscode-dropdown-foreground);background:var(--vscode-dropdown-background);border:1px solid var(--vscode-dropdown-border,var(--vscode-panel-border));border-radius:4px;padding:4px}
 button{font:inherit;border:1px solid var(--vscode-panel-border);border-radius:4px;padding:4px 9px;background:var(--vscode-button-secondaryBackground,#354354);color:var(--vscode-button-secondaryForeground,#fff);cursor:pointer}
 button:disabled{opacity:.45;cursor:default}
 #node-menu{position:fixed;z-index:5;min-width:140px;max-height:calc(100vh - 8px);overflow:auto;padding:4px;background:var(--vscode-menu-background,#252526);color:var(--vscode-menu-foreground,#eee);border:1px solid var(--vscode-menu-border,var(--vscode-panel-border,#515e70));border-radius:5px;box-shadow:0 2px 9px var(--vscode-widget-shadow,#0005)}

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -15,7 +15,7 @@
     <svg id="overview-overlay" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><rect id="overview-window"></rect></svg>
   </div>
 </div>
-<footer><output id="selected"></output><button id="drivers" disabled>展开上游</button><button id="loads" disabled>展开下游</button><button id="enter" hidden disabled>打开实例</button><button id="module-view" hidden disabled>所属模块</button><button id="source" disabled>查看源码</button><button id="wave" disabled>加入波形</button></footer>
+<footer><select id="locate" aria-label="定位信号" hidden></select><output id="selected"></output><button id="drivers" disabled>展开上游</button><button id="loads" disabled>展开下游</button><button id="enter" hidden disabled>打开实例</button><button id="module-view" hidden disabled>所属模块</button><button id="source" disabled>查看源码</button><button id="wave" disabled>加入波形</button></footer>
 <div id="node-menu" role="menu" hidden></div>
 <script nonce="{{nonce}}" src="{{script}}"></script>
 </body>

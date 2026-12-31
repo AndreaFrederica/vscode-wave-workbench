@@ -168,7 +168,11 @@ async function run(workspace) {
     const path = await call("wave_trace_graph_path", {
       graphCursor: pageArgs.graphCursor,
       nodeIds: [rootEdge.source],
+      schematic: true,
     });
+    assert.equal(path.schematic.kind, "temporal");
+    assert.equal(path.schematic.waveform, waveform);
+    assert(path.schematic.locations.length > 0);
     const readPathNodes = (graphCursor) => call("wave_trace_graph_page", {
       graphCursor,
       section: "nodes",
@@ -183,8 +187,10 @@ async function run(workspace) {
     const focused = await call("wave_trace_graph_path", {
       graphCursor: path.graphSnapshot.graphCursor,
       nodeIds: [localId],
+      schematic: true,
     });
     assert.equal(focused.paths[0].hops, 1);
+    assert.deepEqual(focused.schematic, path.schematic);
     const child = await readPathNodes(focused.graphSnapshot.graphCursor);
     assert.deepEqual(child.items, parent.items);
     const vcsWatch = { signals: ["trace_tb.clk"] };
@@ -287,6 +293,25 @@ async function run(workspace) {
     assert(staticLoads.some(step => step.targetSignal?.endsWith(".owner_q")));
     assert((await near(upstream.metadata.root, "gaps", upstream.graphCursor))
       .every(gap => gap.signal === upstream.metadata.root));
+    for (const [cursor, filter, nodeId, tick] of [
+      [graphCursor, "GRANT[1]", grant.source, grant.sourceTick],
+      [upstream.graphCursor, "GRANT", grantRead.source],
+      [downstream.graphCursor, "OWNER_Q", downstream.metadata.root],
+    ]) {
+      const query = { graphCursor: cursor, section: "pathCandidates", signalFilter: filter, tick };
+      const matches = await call("wave_trace_graph_page", query);
+      const tcl = await call("wave_tcl", {
+        waveform, script: `waveTool wave_trace_graph_page {${JSON.stringify(query)}}`,
+      });
+      assert.deepEqual(JSON.parse(tcl.result), matches);
+      assert(matches.items.some(item => item.nodeId === nodeId && item.tick === tick));
+    }
+    const candidates = await call("wave_trace_graph_page", {
+      graphCursor, section: "pathCandidates", endpointsOnly: true, limit: 16,
+    });
+    assert.equal(candidates.total, endpoints.total);
+    assert(candidates.items.every((item, i) =>
+      item.nodeId === endpoints.items[i].nodeId && item.evidenceOffset === i));
     const tclEvidence = await call("wave_tcl", {
       waveform, script: `waveTool wave_trace_graph_page {${JSON.stringify(evidenceArgs)}}`,
     });
@@ -299,9 +324,10 @@ async function run(workspace) {
       assert.deepEqual(tail.items.map(path => path.nodeId), boundaries.items.map(node => node.nodeId));
     }
     const paths = await call("wave_trace_graph_path", {
-      graphCursor, nodeIds: overview.endpoints.map(node => node.nodeId), mode: "all",
+      graphCursor, nodeIds: overview.endpoints.map(node => node.nodeId), mode: "all", schematic: true,
     });
     assert(paths.paths.every(path => path.status === "found"));
+    assert(paths.schematic.graph.nodes.some(node => node.signal === grant.sourceSignal));
     const tclOverview = await call("wave_tcl", {
       waveform,
       script: `waveTool wave_trace_signal {${JSON.stringify({ signal, tick: "5", historyStart: "0", vcsWatch })}}`,
@@ -364,6 +390,8 @@ async function run(workspace) {
       nodes: nodes.length,
       edges: edges.length,
       endpoints: endpoints.total,
+      pathNodes: paths.schematic.graph.nodes.length,
+      pathEdges: paths.schematic.graph.edges.length,
     };
   }
   return {

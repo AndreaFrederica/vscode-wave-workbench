@@ -38,6 +38,7 @@ const scene = document.querySelector<HTMLDivElement>("#scene")!;
 const title = document.querySelector<HTMLElement>("#title")!;
 const status = document.querySelector<HTMLElement>("#status")!;
 const selectedLabel = document.querySelector<HTMLOutputElement>("#selected")!;
+const locate = document.querySelector<HTMLSelectElement>("#locate")!;
 const source = document.querySelector<HTMLButtonElement>("#source")!;
 const wave = document.querySelector<HTMLButtonElement>("#wave")!;
 const back = document.querySelector<HTMLButtonElement>("#back")!;
@@ -99,8 +100,8 @@ function svg<K extends keyof SVGElementTagNameMap>(
   return element;
 }
 
-function updateViewport() {
-  if (!nodeMenu.hidden) nodeMenu.hidden = true;
+function updateViewport(keepMenu = false) {
+  if (!keepMenu) nodeMenu.hidden = true;
   const width = Math.max(1, scene.clientWidth) / zoom;
   const height = Math.max(1, scene.clientHeight) / zoom;
   if (loaded && !navigation) scheduleViewSave();
@@ -175,10 +176,26 @@ function fit() {
   updateViewport();
 }
 
-new ResizeObserver(() => {
+function focusBox(box: ElkNode) {
+  zoom = Math.min(1, Math.max(1, scene.clientWidth) / ((box.width ?? 0) + 24));
+  function offset(center: number, span: number, visible: number) {
+    if (span <= visible) return (span - visible) / 2;
+    return Math.max(0, Math.min(center - visible / 2, span - visible));
+  }
+  origin = {
+    x: offset(box.x! + box.width! / 2, size.width, scene.clientWidth / zoom),
+    y: offset(box.y! + box.height! / 2, size.height, scene.clientHeight / zoom),
+  };
   updateViewport();
   placeOverview();
+}
+
+new ResizeObserver(() => {
+  // Changing the selection can resize the footer just after a right-click.
+  updateViewport(true);
+  placeOverview();
 }).observe(scene);
+window.addEventListener("resize", () => { nodeMenu.hidden = true; });
 scene.addEventListener(
   "wheel",
   (event) => {
@@ -474,9 +491,9 @@ function navigate(type: string, direction?: "drivers" | "loads") {
   });
 }
 
-function select(node: SchematicNode, element: SVGGElement) {
+function select(node: SchematicNode, element?: SVGGElement) {
   diagram.querySelector(".selected")?.classList.remove("selected");
-  element.classList.add("selected");
+  element?.classList.add("selected");
   if (!redrawTrace) {
     for (const wire of diagram.querySelectorAll<SVGElement>(".edge"))
       wire.classList.toggle(
@@ -490,6 +507,7 @@ function select(node: SchematicNode, element: SVGGElement) {
   selectedLabel.textContent = [node.label, node.detail]
     .filter(Boolean)
     .join(" · ");
+  selectedLabel.scrollTop = 0;
   controls();
 }
 
@@ -1079,6 +1097,28 @@ async function render(
 
   const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
   const roots = new Set(graph.roots ?? [graph.root]);
+  const stops = traceSnapshot && !moduleMode
+    ? graph.nodes.filter((node) => node.kind === "signal" || node.kind === "constant")
+    : [];
+  locate.hidden = stops.length < 4;
+  locate.replaceChildren();
+  if (!locate.hidden) {
+    locate.append(new Option(localize("定位信号"), ""));
+    for (const node of stops) {
+      const tick = node.detail.match(/^tick \d+/)?.[0];
+      locate.append(new Option([node.label, tick, node.instance].filter(Boolean).join(" · "), node.id));
+    }
+  }
+  locate.onchange = () => {
+    const node = nodes.get(locate.value);
+    locate.selectedIndex = 0;
+    const box = overviewBoxes.find((item) => item.id === node?.id);
+    if (!node || !box || navigation) return;
+    const element = diagram.querySelector<SVGGElement>(`[data-node="${CSS.escape(node.id)}"]`);
+    // A virtualized node may only be mounted after the viewport moves.
+    select(node, element ?? undefined);
+    focusBox(box);
+  };
   for (const edge of large ? [] : (layout.edges ?? [])) {
     const connection = graph.edges[Number(edge.id)];
     for (const section of edge.sections ?? []) {
@@ -1158,6 +1198,7 @@ async function render(
       transform: `translate(${box.x},${box.y})`,
       tabindex: 0,
       role: "button",
+      "data-node": node.id,
       "aria-label": node.label,
     });
     const tooltip = svg("title", {});
@@ -1257,7 +1298,9 @@ async function render(
       if (box.id === (view?.selected ?? graph.root))
         select(nodes.get(box.id)!, element);
     }
-    fit();
+    const root = overviewBoxes.find((box) => box.id === graph.root);
+    if (traceSnapshot && !view && root && fitZoom() < 0.5) focusBox(root);
+    else fit();
   }
   if (
     view &&

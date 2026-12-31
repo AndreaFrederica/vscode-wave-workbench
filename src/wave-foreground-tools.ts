@@ -4,6 +4,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import type { SchematicGraph } from "./shared/schematic";
+import type { TracePresentationSchematic } from "./wave-trace-presentation";
 import type { Viewer } from "./viewer";
 import type * as vscode from "vscode";
 import * as path from "node:path";
@@ -285,6 +286,15 @@ export function registerWaveForegroundTools(
             if (isAnalysisTool(name)) {
               const result = await analysisTools(name, args, operation);
               if (args.show === true) {
+                if (name === "wave_trace_graph_path") {
+                  const { schematic } = result as { schematic?: TracePresentationSchematic };
+                  if (schematic) {
+                    operation.throwIfAborted();
+                    const owner = [...viewers].find((v) => v.uri.fsPath === schematic.waveform);
+                    showTracePresentation(owner, schematic);
+                  }
+                  return result;
+                }
                 const viewer = args.waveform
                   ? [...viewers].find((v) => v.uri.fsPath === args.waveform)
                   : getCurrent();

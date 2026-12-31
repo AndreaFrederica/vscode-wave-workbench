@@ -74,7 +74,7 @@ import {
   type TraceContinuationState,
   type TraceSnapshot,
 } from "./wave-trace-continuation";
-import { signalDrivers, signalExplanation, type PresentSignalTrace } from "./wave-signal-report";
+import { signalDrivers, signalExplanation, type PresentSignalTrace, type TraceReportPaths } from "./wave-signal-report";
 import { traceableLiveSnapshot } from "./wave-live-tools";
 import { liveXCauses } from "./wave-live-x";
 import { previewXCauses, xDiagrams, type SignalXPreview } from "./wave-x-report";
@@ -779,8 +779,9 @@ export function createWaveTraceView(
     ),
   );
 
+  let latestReportPaths: TraceReportPaths | undefined;
   const presentSignalTrace: PresentSignalTrace<Viewer> = async (
-    viewer, report, preview, graph, executionFile, previewMarkdown, indexFile,
+    viewer, report, preview, graph, executionFile, previewMarkdown, indexFile, paths,
   ) => {
     if (viewer?.disposed) return;
     if (viewer && preview) {
@@ -800,6 +801,7 @@ export function createWaveTraceView(
           content: report.report,
         });
     await vscode.window.showTextDocument(document, { viewColumn: vscode.ViewColumn.Beside });
+    latestReportPaths = paths;
     if (previewMarkdown) {
       // Invoking the command activates VS Code's Markdown extension on first use.
       try {
@@ -1499,6 +1501,7 @@ export function createWaveTraceView(
   return {
     showSignalTrace,
     presentSignalTrace,
+    getReportPaths: () => latestReportPaths,
     refreshTraceCursor,
     clearTraceContinuation,
     clearViewerTrace,

@@ -52,14 +52,24 @@ export type SignalTracePreview = {
   context?: DriverTrace["context"];
 };
 
+export type TraceReportPaths = {
+  signal: string;
+  tick?: string;
+  timing?: string;
+  upstream?: string;
+  downstream?: string;
+  graphs: Pick<TraceGraphs, "pathCandidates" | "previewPath">;
+};
+
 export type PresentSignalTrace<V extends AnalysisView> = (
   viewer: V | undefined,
   report: Awaited<ReturnType<typeof traceSignalReport>>,
   preview: SignalTracePreview | undefined,
   graph: ReturnType<TraceGraphs["combined"]> | undefined,
-  executionFile?: string,
-  previewMarkdown?: boolean,
-  indexFile?: string,
+  executionFile: string | undefined,
+  previewMarkdown: boolean,
+  indexFile: string | undefined,
+  paths: TraceReportPaths,
 ) => Promise<void>;
 
 const overviewLimit = 16;

@@ -30,7 +30,7 @@ async function setup(page,filename,kdbPath,decoderConfig,options={}){
       return decoderEditor.receive({postMessage:send},m);
     if(m.type==='waveMath')mathRequests.push(m);
     if(m.type==='showTclConsole')consoleRequests.push(m);
-    if(['rtlTrace','rtlSchematic','rtlModuleSchematic','rtlTraceSchematic','simulationBreakpoint','runProjectBreakpoints'].includes(m.type))rtlRequests.push(m);
+    if(['rtlTrace','rtlSchematic','rtlModuleSchematic','rtlTraceSchematic','rtlReportPath','simulationBreakpoint','runProjectBreakpoints'].includes(m.type))rtlRequests.push(m);
     if(m.type==='ready'){await send({type:'metadata',...viewer.meta,title:path.basename(filename),vide:'1.2.5'});}
     else if(m.type==='queryWaveDecoder'){decoderRequests.push(m);}
     else if (m.type === 'measureWave') {
@@ -605,6 +605,7 @@ test('trace and schematic toolbar menus dispatch to the selected waveform signal
     await clickTool(page, '#traceMenu [data-action=traceContext]');
     await clickTool(page, '#traceMenu [data-action=traceLoadContinuations]');
     await clickTool(page, '#schematicMenu [data-action=rtlTraceSchematic]');
+    await clickTool(page, '#schematicMenu [data-action=rtlReportPath]');
     await clickTool(page, '#schematicMenu [data-action=rtlSchematicLoads]');
     await clickTool(page, '#schematicMenu [data-action=rtlSchematicModule]');
     await expect.poll(() => env.rtlRequests).toMatchObject([
@@ -621,6 +622,7 @@ test('trace and schematic toolbar menus dispatch to the selected waveform signal
       {type: 'rtlTrace', mode: 'context', signal: 'tb.dut.clk', tick: '20'},
       {type: 'rtlTrace', mode: 'loads', signal: 'tb.dut.clk', followContinuations: true},
       {type: 'rtlTraceSchematic'},
+      {type: 'rtlReportPath'},
       {type: 'rtlSchematic', direction: 'loads', signal: 'tb.dut.clk', tick: '20'},
       {type: 'rtlModuleSchematic', signal: 'tb.dut.clk'},
     ]);
@@ -1883,6 +1885,40 @@ test('trace node menu binds the clicked input to source and waveform across grap
   await expect(menu).toBeHidden();
   await expect(page.locator('#selected')).toContainText('q');
   expect(messages.filter(message => message.type !== 'ready')).toHaveLength(2);
+});
+
+test('long trace paths open at the root and keep the node menu across changes in footer height', async ({page}) => {
+  const messages = [];
+  await page.exposeFunction('bridge', message => messages.push(message));
+  await openSchematic(page);
+  await page.evaluate(() => {
+    const nodes = Array.from({length: 49}, (_, index) => ({
+      id: `node-${index}`, label: `stage_${index}`, instance: 'tb.dut',
+      kind: index % 2 ? 'logic' : 'signal', wave: index % 2 === 0, source: true,
+      detail: index === 2 ? 'tick 9 · ' + 'branch entry #1234 · '.repeat(40) : `tick ${index}`,
+    }));
+    const edges = nodes.slice(1).map((node, index) => ({from: node.id, to: nodes[index].id}));
+    window.dispatchEvent(new MessageEvent('message', {data: {
+      type: 'schematic', traceSnapshot: true, title: 'Trace path', revision: 12,
+      graph: {root: nodes[0].id, nodes, edges, partial: true},
+    }}));
+  });
+  const root = page.locator('.node.root');
+  await expect(root).toBeInViewport();
+  const height = (await root.boundingBox()).height;
+  expect(height).toBeGreaterThan(30);
+  await page.locator('#fit').click();
+  expect((await root.boundingBox()).height).toBeLessThan(height / 2);
+  const locate = page.getByRole('combobox', {name: '定位信号'});
+  await locate.selectOption('node-48');
+  await expect(page.locator('.node.selected')).toHaveAttribute('aria-label', 'stage_48');
+  await expect(page.locator('.node.selected')).toBeInViewport();
+  await locate.selectOption('node-2');
+  await expect(page.locator('#selected')).toContainText('branch entry #1234');
+  await page.locator('.node[aria-label="stage_1"]').click({button: 'right'});
+  await expect(page.locator('#selected')).toHaveText('stage_1 · tick 1');
+  await page.getByRole('menuitem', {name: '查看源码'}).click();
+  await expect.poll(() => messages.at(-1)).toEqual({type: 'source', id: 'node-1', revision: 12});
 });
 
 test('local RTL schematic lays out data and control and dispatches cross-probe actions', async ({page}) => {

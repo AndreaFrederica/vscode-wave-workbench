@@ -444,6 +444,10 @@
         "icon": "$(type-hierarchy)"
       },
       {
+        "command": "waveWorkbench.openTraceReportPath",
+        "title": "%command.openTraceReportPath%"
+      },
+      {
         "command": "waveWorkbench.previewVideProject",
         "title": "Wave Workbench: Preview VIDE Project from Simulation Filelist"
       },

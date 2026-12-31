@@ -13,6 +13,7 @@
   "command.exportReachableTrace": "Wave Workbench：追踪 A 游标全部可达分支并导出…",
   "command.exportVcsWatches": "Wave Workbench：从上游生成 VCS 采样清单…",
   "command.openTraceSchematic": "打开本次追踪原理图",
+  "command.openTraceReportPath": "Wave Workbench：从上次追踪报告打开路径…",
   "command.showLiveWave": "Wave Workbench: 显示实时波形",
   "command.traceAddSignal": "添加到波形",
   "command.traceOpenNodeSource": "跳转到 RTL 源码",

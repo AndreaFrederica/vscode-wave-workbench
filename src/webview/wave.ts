@@ -3176,8 +3176,8 @@ function action(name) {
     if (cursorB !== null && cursorA !== cursorB)
       zoomBetweenCursors();
   } else if (name === "source") source();
-  else if (name === "rtlTraceSchematic")
-    vscode.postMessage({ type: "rtlTraceSchematic" });
+  else if (name === "rtlTraceSchematic" || name === "rtlReportPath")
+    vscode.postMessage({ type: name });
   else if (
     name === "rtlSchematic" ||
     name === "rtlSchematicLoads" ||

@@ -1484,6 +1484,7 @@ export const toolDefinitions = [
           "inputs",
           "consumers",
           "endpoints",
+          "pathCandidates",
           "evidencePaths",
           "gaps",
           "xCauses",
@@ -1504,6 +1505,18 @@ export const toolDefinitions = [
         type: "integer", minimum: 0,
         description: "For evidencePaths, start this many hops from each endpoint. Use nextStepOffset with the same offset and limit 1 to follow a long path.",
       },
+      signalFilter: {
+        type: "string",
+        description: "For pathCandidates, match a case-insensitive substring of the RTL or waveform path. Use the returned nodeId in wave_trace_graph_path.",
+      },
+      tick: {
+        type: "string",
+        description: "For pathCandidates in a timing graph, select events at this exact tick.",
+      },
+      endpointsOnly: {
+        type: "boolean",
+        description: "For pathCandidates in a timing graph, search endpoints in report order. Use evidenceOffset as the offset in evidencePaths.",
+      },
       offset: { type: "integer", minimum: 0 },
       limit: { type: "integer", minimum: 1, maximum: 128 },
     },
@@ -1511,7 +1524,7 @@ export const toolDefinitions = [
   ),
   tool(
     "wave_trace_graph_path",
-    "Extract dependency paths from selected signals or time nodes to traced roots, with optional Mermaid and Markdown.",
+    "Extract paths from selected signals or time nodes to traced roots. Reuse a snapshot to get a schematic, Mermaid or Markdown without tracing the waveform again.",
     {
       graphCursor: {
         type: "string",
@@ -1539,6 +1552,14 @@ export const toolDefinitions = [
         enum: ["shortest", "all"],
         description:
           "Return one shortest path per selected node by default, or every existing branch to a traced root.",
+      },
+      schematic: {
+        type: "boolean",
+        description: "Return the selected path as a schematic with RTL source locations. Larger paths return schematicOmitted and keep the paged graph.",
+      },
+      show: {
+        type: "boolean",
+        description: "Open the selected path in foreground VS Code. Implies schematic. Headless hosts return the same diagram data.",
       },
       format: traceProperties.format,
       detail: traceProperties.detail,
